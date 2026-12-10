@@ -1,0 +1,145 @@
+"""API tests for the ingestion endpoints."""
+
+from __future__ import annotations
+
+from types import SimpleNamespace
+
+import fitz
+import pytest
+from app.main import app
+from app.services import parser
+from fastapi.testclient import TestClient
+
+client = TestClient(app)
+
+SAMPLE_HTML = """
+<html>
+  <head>
+    <title>Clean Article</title>
+    <meta name="author" content="Ada Lovelace" />
+  </head>
+  <body>
+    <nav>Home | About | Contact</nav>
+    <article>
+      <p>First paragraph of the article body with enough detail to be kept.</p>
+      <p>Second paragraph explaining the topic further for the reader.</p>
+    </article>
+    <div class="ad">Sponsored content you should ignore.</div>
+  </body>
+</html>
+"""
+
+
+def build_pdf(text: str) -> bytes:
+    document = fitz.open()
+    try:
+        page = document.new_page()
+        page.insert_textbox(fitz.Rect(72, 72, 523, 770), text, fontsize=11)
+        return document.tobytes()
+    finally:
+        document.close()
+
+
+def test_health_reports_status_and_uptime() -> None:
+    response = client.get("/health")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["service"] == "shaberu-backend"
+    assert body["uptime_seconds"] >= 0
+    assert len(body["uptime"].split(":")) == 3
+
+
+def test_upload_pdf_returns_pages() -> None:
+    files = {"file": ("notes.pdf", build_pdf("Uploaded page content."), "application/pdf")}
+
+    response = client.post("/api/documents/upload", files=files)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["kind"] == "pdf"
+    assert body["page_count"] == 1
+    assert body["pages"][0]["page"] == 1
+    assert "Uploaded page content" in body["text"]
+
+
+def test_upload_txt_returns_clean_text() -> None:
+    files = {"file": ("notes.txt", b"Line one.\r\n\r\nLine two.", "text/plain")}
+
+    response = client.post("/api/documents/upload", files=files)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["kind"] == "txt"
+    assert body["page_count"] == 1
+    assert body["text"] == "Line one.\n\nLine two."
+    assert body["char_count"] == len(body["text"])
+
+
+def test_upload_rejects_unsupported_extension() -> None:
+    files = {"file": ("malware.exe", b"binary", "application/octet-stream")}
+
+    response = client.post("/api/documents/upload", files=files)
+
+    assert response.status_code == 415
+
+
+def test_upload_rejects_invalid_pdf() -> None:
+    files = {"file": ("broken.pdf", b"not a pdf", "application/pdf")}
+
+    response = client.post("/api/documents/upload", files=files)
+
+    assert response.status_code == 422
+    assert "valid PDF" in response.json()["detail"]
+
+
+def test_url_endpoint_returns_article(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(parser.trafilatura, "fetch_url", lambda url: SAMPLE_HTML)
+
+    response = client.post("/api/documents/url", json={"url": "https://example.com/article"})
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["title"] == "Clean Article"
+    assert body["authors"] == ["Ada Lovelace"]
+    assert "First paragraph" in body["text"]
+    assert "Sponsored content" not in body["text"]
+    assert "Home | About" not in body["text"]
+
+
+def test_url_endpoint_rejects_invalid_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    def fail_fetch(url: str) -> str:
+        raise AssertionError("fetch_url must not be called for invalid URLs")
+
+    monkeypatch.setattr(parser.trafilatura, "fetch_url", fail_fetch)
+
+    response = client.post("/api/documents/url", json={"url": "not-a-url"})
+
+    assert response.status_code == 422
+    assert "http" in response.json()["detail"]
+
+
+def test_url_endpoint_handles_fetch_failure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(parser.trafilatura, "fetch_url", lambda url: None)
+
+    response = client.post("/api/documents/url", json={"url": "https://example.com/down"})
+
+    assert response.status_code == 422
+    assert "Could not fetch" in response.json()["detail"]
+
+
+def test_url_endpoint_uses_mocked_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(parser.trafilatura, "fetch_url", lambda url: "<html></html>")
+    monkeypatch.setattr(
+        parser.trafilatura,
+        "extract_metadata",
+        lambda html: SimpleNamespace(title="Mocked Title", author="Grace Hopper"),
+    )
+    monkeypatch.setattr(parser.trafilatura, "extract", lambda *args, **kwargs: "Mocked body text.")
+
+    response = client.post("/api/documents/url", json={"url": "https://example.com/mocked"})
+
+    assert response.status_code == 200
+    assert response.json()["title"] == "Mocked Title"
+    assert response.json()["authors"] == ["Grace Hopper"]
