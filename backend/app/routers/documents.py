@@ -1,21 +1,77 @@
-"""Ingestion endpoints for PDF/TXT uploads and pasted URLs."""
+"""Ingestion and library endpoints for documents and their memory."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
 
 from app.config import get_settings
-from app.schemas import ArticleResponse, DocumentUploadResponse, Page, UrlRequest
+from app.schemas import (
+    ArticleResponse,
+    ChatMessage,
+    DocumentDetail,
+    DocumentSummary,
+    DocumentUploadResponse,
+    Page,
+    ProgressOut,
+    ProgressUpdate,
+    UrlRequest,
+)
 from app.services import parser
+from app.services.memory import (
+    DocumentNotFoundError,
+    MemoryError,
+    MemoryService,
+    get_memory_service,
+)
+from app.services.parser import Page as ParsedPage
+from app.services.parser import ParsedDocument
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 PDF_SUFFIXES = {".pdf"}
 TEXT_SUFFIXES = {".txt", ".text", ".md"}
 UNPROCESSABLE_CONTENT = 422
+
+MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
+
+
+def _persistence_enabled() -> bool:
+    settings = get_settings()
+    return bool(settings.supabase_url and settings.supabase_key)
+
+
+def _persist_document(
+    document: ParsedDocument,
+    *,
+    title: str,
+    source_url: str | None = None,
+) -> str | None:
+    """Best-effort persistence: parsing still succeeds if memory is offline."""
+    if not _persistence_enabled():
+        return None
+    try:
+        return get_memory_service().ingest_document(
+            document,
+            title=title,
+            source_url=source_url,
+        )
+    except MemoryError as exc:
+        logger.warning("Document persistence failed: %s", exc)
+        return None
+
+
+def _memory_unavailable(exc: MemoryError) -> HTTPException:
+    logger.warning("Memory operation failed: %s", exc)
+    return HTTPException(
+        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+        detail="The document memory service is unavailable.",
+    )
 
 
 @router.post(
@@ -49,6 +105,8 @@ async def upload_document(file: Annotated[UploadFile, File()]) -> DocumentUpload
             detail=str(exc),
         ) from exc
 
+    document_id = _persist_document(document, title=filename)
+
     return DocumentUploadResponse(
         filename=filename,
         kind=document.kind,
@@ -56,6 +114,8 @@ async def upload_document(file: Annotated[UploadFile, File()]) -> DocumentUpload
         pages=[Page(page=page.number, text=page.text) for page in document.pages],
         text=document.text,
         char_count=document.char_count,
+        document_id=document_id,
+        persisted=document_id is not None,
     )
 
 
@@ -73,10 +133,107 @@ def ingest_url(payload: UrlRequest) -> ArticleResponse:
             detail=str(exc),
         ) from exc
 
+    parsed = ParsedDocument(kind="url", pages=(ParsedPage(number=1, text=article.text),))
+    document_id = _persist_document(
+        parsed,
+        title=article.title or "Untitled article",
+        source_url=article.url,
+    )
+
     return ArticleResponse(
         url=article.url,
         title=article.title,
         authors=list(article.authors),
         text=article.text,
         char_count=article.char_count,
+        document_id=document_id,
+        persisted=document_id is not None,
     )
+
+
+@router.get(
+    "",
+    response_model=list[DocumentSummary],
+    summary="List stored documents",
+)
+def list_documents(service: MemoryDep) -> list[DocumentSummary]:
+    try:
+        documents = service.list_documents()
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
+    return [DocumentSummary.model_validate(row) for row in documents]
+
+
+@router.get(
+    "/{document_id}",
+    response_model=DocumentDetail,
+    summary="Get a document with pages and reading progress",
+)
+def get_document(document_id: str, service: MemoryDep) -> DocumentDetail:
+    try:
+        result = service.get_document(document_id)
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
+
+    if result is None:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"Document {document_id} was not found.",
+        )
+
+    document = result["document"]
+    pages = [
+        Page(page=row["page_number"], text=row["content"]) for row in result.get("pages", [])
+    ]
+    progress = result.get("progress")
+    return DocumentDetail(
+        **document,
+        pages=pages,
+        progress=ProgressOut.model_validate(progress) if progress else None,
+    )
+
+
+@router.put(
+    "/{document_id}/progress",
+    response_model=ProgressOut,
+    summary="Create or update reading progress",
+)
+def update_progress(
+    document_id: str,
+    payload: ProgressUpdate,
+    service: MemoryDep,
+) -> ProgressOut:
+    try:
+        progress = service.update_progress(
+            document_id,
+            current_page=payload.current_page,
+            current_paragraph=payload.current_paragraph,
+        )
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
+
+    return ProgressOut.model_validate(progress)
+
+
+@router.get(
+    "/{document_id}/chats",
+    response_model=list[ChatMessage],
+    summary="Get the full chat history for a document",
+)
+def list_chats(document_id: str, service: MemoryDep) -> list[ChatMessage]:
+    try:
+        messages = service.list_chat_messages(document_id)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
+
+    return [ChatMessage.model_validate(row) for row in messages]

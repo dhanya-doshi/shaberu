@@ -1,0 +1,142 @@
+-- Shaberu initial schema
+-- Requires the pgvector extension for embeddings.
+
+create extension if not exists vector;
+create extension if not exists pgcrypto;
+
+-- ---------------------------------------------------------------------------
+-- documents
+-- ---------------------------------------------------------------------------
+create table if not exists public.documents (
+    id uuid primary key default gen_random_uuid(),
+    title text not null,
+    source_type text not null check (source_type in ('pdf', 'txt', 'url')),
+    source_url text,
+    total_pages integer not null default 0 check (total_pages >= 0),
+    created_at timestamptz not null default now()
+);
+
+create index if not exists documents_created_at_idx
+    on public.documents (created_at desc);
+
+-- ---------------------------------------------------------------------------
+-- document_pages
+-- ---------------------------------------------------------------------------
+create table if not exists public.document_pages (
+    id uuid primary key default gen_random_uuid(),
+    document_id uuid not null references public.documents (id) on delete cascade,
+    page_number integer not null check (page_number >= 1),
+    content text not null,
+    unique (document_id, page_number)
+);
+
+create index if not exists document_pages_document_id_idx
+    on public.document_pages (document_id, page_number);
+
+-- ---------------------------------------------------------------------------
+-- document_chunks (768-dim embeddings for gemini-embedding-001)
+-- ---------------------------------------------------------------------------
+create table if not exists public.document_chunks (
+    id uuid primary key default gen_random_uuid(),
+    document_id uuid not null references public.documents (id) on delete cascade,
+    page_number integer not null check (page_number >= 1),
+    chunk_text text not null,
+    embedding vector(768),
+    created_at timestamptz not null default now()
+);
+
+create index if not exists document_chunks_document_id_idx
+    on public.document_chunks (document_id, page_number);
+
+-- HNSW index for cosine similarity search. Requires pgvector >= 0.5.0.
+create index if not exists document_chunks_embedding_hnsw_idx
+    on public.document_chunks
+    using hnsw (embedding vector_cosine_ops)
+    with (m = 16, ef_construction = 64);
+
+-- ---------------------------------------------------------------------------
+-- reading_progress
+-- ---------------------------------------------------------------------------
+create table if not exists public.reading_progress (
+    document_id uuid primary key references public.documents (id) on delete cascade,
+    current_page integer not null default 1 check (current_page >= 1),
+    current_paragraph integer not null default 0 check (current_paragraph >= 0),
+    updated_at timestamptz not null default now()
+);
+
+-- ---------------------------------------------------------------------------
+-- voice_profiles
+-- ---------------------------------------------------------------------------
+create table if not exists public.voice_profiles (
+    id uuid primary key default gen_random_uuid(),
+    name text not null,
+    engine text not null,
+    voice_id text not null,
+    reference_audio_url text,
+    language text not null default 'en'
+);
+
+create index if not exists voice_profiles_engine_idx
+    on public.voice_profiles (engine);
+
+-- ---------------------------------------------------------------------------
+-- chat_messages
+-- ---------------------------------------------------------------------------
+create table if not exists public.chat_messages (
+    id uuid primary key default gen_random_uuid(),
+    document_id uuid not null references public.documents (id) on delete cascade,
+    role text not null check (role in ('system', 'user', 'assistant')),
+    content text not null,
+    created_at timestamptz not null default now()
+);
+
+create index if not exists chat_messages_document_id_idx
+    on public.chat_messages (document_id, created_at);
+
+-- ---------------------------------------------------------------------------
+-- updated_at maintenance for reading_progress
+-- ---------------------------------------------------------------------------
+create or replace function public.set_updated_at()
+returns trigger
+language plpgsql
+as $$
+begin
+    new.updated_at = now();
+    return new;
+end;
+$$;
+
+drop trigger if exists reading_progress_set_updated_at on public.reading_progress;
+create trigger reading_progress_set_updated_at
+    before update on public.reading_progress
+    for each row
+    execute function public.set_updated_at();
+
+-- ---------------------------------------------------------------------------
+-- Vector search helper used by the backend (cosine similarity).
+-- ---------------------------------------------------------------------------
+create or replace function public.match_document_chunks(
+    p_document_id uuid,
+    p_query_embedding vector(768),
+    p_match_count integer default 8
+)
+returns table (
+    id uuid,
+    page_number integer,
+    chunk_text text,
+    similarity double precision
+)
+language sql
+stable
+as $$
+    select
+        c.id,
+        c.page_number,
+        c.chunk_text,
+        1 - (c.embedding <=> p_query_embedding) as similarity
+    from public.document_chunks c
+    where c.document_id = p_document_id
+      and c.embedding is not null
+    order by c.embedding <=> p_query_embedding
+    limit least(greatest(p_match_count, 1), 50);
+$$;

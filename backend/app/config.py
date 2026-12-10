@@ -23,6 +23,11 @@ class Settings:
     version: str
     allowed_origins: tuple[str, ...]
     max_upload_bytes: int
+    supabase_url: str | None
+    supabase_key: str | None
+    gemini_api_key: str | None
+    embedding_model: str
+    embedding_dimensions: int
 
     @property
     def allow_credentials(self) -> bool:
@@ -40,4 +45,9 @@ def get_settings() -> Settings:
         version=os.getenv("SERVICE_VERSION", "0.1.0"),
         allowed_origins=origins,
         max_upload_bytes=max_upload_mb * 1024 * 1024,
+        supabase_url=os.getenv("SUPABASE_URL"),
+        supabase_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY"),
+        gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
+        embedding_model=os.getenv("EMBEDDING_MODEL", "gemini-embedding-001"),
+        embedding_dimensions=int(os.getenv("EMBEDDING_DIMENSIONS", "768")),
     )

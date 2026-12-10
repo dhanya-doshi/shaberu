@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from pydantic import BaseModel, Field
 
 
@@ -21,6 +23,11 @@ class DocumentUploadResponse(BaseModel):
     pages: list[Page]
     text: str
     char_count: int
+    document_id: str | None = Field(
+        default=None,
+        description="Stored document id when Supabase persistence is configured",
+    )
+    persisted: bool = False
 
 
 class UrlRequest(BaseModel):
@@ -37,6 +44,11 @@ class ArticleResponse(BaseModel):
     authors: list[str]
     text: str
     char_count: int
+    document_id: str | None = Field(
+        default=None,
+        description="Stored document id when Supabase persistence is configured",
+    )
+    persisted: bool = False
 
 
 class HealthResponse(BaseModel):
@@ -47,3 +59,47 @@ class HealthResponse(BaseModel):
     version: str
     uptime_seconds: float
     uptime: str
+
+
+class DocumentSummary(BaseModel):
+    """A stored document without its page bodies."""
+
+    id: str
+    title: str
+    source_type: str
+    source_url: str | None = None
+    total_pages: int
+    created_at: datetime | None = None
+
+
+class ProgressOut(BaseModel):
+    """Reading progress for a document."""
+
+    document_id: str
+    current_page: int
+    current_paragraph: int
+    updated_at: datetime | None = None
+
+
+class ProgressUpdate(BaseModel):
+    """Payload for updating reading progress."""
+
+    current_page: int = Field(..., ge=1)
+    current_paragraph: int = Field(default=0, ge=0)
+
+
+class DocumentDetail(DocumentSummary):
+    """A stored document with page text and reading progress."""
+
+    pages: list[Page] = Field(default_factory=list)
+    progress: ProgressOut | None = None
+
+
+class ChatMessage(BaseModel):
+    """A persisted chat message belonging to a document."""
+
+    id: str
+    document_id: str
+    role: str
+    content: str
+    created_at: datetime | None = None

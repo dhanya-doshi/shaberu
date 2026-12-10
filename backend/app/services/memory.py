@@ -1,0 +1,427 @@
+"""Supabase-backed memory for documents, embeddings, progress and chats.
+
+The service is intentionally thin around three collaborators:
+
+* the official ``supabase`` Python client (Postgres + pgvector),
+* the Google Gen AI SDK (``gemini-embedding-001`` at 768 dimensions),
+* :mod:`app.services.parser` output (page-indexed text).
+
+Both collaborators can be injected, which keeps the module testable without
+network access or credentials.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import uuid
+from collections.abc import Callable, Sequence
+from datetime import UTC, datetime
+from functools import lru_cache
+from typing import Any
+
+from google import genai
+from google.genai import types
+
+from app.config import get_settings
+from app.services.parser import ParsedDocument
+from supabase import Client, create_client
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_CHUNK_SIZE = 1200
+DEFAULT_CHUNK_OVERLAP = 200
+EMBED_BATCH_SIZE = 64
+WRITE_BATCH_SIZE = 200
+
+DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url"}
+CHAT_ROLES = {"system", "user", "assistant"}
+
+_PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
+
+
+class MemoryError(RuntimeError):
+    """Raised when a memory operation cannot be completed."""
+
+
+class DocumentNotFoundError(MemoryError):
+    """Raised when a document id does not exist."""
+
+
+Embedder = Callable[[Sequence[str], str], list[list[float]]]
+
+
+def _now_iso() -> str:
+    return datetime.now(UTC).isoformat()
+
+
+def chunk_text(
+    text: str,
+    chunk_size: int = DEFAULT_CHUNK_SIZE,
+    chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+) -> list[str]:
+    """Split text into overlapping chunks without breaking paragraphs mid-way.
+
+    Paragraph breaks are preserved inside a chunk. Oversized paragraphs are
+    split on sentence boundaries, falling back to a hard slice for pathological
+    input.
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size must be positive")
+    if chunk_overlap < 0 or chunk_overlap >= chunk_size:
+        raise ValueError("chunk_overlap must be between 0 and chunk_size")
+
+    paragraphs = [part.strip() for part in _PARAGRAPH_SPLIT.split(text or "") if part.strip()]
+    chunks: list[str] = []
+    current = ""
+
+    for paragraph in paragraphs:
+        for piece in _split_paragraph(paragraph, chunk_size):
+            if not current:
+                current = piece
+                continue
+            if len(current) + 2 + len(piece) <= chunk_size:
+                current = f"{current}\n\n{piece}"
+                continue
+
+            chunks.append(current)
+            overlap = current[-chunk_overlap:].lstrip() if chunk_overlap else ""
+            candidate = f"{overlap}\n\n{piece}" if overlap else piece
+            current = candidate if len(candidate) <= chunk_size else piece
+
+    if current.strip():
+        chunks.append(current.strip())
+    return chunks
+
+
+def _split_paragraph(paragraph: str, chunk_size: int) -> list[str]:
+    if len(paragraph) <= chunk_size:
+        return [paragraph]
+
+    sentences = [part.strip() for part in _SENTENCE_SPLIT.split(paragraph) if part.strip()]
+    pieces: list[str] = []
+    current = ""
+    for sentence in sentences:
+        if len(sentence) > chunk_size:
+            if current:
+                pieces.append(current)
+                current = ""
+            pieces.extend(
+                sentence[index : index + chunk_size]
+                for index in range(0, len(sentence), chunk_size)
+            )
+            continue
+        if not current:
+            current = sentence
+        elif len(current) + 1 + len(sentence) <= chunk_size:
+            current = f"{current} {sentence}"
+        else:
+            pieces.append(current)
+            current = sentence
+    if current:
+        pieces.append(current)
+    return pieces
+
+
+@lru_cache(maxsize=1)
+def get_supabase_client() -> Client:
+    """Return a cached Supabase client, or raise if it is not configured."""
+    settings = get_settings()
+    if not settings.supabase_url or not settings.supabase_key:
+        raise MemoryError("SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.")
+    return create_client(settings.supabase_url, settings.supabase_key)
+
+
+@lru_cache(maxsize=1)
+def get_genai_client() -> genai.Client:
+    """Return a cached Google Gen AI client, or raise if it is not configured."""
+    settings = get_settings()
+    if not settings.gemini_api_key:
+        raise MemoryError("GEMINI_API_KEY must be configured to create embeddings.")
+    return genai.Client(api_key=settings.gemini_api_key)
+
+
+def embed_texts(
+    texts: Sequence[str],
+    task_type: str = "RETRIEVAL_DOCUMENT",
+) -> list[list[float]]:
+    """Embed ``texts`` with ``gemini-embedding-001`` at the configured size."""
+    values = [text.strip() for text in texts]
+    if not values or any(not value for value in values):
+        raise MemoryError("Cannot embed empty text.")
+
+    settings = get_settings()
+    client = get_genai_client()
+    vectors: list[list[float]] = []
+
+    for start in range(0, len(values), EMBED_BATCH_SIZE):
+        batch = values[start : start + EMBED_BATCH_SIZE]
+        try:
+            response = client.models.embed_content(
+                model=settings.embedding_model,
+                contents=batch,
+                config=types.EmbedContentConfig(
+                    task_type=task_type,
+                    output_dimensionality=settings.embedding_dimensions,
+                ),
+            )
+        except Exception as exc:
+            raise MemoryError("Failed to create embeddings with Gemini.") from exc
+
+        for embedding in response.embeddings or []:
+            vector = list(embedding.values or [])
+            if len(vector) != settings.embedding_dimensions:
+                raise MemoryError(
+                    f"Expected {settings.embedding_dimensions}-dimensional embeddings, "
+                    f"got {len(vector)}."
+                )
+            vectors.append(vector)
+
+    if len(vectors) != len(values):
+        raise MemoryError("Gemini returned an unexpected number of embeddings.")
+    return vectors
+
+
+class MemoryService:
+    """Persistence layer for documents, chunks, progress and chat history."""
+
+    def __init__(
+        self,
+        client: Client | None = None,
+        embedder: Embedder | None = None,
+        chunk_size: int = DEFAULT_CHUNK_SIZE,
+        chunk_overlap: int = DEFAULT_CHUNK_OVERLAP,
+    ) -> None:
+        self._client = client
+        self._embedder = embedder or embed_texts
+        self.chunk_size = chunk_size
+        self.chunk_overlap = chunk_overlap
+
+    @property
+    def client(self) -> Client:
+        if self._client is None:
+            self._client = get_supabase_client()
+        return self._client
+
+    # -- embeddings ---------------------------------------------------------
+    def _embed(self, texts: Sequence[str], task_type: str) -> list[list[float]]:
+        if not texts:
+            return []
+        vectors = self._embedder(texts, task_type)
+        if len(vectors) != len(texts):
+            raise MemoryError("Embedding provider returned the wrong number of vectors.")
+        expected = get_settings().embedding_dimensions
+        if any(len(vector) != expected for vector in vectors):
+            raise MemoryError(f"Embedding provider must return {expected}-dimensional vectors.")
+        return vectors
+
+    # -- writes -------------------------------------------------------------
+    def _run(self, query: Any, action: str) -> Any:
+        try:
+            return query.execute()
+        except MemoryError:
+            raise
+        except Exception as exc:
+            raise MemoryError(f"Supabase {action} failed.") from exc
+
+    def _insert(self, table: str, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        inserted: list[dict[str, Any]] = []
+        for start in range(0, len(rows), WRITE_BATCH_SIZE):
+            batch = list(rows[start : start + WRITE_BATCH_SIZE])
+            response = self._run(self.client.table(table).insert(batch), f"insert into {table}")
+            inserted.extend(response.data or [])
+        return inserted
+
+    def ingest_document(
+        self,
+        document: ParsedDocument,
+        *,
+        title: str,
+        source_url: str | None = None,
+    ) -> str:
+        """Store a parsed document, its pages, and embedded chunks.
+
+        Returns the new document id. Chunking and embedding happen automatically.
+        """
+        if document.kind not in DOCUMENT_SOURCE_TYPES:
+            raise MemoryError(f"Unsupported source type: {document.kind!r}.")
+
+        pages = [page for page in document.pages if page.text.strip()]
+        if not pages:
+            raise MemoryError("Document contains no text to ingest.")
+
+        document_row = {
+            "title": (title or "").strip() or "Untitled document",
+            "source_type": document.kind,
+            "source_url": source_url,
+            "total_pages": len(document.pages),
+            "created_at": _now_iso(),
+        }
+        created = self._insert("documents", [document_row])
+        if not created:
+            raise MemoryError("Supabase did not return the created document.")
+        document_id = str(created[0]["id"])
+
+        self._insert(
+            "document_pages",
+            [
+                {
+                    "document_id": document_id,
+                    "page_number": page.number,
+                    "content": page.text,
+                }
+                for page in pages
+            ],
+        )
+
+        chunk_rows: list[dict[str, Any]] = []
+        for page in pages:
+            for chunk in chunk_text(page.text, self.chunk_size, self.chunk_overlap):
+                chunk_rows.append(
+                    {
+                        "document_id": document_id,
+                        "page_number": page.number,
+                        "chunk_text": chunk,
+                    }
+                )
+
+        if chunk_rows:
+            vectors = self._embed(
+                [row["chunk_text"] for row in chunk_rows],
+                "RETRIEVAL_DOCUMENT",
+            )
+            for row, vector in zip(chunk_rows, vectors, strict=True):
+                row["embedding"] = vector
+            self._insert("document_chunks", chunk_rows)
+
+        return document_id
+
+    def update_progress(
+        self,
+        document_id: str,
+        *,
+        current_page: int,
+        current_paragraph: int = 0,
+    ) -> dict[str, Any]:
+        """Create or update reading progress for a document."""
+        if self._fetch_document(document_id) is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        row = {
+            "document_id": document_id,
+            "current_page": current_page,
+            "current_paragraph": current_paragraph,
+            "updated_at": _now_iso(),
+        }
+        response = self._run(
+            self.client.table("reading_progress").upsert(row, on_conflict="document_id"),
+            "upsert reading progress",
+        )
+        data = response.data or []
+        return data[0] if data else row
+
+    def add_chat_message(self, document_id: str, *, role: str, content: str) -> dict[str, Any]:
+        """Persist a single chat message for a document."""
+        if role not in CHAT_ROLES:
+            raise MemoryError(f"Unsupported chat role: {role!r}.")
+        if self._fetch_document(document_id) is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        row = {
+            "id": str(uuid.uuid4()),
+            "document_id": document_id,
+            "role": role,
+            "content": content,
+            "created_at": _now_iso(),
+        }
+        created = self._insert("chat_messages", [row])
+        return created[0] if created else row
+
+    # -- reads --------------------------------------------------------------
+    def _fetch_document(self, document_id: str) -> dict[str, Any] | None:
+        response = self._run(
+            self.client.table("documents").select("*").eq("id", document_id).limit(1),
+            "fetch document",
+        )
+        data = response.data or []
+        return data[0] if data else None
+
+    def list_documents(self) -> list[dict[str, Any]]:
+        """Return all documents, newest first."""
+        response = self._run(
+            self.client.table("documents").select("*").order("created_at", desc=True),
+            "list documents",
+        )
+        return list(response.data or [])
+
+    def get_document(self, document_id: str) -> dict[str, Any] | None:
+        """Return a document with its pages and reading progress."""
+        document = self._fetch_document(document_id)
+        if document is None:
+            return None
+
+        pages_response = self._run(
+            self.client.table("document_pages")
+            .select("*")
+            .eq("document_id", document_id)
+            .order("page_number"),
+            "fetch document pages",
+        )
+        progress_response = self._run(
+            self.client.table("reading_progress")
+            .select("*")
+            .eq("document_id", document_id)
+            .limit(1),
+            "fetch reading progress",
+        )
+        progress_rows = progress_response.data or []
+        return {
+            "document": document,
+            "pages": list(pages_response.data or []),
+            "progress": progress_rows[0] if progress_rows else None,
+        }
+
+    def list_chat_messages(self, document_id: str) -> list[dict[str, Any]]:
+        """Return the full chat history for a document, oldest first."""
+        if self._fetch_document(document_id) is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        response = self._run(
+            self.client.table("chat_messages")
+            .select("*")
+            .eq("document_id", document_id)
+            .order("created_at"),
+            "list chat messages",
+        )
+        return list(response.data or [])
+
+    def search_chunks(
+        self,
+        document_id: str,
+        query: str,
+        match_count: int = 8,
+    ) -> list[dict[str, Any]]:
+        """Return the document chunks most similar to ``query`` (cosine)."""
+        if not query.strip():
+            raise MemoryError("A search query is required.")
+
+        vectors = self._embed([query], "RETRIEVAL_QUERY")
+        response = self._run(
+            self.client.rpc(
+                "match_document_chunks",
+                {
+                    "p_document_id": document_id,
+                    "p_query_embedding": vectors[0],
+                    "p_match_count": match_count,
+                },
+            ),
+            "search document chunks",
+        )
+        return list(response.data or [])
+
+
+@lru_cache(maxsize=1)
+def get_memory_service() -> MemoryService:
+    """FastAPI dependency returning a cached memory service."""
+    return MemoryService()
