@@ -182,15 +182,36 @@ def get_document(document_id: str, service: MemoryDep) -> DocumentDetail:
         )
 
     document = result["document"]
-    pages = [
-        Page(page=row["page_number"], text=row["content"]) for row in result.get("pages", [])
-    ]
+    pages = _ordered_pages(result.get("pages", []))
     progress = result.get("progress")
     return DocumentDetail(
         **document,
         pages=pages,
         progress=ProgressOut.model_validate(progress) if progress else None,
     )
+
+
+def _ordered_pages(rows: list[dict[str, object]]) -> list[Page]:
+    """Map stored page rows to API pages, ordered by page number.
+
+    Supabase ``order`` clauses are a hint; sorting here guarantees the reader
+    always receives a monotonic 1..N sequence even if a row is out of order,
+    missing a number, or stores its text under ``text`` instead of ``content``.
+    """
+    numbered: list[tuple[int, str]] = []
+    for index, row in enumerate(rows, start=1):
+        raw_number = row.get("page_number")
+        try:
+            number = int(raw_number) if raw_number not in (None, "") else index
+        except (TypeError, ValueError):
+            number = index
+        if number < 1:
+            number = index
+        text = row.get("content") or row.get("text") or ""
+        numbered.append((number, str(text)))
+
+    numbered.sort(key=lambda item: item[0])
+    return [Page(page=number, text=text) for number, text in numbered]
 
 
 @router.put(
