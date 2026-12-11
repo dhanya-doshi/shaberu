@@ -493,3 +493,45 @@ class TestDocumentEndpoints:
         assert body["persisted"] is True
         assert body["document_id"] == db.tables["documents"][0]["id"]
         assert db.tables["document_chunks"]
+
+
+class UnorderedMemory:
+    """Stub that returns page rows out of order, with a legacy ``text`` key."""
+
+    def get_document(self, document_id: str) -> dict[str, Any]:
+        return {
+            "document": {
+                "id": document_id,
+                "title": "Reopened",
+                "source_type": "pdf",
+                "source_url": None,
+                "total_pages": 3,
+                "created_at": None,
+            },
+            "pages": [
+                {"page_number": 3, "content": "Third page."},
+                {"page_number": 1, "content": "First page."},
+                {"page_number": 2, "text": "Second page."},
+            ],
+            "progress": None,
+        }
+
+
+class TestDocumentReopen:
+    def test_detail_endpoint_orders_and_fills_pages(self) -> None:
+        stub = UnorderedMemory()
+        app.dependency_overrides[memory.get_memory_service] = lambda: stub
+        try:
+            response = TestClient(app).get("/api/documents/doc-1")
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["title"] == "Reopened"
+        assert body["total_pages"] == 3
+        assert body["pages"] == [
+            {"page": 1, "text": "First page."},
+            {"page": 2, "text": "Second page."},
+            {"page": 3, "text": "Third page."},
+        ]

@@ -20,14 +20,21 @@ function sourceLabel(source: string): string {
   return source.toUpperCase();
 }
 
+type FailedAction =
+  | { kind: "file"; file: File }
+  | { kind: "url"; url: string };
+
 export default function LibraryPage() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [loading, setLoading] = useState(true);
-  const [busy, setBusy] = useState(false);
+  const [isUploading, setIsUploading] = useState(false);
+  const [isExtracting, setIsExtracting] = useState(false);
   const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  const [failed, setFailed] = useState<FailedAction | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
+  const busy = isUploading || isExtracting;
 
   const refresh = useCallback(async () => {
     try {
@@ -45,15 +52,19 @@ export default function LibraryPage() {
     void refresh();
   }, [refresh]);
 
-  const handleFile = async (file: File | undefined) => {
+  const handleFile = useCallback(async (file: File | undefined) => {
     if (!file) return;
-    setBusy(true);
+    setIsUploading(true);
     setError(null);
     setNotice(null);
+    setFailed(null);
     try {
       const result = await uploadDocument(file);
-      if (result.persisted) {
+      if (result.persisted && result.document_id) {
         setNotice(`Added "${result.filename}" — ${result.page_count} page(s).`);
+        await refresh();
+      } else if (result.persisted) {
+        setNotice(`Added "${result.filename}".`);
         await refresh();
       } else {
         setNotice(
@@ -61,21 +72,22 @@ export default function LibraryPage() {
         );
       }
     } catch (cause) {
+      // Keep the exact same file so Retry can re-send the same request.
+      setFailed({ kind: "file", file });
       setError(errorMessage(cause));
     } finally {
-      setBusy(false);
+      setIsUploading(false);
       if (fileInput.current) fileInput.current.value = "";
     }
-  };
+  }, [refresh]);
 
-  const handleUrl = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    if (!url.trim()) return;
-    setBusy(true);
+  const handleUrlRequest = useCallback(async (target: string) => {
+    setIsExtracting(true);
     setError(null);
     setNotice(null);
+    setFailed(null);
     try {
-      const article = await ingestUrl(url.trim());
+      const article = await ingestUrl(target);
       if (article.persisted) {
         setNotice(`Added "${article.title || "Article"}".`);
         setUrl("");
@@ -86,9 +98,27 @@ export default function LibraryPage() {
         );
       }
     } catch (cause) {
+      setFailed({ kind: "url", url: target });
       setError(errorMessage(cause));
     } finally {
-      setBusy(false);
+      setIsExtracting(false);
+    }
+  }, [refresh]);
+
+  const handleUrl = (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const target = url.trim();
+    if (!target) return;
+    void handleUrlRequest(target);
+  };
+
+  const handleRetry = () => {
+    if (failed?.kind === "file") {
+      void handleFile(failed.file);
+    } else if (failed?.kind === "url") {
+      void handleUrlRequest(failed.url);
+    } else {
+      void refresh();
     }
   };
 
@@ -180,7 +210,12 @@ export default function LibraryPage() {
           {error && (
             <p className="rounded-xl border border-line px-4 py-3 text-xs text-white/70">
               {error}{" "}
-              <button type="button" className="text-accent underline-offset-4 hover:underline" onClick={() => void refresh()}>
+              <button
+                type="button"
+                className="text-accent underline-offset-4 hover:underline disabled:opacity-50"
+                disabled={busy}
+                onClick={handleRetry}
+              >
                 Retry
               </button>
             </p>
