@@ -81,6 +81,9 @@ export interface VoicePreset {
   voice_id: string;
   description: string;
   engine: string;
+  category?: string;
+  rate?: string;
+  pitch?: string;
 }
 
 export interface VoiceProfile {

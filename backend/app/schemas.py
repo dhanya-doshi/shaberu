@@ -110,11 +110,22 @@ class TTSRequest(BaseModel):
 
     text: str = Field(..., min_length=1, max_length=5000)
     voice_id: str = Field(..., min_length=1, max_length=200, examples=["us-aria"])
-    rate: str = Field(default="+0%", max_length=10, examples=["+0%"])
+    rate: str | None = Field(
+        default=None,
+        max_length=10,
+        examples=["+0%"],
+        description="Edge-tts rate. Preset persona defaults apply when omitted.",
+    )
+    pitch: str | None = Field(
+        default=None,
+        max_length=10,
+        examples=["-8Hz"],
+        description="Edge-tts pitch. Preset persona defaults apply when omitted.",
+    )
 
 
 class VoicePresetOut(BaseModel):
-    """A curated neural voice."""
+    """A curated neural voice or instant persona."""
 
     id: str
     name: str
@@ -123,6 +134,9 @@ class VoicePresetOut(BaseModel):
     voice_id: str
     description: str
     engine: str
+    category: str
+    rate: str
+    pitch: str
 
 
 class VoiceCloneResponse(BaseModel):

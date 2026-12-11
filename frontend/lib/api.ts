@@ -136,10 +136,13 @@ export async function cloneVoice(
 export async function synthesizeSpeech(
   text: string,
   voiceId: string,
-  rate = "+0%",
+  options?: { rate?: string; pitch?: string },
 ): Promise<Blob> {
+  const body: Record<string, string> = { text, voice_id: voiceId };
+  if (options?.rate) body.rate = options.rate;
+  if (options?.pitch) body.pitch = options.pitch;
   const response = await fetch(`${API_URL}/api/tts/speak`, {
-    ...jsonInit({ text, voice_id: voiceId, rate }),
+    ...jsonInit(body),
   });
   if (!response.ok) {
     throw new ApiError(await readError(response), response.status);

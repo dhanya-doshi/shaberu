@@ -7,20 +7,38 @@ import { usePlayer } from "@/components/player-provider";
 import { cloneVoice, errorMessage } from "@/lib/api";
 import type { VoicePreset, VoiceProfile } from "@/lib/types";
 
-const LANGUAGE_ORDER = ["en-US", "en-GB", "en-IN", "hi-IN", "sa-IN"];
+const CATEGORY_ORDER = [
+  "US English",
+  "UK English",
+  "Indian English & Hindi",
+  "Sanskrit / Devanagari",
+  "Japanese",
+  "Mandarin",
+  "Cantonese",
+];
 
 const LANGUAGE_LABELS: Record<string, string> = {
-  "en-US": "English · US",
-  "en-GB": "English · UK",
-  "en-IN": "Indian English",
-  "hi-IN": "Hindi",
+  "en-US": "US English",
+  "en-GB": "UK English",
+  "en-IN": "Indian English & Hindi",
+  "hi-IN": "Indian English & Hindi",
   "sa-IN": "Sanskrit / Devanagari",
+  "ja-JP": "Japanese",
+  "zh-CN": "Mandarin",
+  "zh-TW": "Mandarin",
+  "zh-HK": "Cantonese",
 };
+
+function categoryOf(voice: VoicePreset): string {
+  return voice.category ?? LANGUAGE_LABELS[voice.language] ?? voice.language;
+}
 
 export function VoiceStudioModal({
   open,
   voices,
   selectedId,
+  autoDetect,
+  onToggleAutoDetect,
   onClose,
   onSelect,
   onCloned,
@@ -28,6 +46,8 @@ export function VoiceStudioModal({
   open: boolean;
   voices: VoicePreset[];
   selectedId: string;
+  autoDetect: boolean;
+  onToggleAutoDetect: (next: boolean) => void;
   onClose: () => void;
   onSelect: (voiceId: string) => void;
   onCloned: (profile: VoiceProfile) => void;
@@ -39,22 +59,32 @@ export function VoiceStudioModal({
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [cloned, setCloned] = useState<VoiceProfile | null>(null);
+  const [activeCategory, setActiveCategory] = useState<string | null>(null);
 
-  const grouped = useMemo(() => {
-    const groups = new Map<string, VoicePreset[]>();
+  const groups = useMemo(() => {
+    const buckets = new Map<string, VoicePreset[]>();
     for (const voice of voices) {
-      const list = groups.get(voice.language) ?? [];
+      const key = categoryOf(voice);
+      const list = buckets.get(key) ?? [];
       list.push(voice);
-      groups.set(voice.language, list);
+      buckets.set(key, list);
     }
-    const known = LANGUAGE_ORDER.filter((key) => groups.has(key));
-    const extra = [...groups.keys()].filter((key) => !LANGUAGE_ORDER.includes(key)).sort();
+    const known = CATEGORY_ORDER.filter((key) => buckets.has(key));
+    const extra = [...buckets.keys()]
+      .filter((key) => !CATEGORY_ORDER.includes(key))
+      .sort();
     return [...known, ...extra].map((key) => ({
-      language: key,
-      label: LANGUAGE_LABELS[key] ?? key,
-      voices: groups.get(key) ?? [],
+      category: key,
+      voices: buckets.get(key) ?? [],
     }));
   }, [voices]);
+
+  const selectedCategory =
+    activeCategory && groups.some((group) => group.category === activeCategory)
+      ? activeCategory
+      : groups[0]?.category ?? null;
+  const visibleVoices =
+    groups.find((group) => group.category === selectedCategory)?.voices ?? [];
 
   if (!open) return null;
 
@@ -102,20 +132,65 @@ export function VoiceStudioModal({
         </header>
 
         <div className="hide-scrollbar flex-1 space-y-6 overflow-y-auto px-5 py-5">
-          {grouped.length === 0 && (
+          <div className="flex items-center justify-between gap-4 rounded-2xl border border-line px-4 py-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold">Auto-Detect Language</p>
+              <p className="mt-0.5 text-[11px] text-white/45">
+                Switch to a Japanese or Devanagari voice when the script changes.
+              </p>
+            </div>
+            <button
+              type="button"
+              role="switch"
+              aria-checked={autoDetect}
+              aria-label="Auto-detect language"
+              onClick={() => onToggleAutoDetect(!autoDetect)}
+              className={`relative h-6 w-11 shrink-0 rounded-full border transition ${
+                autoDetect ? "border-accent bg-accent" : "border-line bg-white/10"
+              }`}
+            >
+              <span
+                className={`absolute top-0.5 h-[18px] w-[18px] rounded-full bg-white transition-transform ${
+                  autoDetect ? "translate-x-[22px]" : "translate-x-0.5"
+                }`}
+              />
+            </button>
+          </div>
+
+          {groups.length === 0 && (
             <p className="text-xs text-white/40">
               Voices are loading. If this persists, check that the API is reachable.
             </p>
           )}
 
-          {grouped.map((group) => (
-            <div key={group.language}>
-              <p className="text-[10px] font-semibold uppercase tracking-[0.2em] text-white/40">
-                {group.label}
-              </p>
-              <div className="mt-2 grid gap-2 sm:grid-cols-2">
-                {group.voices.map((voice) => {
+          {groups.length > 0 && (
+            <div>
+              <div className="hide-scrollbar flex gap-2 overflow-x-auto pb-1">
+                {groups.map((group) => {
+                  const active = group.category === selectedCategory;
+                  return (
+                    <button
+                      key={group.category}
+                      type="button"
+                      onClick={() => setActiveCategory(group.category)}
+                      className={`shrink-0 rounded-full border px-3 py-1.5 text-[11px] font-medium transition ${
+                        active
+                          ? "border-accent bg-accent text-white"
+                          : "border-line text-white/60 hover:border-accent/50 hover:text-accent"
+                      }`}
+                    >
+                      {group.category}
+                    </button>
+                  );
+                })}
+              </div>
+
+              <div className="mt-3 grid gap-2 sm:grid-cols-2">
+                {visibleVoices.map((voice) => {
                   const active = voice.id === selectedId;
+                  const persona =
+                    (voice.pitch && voice.pitch !== "+0Hz") ||
+                    (voice.rate && voice.rate !== "+0%");
                   return (
                     <button
                       key={voice.id}
@@ -131,12 +206,17 @@ export function VoiceStudioModal({
                       <span className="mt-1 block text-[10px] uppercase tracking-wide opacity-60">
                         {voice.gender} · {voice.language}
                       </span>
+                      {persona && (
+                        <span className="mt-1 block text-[10px] text-accent/80">
+                          Pitch {voice.pitch} · Rate {voice.rate}
+                        </span>
+                      )}
                     </button>
                   );
                 })}
               </div>
             </div>
-          ))}
+          )}
 
           <div className="rounded-2xl border border-line p-4">
             <div className="flex items-center gap-2">
@@ -164,6 +244,8 @@ export function VoiceStudioModal({
                 <option value="en">English</option>
                 <option value="hi">Hindi</option>
                 <option value="sa">Sanskrit / Devanagari</option>
+                <option value="ja">Japanese</option>
+                <option value="zh">Mandarin / Cantonese</option>
               </select>
               <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-line px-4 py-3 text-xs text-white/60 transition hover:border-accent/60">
                 <input

@@ -29,6 +29,7 @@ import {
   updateProgress,
 } from "@/lib/api";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
+import { detectScript, preferredVoiceForScript } from "@/lib/language";
 import {
   getOfflineChapter,
   listOfflinePages,
@@ -86,6 +87,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [voiceId, setVoiceId] = useState(DEFAULT_VOICE_ID);
   const [voices, setVoices] = useState<VoicePreset[]>([]);
   const [voiceOpen, setVoiceOpen] = useState(false);
+  const [autoDetect, setAutoDetect] = useState(true);
   const [companionOpen, setCompanionOpen] = useState(false);
   const [recap, setRecap] = useState<Recap | null>(null);
   const [recapOpen, setRecapOpen] = useState(false);
@@ -118,6 +120,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
       .catch(() => setVoices([]));
     const saved = window.localStorage.getItem("shaberu.voice");
     if (saved) setVoiceId(saved);
+    const savedAutoDetect = window.localStorage.getItem("shaberu.autodetect");
+    if (savedAutoDetect !== null) setAutoDetect(savedAutoDetect === "true");
   }, [refreshOffline]);
 
   useEffect(() => {
@@ -130,6 +134,21 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setVoiceId(next);
     window.localStorage.setItem("shaberu.voice", next);
   };
+
+  const toggleAutoDetect = (next: boolean) => {
+    setAutoDetect(next);
+    window.localStorage.setItem("shaberu.autodetect", String(next));
+  };
+
+  const autoVoiceFor = useCallback(
+    (sentence: string) => {
+      if (!autoDetect) return undefined;
+      const script = detectScript(sentence);
+      if (script === "latin") return undefined;
+      return preferredVoiceForScript(voices, script);
+    },
+    [autoDetect, voices],
+  );
 
   const goToPage = (next: number) => {
     const clamped = Math.min(Math.max(next, 1), Math.max(totalPages, 1));
@@ -163,6 +182,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
       }
       await player.playText(pageText, {
         voiceId,
+        autoVoice: autoVoiceFor,
         meta: { title: `${book.title} — Page ${currentPage}`, docTitle: book.title },
       });
     } catch (cause) {
@@ -175,7 +195,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setDownloading(true);
     setError(null);
     try {
-      const blob = await synthesizeSpeech(pageText, voiceId, "+0%");
+      const blob = await synthesizeSpeech(pageText, voiceId);
       await saveOfflineChapter(book.id, currentPage, blob, book.title);
       await refreshOffline();
     } catch (cause) {
@@ -189,6 +209,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     try {
       await player.playText(data.narration, {
         voiceId,
+        autoVoice: autoVoiceFor,
         meta: { title: `Recap — ${book.title}`, docTitle: book.title },
       });
     } catch (cause) {
@@ -496,6 +517,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
         open={voiceOpen}
         voices={voices}
         selectedId={voiceId}
+        autoDetect={autoDetect}
+        onToggleAutoDetect={toggleAutoDetect}
         onClose={() => {
           setVoiceOpen(false);
           void refreshOffline();

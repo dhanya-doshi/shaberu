@@ -15,7 +15,13 @@ from app.schemas import (
 )
 from app.services import tts
 from app.services.memory import MemoryError
-from app.services.tts import TTSError, VoiceCloneService, get_voice_clone_service
+from app.services.tts import (
+    SpeechService,
+    TTSError,
+    VoiceCloneService,
+    get_speech_service,
+    get_voice_clone_service,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -24,12 +30,13 @@ router = APIRouter(tags=["voice"])
 UNPROCESSABLE_CONTENT = 422
 
 CloneServiceDep = Annotated[VoiceCloneService, Depends(get_voice_clone_service)]
+SpeechServiceDep = Annotated[SpeechService, Depends(get_speech_service)]
 
 
 @router.get(
     "/api/voices",
     response_model=list[VoicePresetOut],
-    summary="List curated neural voice presets",
+    summary="List curated neural voices and personas grouped by accent",
 )
 def list_voices() -> list[VoicePresetOut]:
     return [
@@ -41,6 +48,9 @@ def list_voices() -> list[VoicePresetOut]:
             voice_id=preset.voice,
             description=preset.description,
             engine=preset.engine,
+            category=preset.category,
+            rate=preset.rate,
+            pitch=preset.pitch,
         )
         for preset in tts.list_presets()
     ]
@@ -87,17 +97,20 @@ async def clone_voice(
 
 @router.post(
     "/api/tts/speak",
-    summary="Stream MP3 speech for a text and voice",
+    summary="Stream MP3 speech for a text, voice, rate, and pitch",
     responses={
         200: {"content": {"audio/mpeg": {}}, "description": "Streaming MP3 audio"},
-        422: {"description": "Invalid text, voice, or rate"},
+        422: {"description": "Invalid text, voice, rate, or pitch"},
     },
 )
-async def speak(payload: TTSRequest) -> StreamingResponse:
+async def speak(payload: TTSRequest, service: SpeechServiceDep) -> StreamingResponse:
     try:
-        preset = tts.resolve_voice(payload.voice_id)
-        tts.validate_text(payload.text)
-        rate = tts.normalise_rate(payload.rate)
+        plan = await service.prepare(
+            payload.text,
+            payload.voice_id,
+            payload.rate,
+            payload.pitch,
+        )
     except TTSError as exc:
         raise HTTPException(
             status_code=UNPROCESSABLE_CONTENT,
@@ -105,11 +118,15 @@ async def speak(payload: TTSRequest) -> StreamingResponse:
         ) from exc
 
     return StreamingResponse(
-        tts.stream_speech(payload.text, preset.id, rate),
+        service.stream(plan),
         media_type=tts.MP3_MEDIA_TYPE,
         headers={
             "Content-Disposition": 'inline; filename="speech.mp3"',
             "Cache-Control": "no-store",
             "X-Audio-Format": tts.AUDIO_FORMAT,
+            "X-TTS-Cache": "HIT" if plan.cache_hit else "MISS",
+            "X-Voice": plan.voice,
+            "X-Rate": plan.rate,
+            "X-Pitch": plan.pitch,
         },
     )
