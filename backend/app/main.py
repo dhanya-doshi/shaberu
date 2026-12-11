@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import logging
 import time
 
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.routers import ai, documents, tts
 from app.schemas import HealthResponse
 
+logger = logging.getLogger(__name__)
 settings = get_settings()
 STARTED_AT = time.monotonic()
 
@@ -31,6 +34,32 @@ app.add_middleware(
 app.include_router(documents.router)
 app.include_router(tts.router)
 app.include_router(ai.router)
+
+
+def _cors_headers(request: Request) -> dict[str, str]:
+    """Recreate CORS headers for errors raised outside the CORS middleware."""
+    allowed = settings.allowed_origins
+    origin = request.headers.get("origin")
+    if not origin or not ("*" in allowed or origin in allowed):
+        return {}
+    headers = {
+        "Access-Control-Allow-Origin": "*" if "*" in allowed else origin,
+        "Vary": "Origin",
+    }
+    if settings.allow_credentials and "*" not in allowed:
+        headers["Access-Control-Allow-Credentials"] = "true"
+    return headers
+
+
+@app.exception_handler(Exception)
+async def unhandled_exception_handler(request: Request, exc: Exception) -> JSONResponse:
+    """Always answer with JSON so the frontend never sees an opaque HTML/network error."""
+    logger.exception("Unhandled error on %s %s", request.method, request.url.path)
+    return JSONResponse(
+        status_code=500,
+        content={"detail": "Internal server error."},
+        headers=_cors_headers(request),
+    )
 
 
 def _format_uptime(seconds: float) -> str:

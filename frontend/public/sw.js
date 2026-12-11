@@ -1,5 +1,5 @@
 /* Shaberu service worker: app shell + static asset caching. */
-const CACHE_NAME = "shaberu-shell-v1";
+const CACHE_NAME = "shaberu-shell-v2";
 const PRECACHE = [
   "/",
   "/manifest.json",
@@ -27,6 +27,12 @@ self.addEventListener("activate", (event) => {
       )
       .then(() => self.clients.claim()),
   );
+});
+
+self.addEventListener("message", (event) => {
+  if (event.data && event.data.type === "SKIP_WAITING") {
+    event.waitUntil(self.skipWaiting());
+  }
 });
 
 self.addEventListener("fetch", (event) => {

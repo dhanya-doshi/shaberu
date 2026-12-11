@@ -20,10 +20,6 @@ function sourceLabel(source: string): string {
   return source.toUpperCase();
 }
 
-type FailedAction =
-  | { kind: "file"; file: File }
-  | { kind: "url"; url: string };
-
 export default function LibraryPage() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -32,7 +28,8 @@ export default function LibraryPage() {
   const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [failed, setFailed] = useState<FailedAction | null>(null);
+  const [lastFailedFile, setLastFailedFile] = useState<File | null>(null);
+  const [lastFailedUrl, setLastFailedUrl] = useState<string | null>(null);
   const fileInput = useRef<HTMLInputElement | null>(null);
   const busy = isUploading || isExtracting;
 
@@ -52,58 +49,66 @@ export default function LibraryPage() {
     void refresh();
   }, [refresh]);
 
-  const handleFile = useCallback(async (file: File | undefined) => {
-    if (!file) return;
-    setIsUploading(true);
-    setError(null);
-    setNotice(null);
-    setFailed(null);
-    try {
-      const result = await uploadDocument(file);
-      if (result.persisted && result.document_id) {
-        setNotice(`Added "${result.filename}" — ${result.page_count} page(s).`);
-        await refresh();
-      } else if (result.persisted) {
-        setNotice(`Added "${result.filename}".`);
-        await refresh();
-      } else {
-        setNotice(
-          "Text extracted, but persistent storage is not configured on the server. Add Supabase credentials to save documents.",
-        );
+  const handleFile = useCallback(
+    async (file: File | undefined) => {
+      if (!file) return;
+      setIsUploading(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const result = await uploadDocument(file);
+        // The endpoint only resolves on a 201, so the file is now safely
+        // stored and can no longer be a retry target.
+        setLastFailedFile(null);
+        if (result.persisted && result.document_id) {
+          setNotice(`Added "${result.filename}" — ${result.page_count} page(s).`);
+          await refresh();
+        } else if (result.persisted) {
+          setNotice(`Added "${result.filename}".`);
+          await refresh();
+        } else {
+          setNotice(
+            "Text extracted, but persistent storage is not configured on the server. Add Supabase credentials to save documents.",
+          );
+        }
+      } catch (cause) {
+        // Keep the exact same file until a 201 succeeds so Retry re-sends it.
+        setLastFailedFile(file);
+        setError(errorMessage(cause));
+      } finally {
+        setIsUploading(false);
+        if (fileInput.current) fileInput.current.value = "";
       }
-    } catch (cause) {
-      // Keep the exact same file so Retry can re-send the same request.
-      setFailed({ kind: "file", file });
-      setError(errorMessage(cause));
-    } finally {
-      setIsUploading(false);
-      if (fileInput.current) fileInput.current.value = "";
-    }
-  }, [refresh]);
+    },
+    [refresh],
+  );
 
-  const handleUrlRequest = useCallback(async (target: string) => {
-    setIsExtracting(true);
-    setError(null);
-    setNotice(null);
-    setFailed(null);
-    try {
-      const article = await ingestUrl(target);
-      if (article.persisted) {
-        setNotice(`Added "${article.title || "Article"}".`);
-        setUrl("");
-        await refresh();
-      } else {
-        setNotice(
-          "Article extracted, but persistent storage is not configured on the server.",
-        );
+  const handleUrlRequest = useCallback(
+    async (target: string) => {
+      setIsExtracting(true);
+      setError(null);
+      setNotice(null);
+      try {
+        const article = await ingestUrl(target);
+        setLastFailedUrl(null);
+        if (article.persisted) {
+          setNotice(`Added "${article.title || "Article"}".`);
+          setUrl("");
+          await refresh();
+        } else {
+          setNotice(
+            "Article extracted, but persistent storage is not configured on the server.",
+          );
+        }
+      } catch (cause) {
+        setLastFailedUrl(target);
+        setError(errorMessage(cause));
+      } finally {
+        setIsExtracting(false);
       }
-    } catch (cause) {
-      setFailed({ kind: "url", url: target });
-      setError(errorMessage(cause));
-    } finally {
-      setIsExtracting(false);
-    }
-  }, [refresh]);
+    },
+    [refresh],
+  );
 
   const handleUrl = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
@@ -113,10 +118,10 @@ export default function LibraryPage() {
   };
 
   const handleRetry = () => {
-    if (failed?.kind === "file") {
-      void handleFile(failed.file);
-    } else if (failed?.kind === "url") {
-      void handleUrlRequest(failed.url);
+    if (lastFailedFile) {
+      void handleFile(lastFailedFile);
+    } else if (lastFailedUrl) {
+      void handleUrlRequest(lastFailedUrl);
     } else {
       void refresh();
     }
