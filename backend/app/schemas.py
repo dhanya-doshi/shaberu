@@ -136,3 +136,31 @@ class VoiceCloneResponse(BaseModel):
     sample_url: str
     preview_url: str
     used_fallback: bool
+
+
+class RecapResponse(BaseModel):
+    """Structured recap with markdown and a TTS-ready narration script."""
+
+    document_id: str
+    from_page: int
+    to_page: int
+    markdown: str
+    narration: str
+    provider: str
+    model: str
+
+
+class ChatRequest(BaseModel):
+    """A reader's question about a document."""
+
+    message: str = Field(..., min_length=1, max_length=2000)
+
+
+class ChatResponse(BaseModel):
+    """Grounded answer with page citations."""
+
+    document_id: str
+    answer: str
+    citations: list[int]
+    provider: str
+    model: str

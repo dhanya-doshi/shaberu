@@ -32,6 +32,11 @@ class Settings:
     hf_voice_api: str
     hf_voice_timeout: float
     voice_storage_bucket: str
+    groq_api_key: str | None
+    gemini_model_primary: str
+    gemini_model_secondary: str
+    groq_model: str
+    llm_timeout_seconds: float
 
     @property
     def allow_credentials(self) -> bool:
@@ -58,4 +63,9 @@ def get_settings() -> Settings:
         hf_voice_api=os.getenv("HF_VOICE_API", "/generate"),
         hf_voice_timeout=float(os.getenv("HF_VOICE_TIMEOUT", "25")),
         voice_storage_bucket=os.getenv("VOICE_STORAGE_BUCKET", "voice-samples"),
+        groq_api_key=os.getenv("GROQ_API_KEY"),
+        gemini_model_primary=os.getenv("GEMINI_MODEL_PRIMARY", "gemini-3.8-flash"),
+        gemini_model_secondary=os.getenv("GEMINI_MODEL_SECONDARY", "gemini-3.5-flash-lite"),
+        groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
+        llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "30")),
     )
