@@ -9,6 +9,7 @@ google-genai>=1.0,<2.0
 edge-tts>=6.1,<8.0
 gradio-client>=1.0,<2.0
 mutagen>=1.47,<2.0
+groq>=0.11,<1.0
 
 # Development / CI
 httpx>=0.27,<1.0
