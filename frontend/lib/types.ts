@@ -1,0 +1,101 @@
+export type SourceType = "pdf" | "txt" | "url";
+
+export interface PageText {
+  page: number;
+  text: string;
+}
+
+export interface DocumentSummary {
+  id: string;
+  title: string;
+  source_type: SourceType | string;
+  source_url: string | null;
+  total_pages: number;
+  created_at: string | null;
+}
+
+export interface Progress {
+  document_id: string;
+  current_page: number;
+  current_paragraph: number;
+  updated_at: string | null;
+}
+
+export interface DocumentDetail extends DocumentSummary {
+  pages: PageText[];
+  progress: Progress | null;
+}
+
+export interface UploadResponse {
+  filename: string;
+  kind: string;
+  page_count: number;
+  pages: PageText[];
+  text: string;
+  char_count: number;
+  document_id: string | null;
+  persisted: boolean;
+}
+
+export interface ArticleResponse {
+  url: string;
+  title: string;
+  authors: string[];
+  text: string;
+  char_count: number;
+  document_id: string | null;
+  persisted: boolean;
+}
+
+export interface ChatMessage {
+  id: string;
+  document_id: string;
+  role: "system" | "user" | "assistant";
+  content: string;
+  created_at: string | null;
+}
+
+export interface ChatReply {
+  document_id: string;
+  answer: string;
+  citations: number[];
+  provider: string;
+  model: string;
+}
+
+export interface Recap {
+  document_id: string;
+  from_page: number;
+  to_page: number;
+  markdown: string;
+  narration: string;
+  provider: string;
+  model: string;
+}
+
+export interface VoicePreset {
+  id: string;
+  name: string;
+  language: string;
+  gender: string;
+  voice_id: string;
+  description: string;
+  engine: string;
+}
+
+export interface VoiceProfile {
+  id: string;
+  name: string;
+  engine: string;
+  voice_id: string;
+  language: string;
+  sample_url: string;
+  preview_url: string;
+  used_fallback: boolean;
+}
+
+export interface Passage {
+  page_number: number;
+  chunk_text: string;
+  similarity: number;
+}
