@@ -1,4 +1,4 @@
-"""Tests for the voice studio: presets, streaming TTS, and cloning."""
+"""Tests for the voice studio: presets, streaming TTS, caching, and cloning."""
 
 from __future__ import annotations
 
@@ -12,7 +12,13 @@ from typing import Any, ClassVar
 import pytest
 from app.main import app
 from app.services import tts
-from app.services.tts import TTSError, VoiceCloneService
+from app.services.tts import (
+    SpeechService,
+    TTSCache,
+    TTSError,
+    VoiceCloneService,
+    cache_key,
+)
 from fastapi.testclient import TestClient
 
 
@@ -33,16 +39,72 @@ def make_wav(seconds: float, framerate: int = 8000) -> bytes:
 class FakeCommunicate:
     instances: ClassVar[list[FakeCommunicate]] = []
 
-    def __init__(self, text: str, voice: str, rate: str = "+0%") -> None:
+    def __init__(
+        self,
+        text: str,
+        voice: str,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+    ) -> None:
         self.text = text
         self.voice = voice
         self.rate = rate
+        self.pitch = pitch
         FakeCommunicate.instances.append(self)
 
     async def stream(self) -> Any:
         yield {"type": "audio", "data": b"ID3-first"}
         yield {"type": "WordBoundary", "text": "hello"}
         yield {"type": "audio", "data": b"second"}
+
+
+class FakeCache:
+    def __init__(self) -> None:
+        self.data: dict[str, bytes] = {}
+        self.gets = 0
+        self.puts = 0
+
+    def get(self, key: str) -> bytes | None:
+        self.gets += 1
+        return self.data.get(key)
+
+    def put(self, key: str, data: bytes) -> bool:
+        self.puts += 1
+        self.data[key] = data
+        return True
+
+
+class CacheBucket:
+    def __init__(self) -> None:
+        self.files: dict[str, bytes] = {}
+        self.uploads: list[tuple[str, dict[str, str] | None]] = []
+
+    def download(self, path: str) -> bytes:
+        if path not in self.files:
+            raise RuntimeError("object not found")
+        return self.files[path]
+
+    def upload(
+        self,
+        path: str,
+        data: bytes,
+        options: dict[str, str] | None = None,
+    ) -> None:
+        self.files[path] = data
+        self.uploads.append((path, options))
+
+
+class CacheStorage:
+    def __init__(self) -> None:
+        self.bucket = CacheBucket()
+
+    def from_(self, name: str) -> CacheBucket:
+        return self.bucket
+
+
+class CacheClient:
+    def __init__(self) -> None:
+        self.storage = CacheStorage()
 
 
 class FakeBucket:
@@ -104,6 +166,25 @@ def clear_communicate() -> None:
 
 
 @pytest.fixture
+def cache() -> FakeCache:
+    return FakeCache()
+
+
+@pytest.fixture
+def speech(cache: FakeCache) -> SpeechService:
+    return SpeechService(cache=cache)  # type: ignore[arg-type]
+
+
+@pytest.fixture
+def speck_client(speech: SpeechService) -> TestClient:
+    app.dependency_overrides[tts.get_speech_service] = lambda: speech
+    try:
+        yield TestClient(app)
+    finally:
+        app.dependency_overrides.pop(tts.get_speech_service, None)
+
+
+@pytest.fixture
 def db() -> FakeSupabase:
     return FakeSupabase()
 
@@ -130,24 +211,54 @@ def client(service: VoiceCloneService) -> TestClient:
 # Presets and validation
 # ---------------------------------------------------------------------------
 class TestVoicePresets:
-    def test_required_voices_are_curated(self) -> None:
+    def test_all_requested_voices_are_curated(self) -> None:
         voices = {preset.voice for preset in tts.VOICE_PRESETS}
 
         assert {
-            "en-US-AriaNeural",
+            "en-GB-RyanNeural",
+            "en-GB-ThomasNeural",
             "en-GB-SoniaNeural",
+            "en-GB-LibbyNeural",
+            "ja-JP-NanamiNeural",
+            "ja-JP-KeitaNeural",
+            "zh-CN-YunxiNeural",
+            "zh-CN-XiaoxiaoNeural",
+            "zh-TW-YunJheNeural",
+            "zh-CN-liaoning-XiaobeiNeural",
+            "zh-HK-WanLungNeural",
+            "zh-HK-HiuMaanNeural",
+            "zh-HK-HiuGaaiNeural",
             "en-IN-PrabhatNeural",
-            "en-IN-NeerjaNeural",
+            "en-IN-NeerjaExpressiveNeural",
             "hi-IN-MadhurNeural",
+            "hi-IN-SwaraNeural",
         } <= voices
-        assert {"en-US", "en-GB", "en-IN", "hi-IN", "sa-IN"} <= {
-            preset.language for preset in tts.VOICE_PRESETS
-        }
+
+    def test_categories_cover_every_accent(self) -> None:
+        categories = {preset.category for preset in tts.VOICE_PRESETS}
+
+        assert {
+            "US English",
+            "UK English",
+            "Japanese",
+            "Mandarin",
+            "Cantonese",
+            "Indian English & Hindi",
+            "Sanskrit / Devanagari",
+        } <= categories
+
+    def test_jarvis_persona_bakes_in_pitch_and_rate(self) -> None:
+        preset = tts.resolve_voice("uk-jarvis")
+
+        assert preset.name == "Jarvis (British AI)"
+        assert preset.voice == "en-GB-RyanNeural"
+        assert preset.pitch == "-8Hz"
+        assert preset.rate == "-3%"
+        assert preset.category == "UK English"
 
     def test_preset_ids_and_voices_are_unique(self) -> None:
         ids = [preset.id for preset in tts.VOICE_PRESETS]
         assert len(ids) == len(set(ids))
-        assert len(tts.VOICE_PRESETS) >= 8
 
     def test_uses_compressed_mobile_friendly_format(self) -> None:
         assert tts.AUDIO_FORMAT == "audio-24khz-48kbitrate-mono-mp3"
@@ -163,6 +274,12 @@ class TestVoicePresets:
 
         assert preset.voice == "en-US-AriaNeural"
         assert preset.engine == "edge-tts"
+
+    def test_resolve_native_voice_with_region_infix(self) -> None:
+        preset = tts.resolve_voice("zh-CN-liaoning-XiaobeiNeural")
+
+        assert preset.voice == "zh-CN-liaoning-XiaobeiNeural"
+        assert preset.language == "zh-CN"
 
     def test_unknown_voice_raises(self) -> None:
         with pytest.raises(TTSError):
@@ -182,6 +299,18 @@ class TestParameters:
         with pytest.raises(TTSError):
             tts.normalise_rate(rate)
 
+    @pytest.mark.parametrize(
+        ("given", "expected"),
+        [("+0Hz", "+0Hz"), ("-8Hz", "-8Hz"), ("8Hz", "+8Hz"), ("+40Hz", "+40Hz")],
+    )
+    def test_normalises_pitch(self, given: str, expected: str) -> None:
+        assert tts.normalise_pitch(given) == expected
+
+    @pytest.mark.parametrize("pitch", ["low", "0", "+101Hz", "-200Hz", "8%%"])
+    def test_rejects_invalid_pitch(self, pitch: str) -> None:
+        with pytest.raises(TTSError):
+            tts.normalise_pitch(pitch)
+
     def test_rejects_blank_text(self) -> None:
         with pytest.raises(TTSError):
             tts.validate_text("   ")
@@ -199,7 +328,12 @@ class TestStreaming:
         monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
 
         async def collect() -> list[bytes]:
-            return [chunk async for chunk in tts.stream_speech("Hello", "us-aria", "10%")]
+            return [
+                chunk
+                async for chunk in tts.stream_speech(
+                    "Hello", "us-aria", "10%", "-8Hz"
+                )
+            ]
 
         chunks = asyncio.run(collect())
 
@@ -207,49 +341,174 @@ class TestStreaming:
         communicate = FakeCommunicate.instances[0]
         assert communicate.voice == "en-US-AriaNeural"
         assert communicate.rate == "+10%"
+        assert communicate.pitch == "-8Hz"
 
-    def test_speak_endpoint_streams_mp3(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        async def fake_stream(text: str, voice_id: str, rate: str = "+0%") -> Any:
-            assert text == "Namaste"
-            assert voice_id == "hi-madhur"
-            assert rate == "+0%"
-            yield b"ID3-audio"
+    def test_persona_defaults_apply_when_parameters_omitted(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
 
-        monkeypatch.setattr(tts, "stream_speech", fake_stream)
+        async def collect() -> list[bytes]:
+            return [chunk async for chunk in tts.stream_speech("Hello", "uk-jarvis")]
 
-        response = TestClient(app).post(
+        asyncio.run(collect())
+
+        communicate = FakeCommunicate.instances[0]
+        assert communicate.voice == "en-GB-RyanNeural"
+        assert communicate.rate == "-3%"
+        assert communicate.pitch == "-8Hz"
+
+    def test_streams_chunks_before_synthesis_completes(
+        self, speech: SpeechService, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
+
+        async def collect() -> list[bytes]:
+            plan = await speech.prepare("Hello", "us-aria")
+            generator = speech.stream(plan)
+            first = await generator.__anext__()
+            second = await generator.__anext__()
+            await generator.aclose()
+            return [first, second]
+
+        assert asyncio.run(collect()) == [b"ID3-first", b"second"]
+
+    def test_speak_endpoint_streams_mp3(
+        self, speck_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
+        response = speck_client.post(
             "/api/tts/speak",
-            json={"text": "Namaste", "voice_id": "hi-madhur", "rate": "+0%"},
+            json={
+                "text": "Namaste",
+                "voice_id": "hi-madhur",
+                "rate": "+5%",
+                "pitch": "-4Hz",
+            },
         )
 
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("audio/mpeg")
         assert response.headers["x-audio-format"] == tts.AUDIO_FORMAT
-        assert response.content == b"ID3-audio"
+        assert response.headers["x-tts-cache"] == "MISS"
+        assert response.headers["x-voice"] == "hi-IN-MadhurNeural"
+        assert response.headers["x-rate"] == "+5%"
+        assert response.headers["x-pitch"] == "-4Hz"
+        assert response.content == b"ID3-firstsecond"
 
-    def test_speak_endpoint_rejects_unknown_voice(self) -> None:
-        response = TestClient(app).post(
+    def test_speak_endpoint_rejects_unknown_voice(self, speck_client: TestClient) -> None:
+        response = speck_client.post(
             "/api/tts/speak",
-            json={"text": "Hello", "voice_id": "not-a-voice", "rate": "+0%"},
+            json={"text": "Hello", "voice_id": "not-a-voice"},
         )
 
         assert response.status_code == 422
 
-    def test_speak_endpoint_rejects_invalid_rate(self) -> None:
-        response = TestClient(app).post(
+    def test_speak_endpoint_rejects_invalid_rate(self, speck_client: TestClient) -> None:
+        response = speck_client.post(
             "/api/tts/speak",
             json={"text": "Hello", "voice_id": "us-aria", "rate": "fast"},
         )
 
         assert response.status_code == 422
 
-    def test_voices_endpoint_lists_presets(self) -> None:
+    def test_speak_endpoint_rejects_invalid_pitch(self, speck_client: TestClient) -> None:
+        response = speck_client.post(
+            "/api/tts/speak",
+            json={"text": "Hello", "voice_id": "us-aria", "pitch": "low"},
+        )
+
+        assert response.status_code == 422
+
+    def test_voices_endpoint_lists_grouped_presets(self) -> None:
         response = TestClient(app).get("/api/voices")
 
         assert response.status_code == 200
         body = response.json()
-        assert any(voice["voice_id"] == "en-IN-NeerjaNeural" for voice in body)
+        assert any(voice["voice_id"] == "en-IN-NeerjaExpressiveNeural" for voice in body)
         assert all(voice["engine"] == "edge-tts" for voice in body)
+        assert {"UK English", "Japanese", "Mandarin", "Cantonese"} <= {
+            voice["category"] for voice in body
+        }
+        jarvis = next(voice for voice in body if voice["id"] == "uk-jarvis")
+        assert jarvis["pitch"] == "-8Hz"
+        assert jarvis["rate"] == "-3%"
+
+
+# ---------------------------------------------------------------------------
+# Caching
+# ---------------------------------------------------------------------------
+class TestCaching:
+    def test_cache_key_is_deterministic_and_parameter_sensitive(self) -> None:
+        base = cache_key("Hello", "en-US-AriaNeural", "+0%", "+0Hz")
+
+        assert base == cache_key("Hello", "en-US-AriaNeural", "+0%", "+0Hz")
+        assert base != cache_key("Hello", "en-US-AriaNeural", "+0%", "-8Hz")
+        assert base != cache_key("Hello", "en-GB-RyanNeural", "+0%", "+0Hz")
+        assert len(base) == 64
+
+    def test_repeated_request_served_from_cache(
+        self, speech: SpeechService, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
+
+        async def run() -> tuple[list[bytes], list[bytes]]:
+            first_plan = await speech.prepare("Hello", "us-aria")
+            first = [chunk async for chunk in speech.stream(first_plan)]
+            second_plan = await speech.prepare("Hello", "us-aria")
+            second = [chunk async for chunk in speech.stream(second_plan)]
+            return first, second
+
+        first, second = asyncio.run(run())
+
+        assert first == [b"ID3-first", b"second"]
+        assert second == [b"ID3-firstsecond"]
+        assert len(FakeCommunicate.instances) == 1
+        assert cache.puts == 1
+
+    def test_cache_hit_skips_synthesis(
+        self, speech: SpeechService, cache: FakeCache, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
+        key = cache_key("Hello", "en-US-AriaNeural", "+0%", "+0Hz")
+        cache.data[key] = b"CACHED-MP3"
+
+        async def run() -> list[bytes]:
+            plan = await speech.prepare("Hello", "us-aria")
+            assert plan.cache_hit is True
+            return [chunk async for chunk in speech.stream(plan)]
+
+        assert asyncio.run(run()) == [b"CACHED-MP3"]
+        assert FakeCommunicate.instances == []
+
+    def test_endpoint_reports_cache_hit_on_repeat(
+        self, speck_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeCommunicate)
+        payload = {"text": "Repeat me", "voice_id": "uk-jarvis"}
+
+        first = speck_client.post("/api/tts/speak", json=payload)
+        second = speck_client.post("/api/tts/speak", json=payload)
+
+        assert first.headers["x-tts-cache"] == "MISS"
+        assert second.headers["x-tts-cache"] == "HIT"
+        assert first.content == second.content == b"ID3-firstsecond"
+        assert len(FakeCommunicate.instances) == 1
+        assert FakeCommunicate.instances[0].pitch == "-8Hz"
+
+    def test_supabase_cache_roundtrip(self) -> None:
+        client = CacheClient()
+        cache = TTSCache(client=client, bucket="voice-samples")  # type: ignore[arg-type]
+        key = cache_key("Hello", "en-US-AriaNeural", "+0%", "+0Hz")
+
+        assert cache.get(key) is None
+        assert cache.put(key, b"MP3-BYTES") is True
+        assert cache.get(key) == b"MP3-BYTES"
+
+        path, options = client.storage.bucket.uploads[0]
+        assert path == f"tts-cache/{key}.mp3"
+        assert options == {"content-type": "audio/mpeg", "upsert": "true"}
+        assert cache.get("missing-key") is None
 
 
 # ---------------------------------------------------------------------------
@@ -288,7 +547,7 @@ class TestVoiceCloning:
         monkeypatch.setattr(
             tts,
             "synthesize_edge_tts",
-            lambda text, voice_id, rate="+0%": b"EDGE-FALLBACK",
+            lambda text, voice_id, rate=None, pitch=None: b"EDGE-FALLBACK",
         )
         service = VoiceCloneService(client=db, space_synthesizer=broken_space, timeout=5)
 
