@@ -182,6 +182,13 @@ def get_document(document_id: str, service: MemoryDep) -> DocumentDetail:
         )
 
     document = result["document"]
+    source_url = document.get("source_url")
+    if isinstance(source_url, str) and source_url.strip().lower().startswith(
+        ("blob:", "data:", "javascript:")
+    ):
+        # Defensive cleanup for rows saved by older builds: a browser-only
+        # handle must never reach the reader.
+        document = {**document, "source_url": None}
     pages = _ordered_pages(result.get("pages", []))
     progress = result.get("progress")
     return DocumentDetail(

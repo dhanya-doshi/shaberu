@@ -77,6 +77,17 @@ class TestExtractPdf:
         positions = [document.text.index(word) for word in ("Alpha", "Beta", "Gamma")]
         assert positions == sorted(positions)
 
+    def test_collects_memory_after_extraction(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        pdf = build_pdf(["Body page."])
+        collected: list[bool] = []
+        monkeypatch.setattr(parser.gc, "collect", lambda: collected.append(True))
+
+        parser.extract_pdf(pdf)
+
+        assert collected
+
     def test_empty_payload_raises(self) -> None:
         with pytest.raises(parser.ParserError, match="empty"):
             parser.extract_pdf(b"")

@@ -8,6 +8,7 @@ Two entry points power ingestion:
 
 from __future__ import annotations
 
+import gc
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -129,7 +130,10 @@ def extract_pdf(data: bytes) -> ParsedDocument:
             for index, page in enumerate(document, start=1)
         )
     finally:
+        # Free the underlying MuPDF buffers before returning; large PDFs can
+        # otherwise hold hundreds of MB alive until the next GC cycle.
         document.close()
+        gc.collect()
 
     if not any(page.text for page in pages):
         raise ParserError("No extractable text found in the PDF (it may be scanned).")

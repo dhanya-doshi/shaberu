@@ -31,8 +31,14 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_CHUNK_SIZE = 1200
 DEFAULT_CHUNK_OVERLAP = 200
-EMBED_BATCH_SIZE = 64
+# Small batches keep peak memory well below Render's 512 MB limit: hosted
+# embedding providers materialise every vector in a batch before returning.
+EMBED_BATCH_SIZE = 10
 WRITE_BATCH_SIZE = 200
+
+# Browsers cannot hand these URLs to another process; persisting them turns a
+# temporary client-side handle into a permanently broken document.
+NON_PERSISTABLE_URL_PREFIXES = ("blob:", "data:", "javascript:")
 
 DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url"}
 CHAT_ROLES = {"system", "user", "assistant"}
@@ -208,12 +214,21 @@ class MemoryService:
     def _embed(self, texts: Sequence[str], task_type: str) -> list[list[float]]:
         if not texts:
             return []
-        vectors = self._embedder(texts, task_type)
-        if len(vectors) != len(texts):
-            raise MemoryError("Embedding provider returned the wrong number of vectors.")
-        expected = get_settings().embedding_dimensions
-        if any(len(vector) != expected for vector in vectors):
-            raise MemoryError(f"Embedding provider must return {expected}-dimensional vectors.")
+        vectors: list[list[float]] = []
+        # Batch here (not only inside the default provider) so injected
+        # embedders and the hosted Gemini client both stay under the memory
+        # ceiling on large PDFs.
+        for start in range(0, len(texts), EMBED_BATCH_SIZE):
+            batch = list(texts[start : start + EMBED_BATCH_SIZE])
+            batch_vectors = self._embedder(batch, task_type)
+            if len(batch_vectors) != len(batch):
+                raise MemoryError("Embedding provider returned the wrong number of vectors.")
+            expected = get_settings().embedding_dimensions
+            if any(len(vector) != expected for vector in batch_vectors):
+                raise MemoryError(
+                    f"Embedding provider must return {expected}-dimensional vectors."
+                )
+            vectors.extend(batch_vectors)
         return vectors
 
     # -- writes -------------------------------------------------------------
@@ -251,10 +266,20 @@ class MemoryService:
         if not pages:
             raise MemoryError("Document contains no text to ingest.")
 
+        safe_source_url = (source_url or "").strip() or None
+        if safe_source_url and safe_source_url.lower().startswith(
+            NON_PERSISTABLE_URL_PREFIXES
+        ):
+            # Never store ``blob:``/``data:``/``javascript:`` handles: they only
+            # exist in the browser session that created them and would make the
+            # document unreadable after a refresh or on another device.
+            logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
+            safe_source_url = None
+
         document_row = {
             "title": (title or "").strip() or "Untitled document",
             "source_type": document.kind,
-            "source_url": source_url,
+            "source_url": safe_source_url,
             "total_pages": len(document.pages),
             "created_at": _now_iso(),
         }

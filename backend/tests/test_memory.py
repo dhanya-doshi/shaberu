@@ -228,9 +228,33 @@ class TestIngestDocument:
         assert all(chunk["document_id"] == document_id for chunk in chunks)
         assert all(len(chunk["embedding"]) == EMBEDDING_DIMS for chunk in chunks)
 
-        embedded_texts, task_type = embedder.calls[0]
-        assert task_type == "RETRIEVAL_DOCUMENT"
+        embedded_texts = [text for texts, _ in embedder.calls for text in texts]
         assert embedded_texts == [chunk["chunk_text"] for chunk in chunks]
+        assert all(task_type == "RETRIEVAL_DOCUMENT" for _, task_type in embedder.calls)
+        assert all(len(texts) <= 10 for texts, _ in embedder.calls)
+
+    def test_batches_embeddings_in_groups_of_ten(
+        self, service: MemoryService, embedder: FakeEmbedder
+    ) -> None:
+        pages = [
+            f"Sentence number {index}. " + ("filler " * 60)
+            for index in range(12)
+        ]
+
+        service.ingest_document(make_document(*pages), title="Large Book")
+
+        assert len(embedder.calls) > 1
+        assert all(len(texts) <= 10 for texts, _ in embedder.calls)
+        assert sum(len(texts) for texts, _ in embedder.calls) > 10
+
+    def test_never_stores_browser_blob_urls(self, service: MemoryService, db: FakeSupabase) -> None:
+        service.ingest_document(
+            make_document("Body.", kind="url"),
+            title="Blobbed",
+            source_url="blob:http://localhost:3000/2f4a",
+        )
+
+        assert db.tables["documents"][0]["source_url"] is None
 
     def test_article_ingestion_records_source_url(self, service: MemoryService, db: FakeSupabase) -> None:
         document = make_document("Article body.", kind="url")
@@ -498,13 +522,16 @@ class TestDocumentEndpoints:
 class UnorderedMemory:
     """Stub that returns page rows out of order, with a legacy ``text`` key."""
 
+    def __init__(self, source_url: str | None = None) -> None:
+        self.source_url = source_url
+
     def get_document(self, document_id: str) -> dict[str, Any]:
         return {
             "document": {
                 "id": document_id,
                 "title": "Reopened",
                 "source_type": "pdf",
-                "source_url": None,
+                "source_url": self.source_url,
                 "total_pages": 3,
                 "created_at": None,
             },
@@ -535,3 +562,37 @@ class TestDocumentReopen:
             {"page": 2, "text": "Second page."},
             {"page": 3, "text": "Third page."},
         ]
+
+    def test_detail_endpoint_scrubs_legacy_blob_source_url(self) -> None:
+        stub = UnorderedMemory(source_url="blob:http://localhost:3000/dead")
+        app.dependency_overrides[memory.get_memory_service] = lambda: stub
+        try:
+            response = TestClient(app).get("/api/documents/doc-1")
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+        assert response.status_code == 200
+        assert response.json()["source_url"] is None
+
+
+class ExplodingMemory:
+    def list_documents(self) -> list[dict[str, Any]]:
+        raise RuntimeError("boom")
+
+
+class TestGlobalExceptionHandler:
+    def test_unhandled_errors_return_json_with_cors(self) -> None:
+        app.dependency_overrides[memory.get_memory_service] = ExplodingMemory
+        try:
+            response = TestClient(app, raise_server_exceptions=False).get(
+                "/api/documents",
+                headers={"Origin": "http://localhost:3000"},
+            )
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+        assert response.status_code == 500
+        assert response.headers["content-type"].startswith("application/json")
+        assert response.json() == {"detail": "Internal server error."}
+        assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
+        assert "origin" in response.headers.get("vary", "").lower()
