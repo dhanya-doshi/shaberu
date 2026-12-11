@@ -28,6 +28,10 @@ class Settings:
     gemini_api_key: str | None
     embedding_model: str
     embedding_dimensions: int
+    hf_voice_space: str | None
+    hf_voice_api: str
+    hf_voice_timeout: float
+    voice_storage_bucket: str
 
     @property
     def allow_credentials(self) -> bool:
@@ -50,4 +54,8 @@ def get_settings() -> Settings:
         gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         embedding_model=os.getenv("EMBEDDING_MODEL", "gemini-embedding-001"),
         embedding_dimensions=int(os.getenv("EMBEDDING_DIMENSIONS", "768")),
+        hf_voice_space=os.getenv("HF_VOICE_SPACE") or None,
+        hf_voice_api=os.getenv("HF_VOICE_API", "/generate"),
+        hf_voice_timeout=float(os.getenv("HF_VOICE_TIMEOUT", "25")),
+        voice_storage_bucket=os.getenv("VOICE_STORAGE_BUCKET", "voice-samples"),
     )

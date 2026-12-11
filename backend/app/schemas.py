@@ -103,3 +103,36 @@ class ChatMessage(BaseModel):
     role: str
     content: str
     created_at: datetime | None = None
+
+
+class TTSRequest(BaseModel):
+    """Payload for streaming text-to-speech."""
+
+    text: str = Field(..., min_length=1, max_length=5000)
+    voice_id: str = Field(..., min_length=1, max_length=200, examples=["us-aria"])
+    rate: str = Field(default="+0%", max_length=10, examples=["+0%"])
+
+
+class VoicePresetOut(BaseModel):
+    """A curated neural voice."""
+
+    id: str
+    name: str
+    language: str
+    gender: str
+    voice_id: str
+    description: str
+    engine: str
+
+
+class VoiceCloneResponse(BaseModel):
+    """A registered zero-shot character voice."""
+
+    id: str
+    name: str
+    engine: str
+    voice_id: str
+    language: str
+    sample_url: str
+    preview_url: str
+    used_fallback: bool
