@@ -12,7 +12,11 @@ DEFAULT_ORIGINS = ("http://localhost:3000", "http://localhost:5173")
 def _split_csv(value: str | None) -> tuple[str, ...]:
     if not value:
         return ()
-    return tuple(item.strip() for item in value.split(",") if item.strip())
+    # Origins copied from dashboards often carry a trailing slash; Starlette
+    # compares them verbatim, so normalise before they reach CORSMiddleware.
+    return tuple(
+        item.strip().rstrip("/") for item in value.split(",") if item.strip()
+    )
 
 
 @dataclass(frozen=True)

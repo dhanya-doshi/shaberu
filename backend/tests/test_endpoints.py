@@ -6,6 +6,7 @@ from types import SimpleNamespace
 
 import fitz
 import pytest
+from app import config
 from app.main import app
 from app.services import parser
 from fastapi.testclient import TestClient
@@ -143,3 +144,41 @@ def test_url_endpoint_uses_mocked_metadata(monkeypatch: pytest.MonkeyPatch) -> N
     assert response.status_code == 200
     assert response.json()["title"] == "Mocked Title"
     assert response.json()["authors"] == ["Grace Hopper"]
+
+
+def test_allowed_origins_are_normalised() -> None:
+    assert config._split_csv("https://example.com/, https://app.test/ ,") == (
+        "https://example.com",
+        "https://app.test",
+    )
+
+
+def test_upload_preflight_allows_vercel_preview_origin() -> None:
+    origin = "https://shaberu-preview.vercel.app"
+
+    response = client.options(
+        "/api/documents/upload",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    assert "POST" in response.headers["access-control-allow-methods"]
+    assert "content-type" in response.headers["access-control-allow-headers"].lower()
+
+
+def test_upload_preflight_rejects_unknown_origin() -> None:
+    response = client.options(
+        "/api/documents/upload",
+        headers={
+            "Origin": "https://evil.example.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
