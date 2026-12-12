@@ -12,9 +12,23 @@ import type {
   VoiceProfile,
 } from "./types";
 
-export const API_URL = (
-  process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8000"
-).replace(/\/$/, "");
+const DEFAULT_API_URL = "http://localhost:8000";
+const HEALTH_TIMEOUT_MS = 60_000;
+const UPLOAD_RETRY_DELAY_MS = 3_000;
+
+function resolveApiBase(raw: string | undefined): string {
+  const value = (raw ?? "").trim();
+  if (!value) return DEFAULT_API_URL;
+  // Ignore every trailing slash, then drop a duplicated ``/api`` suffix because
+  // every caller below already prefixes its path with ``/api``.
+  let base = value.replace(/\/+$/, "");
+  while (/\/api$/i.test(base)) {
+    base = base.replace(/\/api$/i, "");
+  }
+  return base || DEFAULT_API_URL;
+}
+
+export const API_URL = resolveApiBase(process.env.NEXT_PUBLIC_API_URL);
 
 export class ApiError extends Error {
   status: number;
@@ -30,6 +44,30 @@ export function errorMessage(error: unknown): string {
   if (error instanceof ApiError) return error.message;
   if (error instanceof Error) return error.message;
   return "Something went wrong. Please try again.";
+}
+
+function describeFetchError(cause: unknown): string {
+  if (cause instanceof DOMException && cause.name === "AbortError") {
+    return "AbortError: the request timed out before the server responded.";
+  }
+  if (cause instanceof Error) {
+    const prefix = cause.name && cause.name !== "Error" ? `${cause.name}: ` : "";
+    const nested = (cause as Error & { cause?: unknown }).cause;
+    const nestedMessage = nested instanceof Error ? ` (${nested.message})` : "";
+    return `${prefix}${cause.message || "no error message"}${nestedMessage}`;
+  }
+  return String(cause);
+}
+
+function isTransientError(error: unknown): boolean {
+  if (error instanceof ApiError) {
+    return error.status === 0 || [502, 503, 504].includes(error.status);
+  }
+  return error instanceof DOMException && error.name === "AbortError";
+}
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 // ---------------------------------------------------------------------------
@@ -196,8 +234,8 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     response = await fetch(`${API_URL}${path}`, init);
   } catch (cause) {
     // A rejected fetch() is a transport problem, never a server response.
-    console.error(`[shaberu] ${method} ${path} network error`, cause);
-    const detail = cause instanceof Error ? cause.message : String(cause);
+    const detail = describeFetchError(cause);
+    console.error(`[shaberu] ${method} ${path} network error: ${detail}`, cause);
     throw new ApiError(
       `Could not reach the Shaberu API at ${API_URL}. ${detail}`,
       0,
@@ -206,8 +244,11 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     const detail = await readError(response);
+    const message = detail.includes(`HTTP ${response.status}`)
+      ? detail
+      : `${detail} (HTTP ${response.status})`;
     console.error(`[shaberu] ${method} ${path} failed with ${response.status}`, detail);
-    throw new ApiError(detail, response.status);
+    throw new ApiError(message, response.status);
   }
 
   if (response.status === 204 || response.headers.get("content-length") === "0") {
@@ -231,6 +272,38 @@ function jsonInit(body: unknown, method = "POST"): RequestInit {
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   };
+}
+
+/**
+ * Wake Render's free container before a multipart upload leaves the browser.
+ * A cold `GET /health` can take tens of seconds; the upload itself must not be
+ * the request that pays that cost.
+ */
+export async function warmUpApi(): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
+  try {
+    await request<unknown>("/health", {
+      method: "GET",
+      cache: "no-store",
+      signal: controller.signal,
+    });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function uploadForm(file: File): FormData {
+  const form = new FormData();
+  form.append("file", file);
+  return form;
+}
+
+function sendUpload(file: File): Promise<unknown> {
+  return request<unknown>("/api/documents/upload", {
+    method: "POST",
+    body: uploadForm(file),
+  });
 }
 
 export function listDocuments(): Promise<DocumentSummary[]> {
@@ -259,13 +332,25 @@ export function updateProgress(
 }
 
 export async function uploadDocument(file: File): Promise<UploadResponse> {
-  const form = new FormData();
-  form.append("file", file);
-  const payload = await request<unknown>("/api/documents/upload", {
-    method: "POST",
-    body: form,
+  // Warm the backend first; a failed ping is non-fatal, so still try upload.
+  await warmUpApi().catch((cause) => {
+    console.warn(
+      `[shaberu] health warm-up failed, attempting upload anyway: ${describeFetchError(cause)}`,
+      cause,
+    );
   });
-  return normalizeUploadResponse(payload);
+
+  try {
+    return normalizeUploadResponse(await sendUpload(file));
+  } catch (cause) {
+    if (!isTransientError(cause)) throw cause;
+    console.warn(
+      `[shaberu] upload failed (${describeFetchError(cause)}); retrying once in 3s`,
+      cause,
+    );
+    await sleep(UPLOAD_RETRY_DELAY_MS);
+    return normalizeUploadResponse(await sendUpload(file));
+  }
 }
 
 export async function ingestUrl(url: string): Promise<ArticleResponse> {
