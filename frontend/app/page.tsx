@@ -82,11 +82,17 @@ export default function LibraryPage() {
 
   const handleRename = useCallback(
     async (id: string, title: string) => {
-      await renameDocument(id, title);
-      updateCachedDocument(id, { title });
+      const documentId = (id ?? "").trim();
+      if (!documentId) {
+        throw new Error(
+          "This document is missing its storage id. Refresh the library and try again.",
+        );
+      }
+      await renameDocument(documentId, title);
+      updateCachedDocument(documentId, { title });
       setDocuments((current) =>
         current.map((document) =>
-          document.id === id ? { ...document, title } : document,
+          document.id === documentId ? { ...document, title } : document,
         ),
       );
       setNotice(`Renamed to “${title}”.`);
@@ -98,9 +104,17 @@ export default function LibraryPage() {
 
   const handleDelete = useCallback(
     async (id: string) => {
-      await deleteDocument(id);
-      removeCachedDocument(id);
-      setDocuments((current) => current.filter((document) => document.id !== id));
+      const documentId = (id ?? "").trim();
+      if (!documentId) {
+        throw new Error(
+          "This document is missing its storage id. Refresh the library and try again.",
+        );
+      }
+      await deleteDocument(documentId);
+      removeCachedDocument(documentId);
+      setDocuments((current) =>
+        current.filter((document) => document.id !== documentId),
+      );
       setNotice("Document deleted.");
       setError(null);
       void refresh();

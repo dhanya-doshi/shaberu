@@ -47,6 +47,10 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
   const [busy, setBusy] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const menuRef = useRef<HTMLDivElement | null>(null);
+  // Older caches stored ``document_id`` and no ``id``; resolve both so a delete
+  // can never be sent to ``/api/documents/`` (which answers with 405).
+  const docId = document.id || document.document_id;
+  const readHref = docId ? `/read/${docId}` : "#";
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -92,10 +96,16 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
     event.preventDefault();
     const nextTitle = draftTitle.trim();
     if (!nextTitle) return;
+    if (!docId) {
+      setDialogError(
+        "This document is missing its storage id. Refresh the library and try again.",
+      );
+      return;
+    }
     setBusy(true);
     setDialogError(null);
     try {
-      await onRename(document.id, nextTitle);
+      await onRename(docId, nextTitle);
       setRenameOpen(false);
     } catch (cause) {
       setDialogError(errorMessage(cause));
@@ -105,10 +115,16 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
   };
 
   const handleDelete = async () => {
+    if (!docId) {
+      setDialogError(
+        "This document is missing its storage id. Refresh the library and try again.",
+      );
+      return;
+    }
     setBusy(true);
     setDialogError(null);
     try {
-      await onDelete(document.id);
+      await onDelete(docId);
       setDeleteOpen(false);
     } catch (cause) {
       setDialogError(errorMessage(cause));
@@ -120,7 +136,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
   return (
     <article className="group relative flex h-full flex-col justify-between rounded-2xl border border-line p-5 transition hover:border-accent/60 hover:bg-white/[0.02]">
       <Link
-        href={`/read/${document.id}`}
+        href={readHref}
         className="absolute inset-0 z-0 rounded-2xl"
         aria-label={`Open ${document.title}`}
       />
@@ -134,7 +150,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
         </div>
         <h3 className="mt-3 line-clamp-2 text-base font-semibold leading-snug tracking-tight">
           <Link
-            href={`/read/${document.id}`}
+            href={readHref}
             className="pointer-events-auto hover:text-accent"
           >
             {document.title}

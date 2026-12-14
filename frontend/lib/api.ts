@@ -323,12 +323,31 @@ export function listDocuments(): Promise<DocumentSummary[]> {
   return request<DocumentSummary[]>("/api/documents");
 }
 
+/**
+ * Reject an empty or legacy-undefined id before it can become
+ * ``DELETE /api/documents/`` (which the router would answer with 405 after a
+ * slash redirect) or ``/api/documents/undefined``.
+ */
+function requireDocumentId(id: string | null | undefined): string {
+  const clean = (id ?? "").trim();
+  if (!clean) {
+    throw new ApiError(
+      "This document is missing its storage id. Refresh the library and try again.",
+      0,
+    );
+  }
+  return clean;
+}
+
 export async function getDocument(id: string): Promise<DocumentDetail> {
-  const payload = await request<unknown>(`/api/documents/${encodeURIComponent(id)}`);
-  const document = normalizeDocumentDetail(payload, id);
+  const documentId = requireDocumentId(id);
+  const payload = await request<unknown>(
+    `/api/documents/${encodeURIComponent(documentId)}`,
+  );
+  const document = normalizeDocumentDetail(payload, documentId);
   if (document.pages.length === 0) {
     console.warn(
-      `[shaberu] document ${id} returned no pages; the reader will show an empty state`,
+      `[shaberu] document ${documentId} returned no pages; the reader will show an empty state`,
     );
   }
   return document;
@@ -383,15 +402,18 @@ export function renameDocument(
   title: string,
 ): Promise<DocumentSummary> {
   return request<DocumentSummary>(
-    `/api/documents/${encodeURIComponent(id)}`,
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}`,
     jsonInit({ title }, "PATCH"),
   );
 }
 
 export function deleteDocument(id: string): Promise<void> {
-  return request<void>(`/api/documents/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
+  return request<void>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}`,
+    {
+      method: "DELETE",
+    },
+  );
 }
 
 /** Move this browser's guest library onto the signed-in account. */

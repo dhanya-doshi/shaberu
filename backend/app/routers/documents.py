@@ -13,6 +13,7 @@ from app.schemas import (
     ArticleResponse,
     ChatMessage,
     ClaimResponse,
+    DeleteResponse,
     DocumentDetail,
     DocumentSummary,
     DocumentUploadResponse,
@@ -289,17 +290,57 @@ def rename_document(
 
 
 @router.delete(
+    "",
+    include_in_schema=False,
+)
+@router.delete(
+    "/",
+    include_in_schema=False,
+)
+def delete_document_without_id() -> None:
+    """Answer an id-less DELETE with JSON instead of a slash redirect.
+
+    Starlette's ``redirect_slashes`` would rewrite ``DELETE /api/documents/``
+    to ``DELETE /api/documents``; the only route there is ``GET``, so the client
+    sees an opaque ``405 Method Not Allowed``. Failing early keeps the error
+    actionable and never downgrades the method.
+    """
+    raise HTTPException(
+        status_code=status.HTTP_400_BAD_REQUEST,
+        detail="A document id is required to delete a document.",
+    )
+
+
+@router.delete(
     "/{document_id}",
-    status_code=status.HTTP_204_NO_CONTENT,
+    response_model=DeleteResponse,
+    status_code=status.HTTP_200_OK,
     summary="Delete a document with its pages, progress and chats",
+)
+@router.delete(
+    "/{document_id}/",
+    response_model=DeleteResponse,
+    status_code=status.HTTP_200_OK,
+    include_in_schema=False,
 )
 def delete_document(
     document_id: str,
     service: MemoryDep,
     identity: IdentityDep,
-) -> None:
+) -> DeleteResponse:
+    """Delete a document regardless of whether the caller sent a trailing slash.
+
+    Returning ``200`` with a small JSON body (instead of a bare ``204``) makes
+    the outcome easy to assert in tests and explicit for older clients.
+    """
+    clean_id = (document_id or "").strip()
+    if not clean_id:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="A document id is required to delete a document.",
+        )
     try:
-        service.delete_document(document_id, identity)
+        service.delete_document(clean_id, identity)
     except DocumentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
@@ -307,6 +348,7 @@ def delete_document(
         ) from exc
     except MemoryError as exc:
         raise _memory_unavailable(exc) from exc
+    return DeleteResponse(deleted=True, document_id=clean_id)
 
 
 def _ordered_pages(rows: list[dict[str, object]]) -> list[Page]:

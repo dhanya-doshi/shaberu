@@ -541,9 +541,26 @@ class MemoryService:
         return updated
 
     def delete_document(self, document_id: str, identity: Identity | None = None) -> None:
-        """Delete a document and every dependent row via ``ON DELETE CASCADE``."""
+        """Delete a document and every dependent row.
+
+        Children are removed explicitly before the parent so older Supabase
+        projects that never received ``ON DELETE CASCADE`` still end up clean.
+        Deleting rows that do not exist (a document with no pages, progress or
+        chats) is a no-op and must never fail the request.
+        """
         if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        for table in (
+            "document_chunks",
+            "chat_messages",
+            "reading_progress",
+            "document_pages",
+        ):
+            self._run(
+                self.client.table(table).delete().eq("document_id", document_id),
+                f"delete {table}",
+            )
 
         query = self._scope(self.client.table("documents").delete(), identity)
         self._run(query.eq("id", document_id), "delete document")
