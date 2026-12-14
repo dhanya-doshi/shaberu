@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
+
 import fitz
 import pytest
 from app.services import parser
+from docx import Document as DocxDocument
 
 
 def build_pdf(pages: list[str]) -> bytes:
@@ -17,6 +20,21 @@ def build_pdf(pages: list[str]) -> bytes:
         return document.tobytes()
     finally:
         document.close()
+
+
+def build_docx(paragraphs: list[str], rows: list[list[str]] | None = None) -> bytes:
+    """Create a small in-memory Word document without touching disk."""
+    document = DocxDocument()
+    for text in paragraphs:
+        document.add_paragraph(text)
+    if rows:
+        table = document.add_table(rows=len(rows), cols=len(rows[0]))
+        for row_index, row in enumerate(rows):
+            for column_index, value in enumerate(row):
+                table.cell(row_index, column_index).text = value
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
 
 
 SAMPLE_HTML = """
@@ -123,6 +141,30 @@ class TestExtractPlainText:
     def test_blank_document_raises(self) -> None:
         with pytest.raises(parser.ParserError, match="empty"):
             parser.extract_plain_text(b"   \n\n  ")
+
+
+class TestExtractDocx:
+    def test_extracts_paragraphs_and_tables(self) -> None:
+        document = parser.extract_docx(
+            build_docx(
+                ["Chapter one.", "Second paragraph."],
+                rows=[["Term", "Definition"]],
+            )
+        )
+
+        assert document.kind == "docx"
+        assert document.page_count == 1
+        assert "Chapter one." in document.pages[0].text
+        assert "Second paragraph." in document.pages[0].text
+        assert "Term | Definition" in document.pages[0].text
+
+    def test_invalid_docx_raises(self) -> None:
+        with pytest.raises(parser.ParserError, match="not a valid .docx"):
+            parser.extract_docx(b"not a zip archive")
+
+    def test_empty_document_raises(self) -> None:
+        with pytest.raises(parser.ParserError, match="No extractable text"):
+            parser.extract_docx(build_docx(["   "]))
 
 
 class TestNormaliseUrl:

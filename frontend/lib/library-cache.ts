@@ -75,3 +75,24 @@ export function clearLibraryCache(): void {
     // Ignore storage failures.
   }
 }
+
+/** Patch one cached row after a rename without waiting for a refetch. */
+export function updateCachedDocument(
+  id: string,
+  patch: Partial<DocumentSummary>,
+): void {
+  const documents = readLibraryCache();
+  if (!documents) return;
+  writeLibraryCache(
+    documents.map((document) =>
+      document.id === id ? { ...document, ...patch } : document,
+    ),
+  );
+}
+
+/** Remove one cached row after a delete so it never flashes back. */
+export function removeCachedDocument(id: string): void {
+  const documents = readLibraryCache();
+  if (!documents) return;
+  writeLibraryCache(documents.filter((document) => document.id !== id));
+}

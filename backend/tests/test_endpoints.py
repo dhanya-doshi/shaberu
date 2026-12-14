@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 from types import SimpleNamespace
 
 import fitz
@@ -10,6 +11,7 @@ from app import config
 from app.main import app
 from app.services import parser
 from app.services.memory import MemoryError, get_memory_service
+from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 
 client = TestClient(app)
@@ -40,6 +42,15 @@ def build_pdf(text: str) -> bytes:
         return document.tobytes()
     finally:
         document.close()
+
+
+def build_docx(paragraphs: list[str]) -> bytes:
+    document = DocxDocument()
+    for paragraph in paragraphs:
+        document.add_paragraph(paragraph)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
 
 
 class PingMemory:
@@ -107,6 +118,25 @@ def test_upload_txt_returns_clean_text() -> None:
     assert body["page_count"] == 1
     assert body["text"] == "Line one.\n\nLine two."
     assert body["char_count"] == len(body["text"])
+
+
+def test_upload_docx_returns_clean_text() -> None:
+    payload = build_docx(["First Word paragraph.", "Second Word paragraph."])
+    files = {
+        "file": (
+            "notes.docx",
+            payload,
+            "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        )
+    }
+
+    response = client.post("/api/documents/upload", files=files)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["kind"] == "docx"
+    assert "First Word paragraph." in body["text"]
+    assert "Second Word paragraph." in body["text"]
 
 
 def test_upload_rejects_unsupported_extension() -> None:

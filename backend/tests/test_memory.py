@@ -11,6 +11,7 @@ import pytest
 from app.main import app
 from app.routers import documents as documents_router
 from app.services import memory
+from app.services.identity import Identity
 from app.services.memory import (
     DocumentNotFoundError,
     MemoryError,
@@ -21,6 +22,9 @@ from app.services.parser import Page, ParsedDocument
 from fastapi.testclient import TestClient
 
 EMBEDDING_DIMS = 768
+GUEST_A = "11111111-1111-4111-8111-111111111111"
+GUEST_B = "22222222-2222-4222-8222-222222222222"
+USER_ONE = "33333333-3333-4333-8333-333333333333"
 
 
 # ---------------------------------------------------------------------------
@@ -58,6 +62,15 @@ class FakeTableQuery:
     def select(self, *_columns: str) -> FakeTableQuery:
         self.columns = list(_columns)
         self.db.select_calls.append((self.table, list(_columns)))
+        return self
+
+    def update(self, row: dict[str, Any]) -> FakeTableQuery:
+        self.operation = "update"
+        self.rows = [row]
+        return self
+
+    def delete(self) -> FakeTableQuery:
+        self.operation = "delete"
         return self
 
     def eq(self, column: str, value: Any) -> FakeTableQuery:
@@ -103,6 +116,26 @@ class FakeTableQuery:
                 else:
                     stored.append(prepared)
             return FakeResponse([dict(row) for row in self.rows])
+
+        if self.operation == "update":
+            changes = dict(self.rows[0])
+            updated: list[dict[str, Any]] = []
+            for row in stored:
+                if all(row.get(column) == value for column, value in self.filters):
+                    row.update(changes)
+                    updated.append(dict(row))
+            return FakeResponse(updated)
+
+        if self.operation == "delete":
+            keep: list[dict[str, Any]] = []
+            removed: list[dict[str, Any]] = []
+            for row in stored:
+                if all(row.get(column) == value for column, value in self.filters):
+                    removed.append(dict(row))
+                else:
+                    keep.append(row)
+            stored[:] = keep
+            return FakeResponse(removed)
 
         if (
             self.operation == "select"
@@ -329,7 +362,15 @@ class TestReadDocuments:
         table, columns = db.select_calls[-1]
         assert table == "documents"
         joined = ",".join(columns)
-        for column in ("id", "title", "source_type", "word_count", "created_at", "updated_at"):
+        for column in (
+            "id",
+            "title",
+            "source_type",
+            "word_count",
+            "created_at",
+            "updated_at",
+            "last_opened_at",
+        ):
             assert column in joined
         assert "total_pages" not in joined
         assert "content" not in joined
@@ -352,6 +393,146 @@ class TestReadDocuments:
 
         assert documents[0]["title"] == "Legacy schema"
         assert db.select_calls[-1][1] == ["id,title,source_type,total_pages,created_at"]
+
+
+# ---------------------------------------------------------------------------
+# Ownership, rename, delete and guest migration
+# ---------------------------------------------------------------------------
+class TestOwnershipAndCrud:
+    def test_ingest_records_guest_owner(self, service: MemoryService, db: FakeSupabase) -> None:
+        service.ingest_document(
+            make_document("Guest body."),
+            title="Guest",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        row = db.tables["documents"][0]
+        assert row["guest_id"] == GUEST_A
+        assert row["user_id"] is None
+
+    def test_ingest_records_signed_in_owner(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        service.ingest_document(
+            make_document("User body."),
+            title="Mine",
+            identity=Identity(user_id=USER_ONE, guest_id=GUEST_A),
+        )
+
+        row = db.tables["documents"][0]
+        assert row["user_id"] == USER_ONE
+        assert row["guest_id"] is None
+
+    def test_list_documents_filters_by_identity(
+        self, service: MemoryService
+    ) -> None:
+        service.ingest_document(
+            make_document("A."), title="A", identity=Identity(guest_id=GUEST_A)
+        )
+        service.ingest_document(
+            make_document("B."), title="B", identity=Identity(guest_id=GUEST_B)
+        )
+        service.ingest_document(make_document("Legacy."), title="Legacy")
+
+        mine = service.list_documents(Identity(guest_id=GUEST_A))
+        theirs = service.list_documents(Identity(guest_id=GUEST_B))
+        all_rows = service.list_documents()
+
+        assert [row["title"] for row in mine] == ["A"]
+        assert [row["title"] for row in theirs] == ["B"]
+        assert len(all_rows) == 3
+
+    def test_get_document_is_scoped(self, service: MemoryService) -> None:
+        document_id = service.ingest_document(
+            make_document("Private."),
+            title="Private",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        assert service.get_document(document_id, Identity(guest_id=GUEST_A)) is not None
+        assert service.get_document(document_id, Identity(guest_id=GUEST_B)) is None
+
+    def test_get_document_touch_sets_last_opened(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Opened."),
+            title="Opened",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        service.get_document(document_id, Identity(guest_id=GUEST_A), touch=True)
+
+        opened = db.tables["documents"][0]["last_opened_at"]
+        assert isinstance(opened, str) and opened
+
+    def test_rename_updates_title_and_updated_at(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Rename me."),
+            title="Old title",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        renamed = service.rename_document(
+            document_id, "  New title  ", Identity(guest_id=GUEST_A)
+        )
+
+        assert renamed["title"] == "New title"
+        assert db.tables["documents"][0]["title"] == "New title"
+        assert db.tables["documents"][0]["updated_at"]
+
+    def test_rename_is_scoped(self, service: MemoryService) -> None:
+        document_id = service.ingest_document(
+            make_document("Rename me."),
+            title="Old title",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        with pytest.raises(DocumentNotFoundError):
+            service.rename_document(document_id, "Hijacked", Identity(guest_id=GUEST_B))
+
+    def test_delete_removes_document_and_is_scoped(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Delete me."),
+            title="Gone",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        with pytest.raises(DocumentNotFoundError):
+            service.delete_document(document_id, Identity(guest_id=GUEST_B))
+
+        service.delete_document(document_id, Identity(guest_id=GUEST_A))
+
+        assert db.tables["documents"] == []
+        assert service.get_document(document_id, Identity(guest_id=GUEST_A)) is None
+
+    def test_claim_moves_only_guest_documents(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        guest_doc = service.ingest_document(
+            make_document("Guest."),
+            title="Guest",
+            identity=Identity(guest_id=GUEST_A),
+        )
+        other_doc = service.ingest_document(
+            make_document("Other."),
+            title="Other",
+            identity=Identity(guest_id=GUEST_B),
+        )
+
+        claimed = service.claim_guest_documents(guest_id=GUEST_A, user_id=USER_ONE)
+
+        assert claimed == 1
+        rows = {row["id"]: row for row in db.tables["documents"]}
+        assert rows[guest_doc]["user_id"] == USER_ONE
+        assert rows[guest_doc]["guest_id"] is None
+        assert rows[other_doc]["user_id"] is None
+        assert service.list_documents(Identity(user_id=USER_ONE))[0]["title"] == "Guest"
+
 
 
 # ---------------------------------------------------------------------------
@@ -481,6 +662,104 @@ class TestDocumentEndpoints:
         assert response.status_code == 200
         assert response.json()[0]["title"] == "Listed"
 
+    def test_list_endpoint_filters_by_guest_header(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        service.ingest_document(
+            make_document("Mine."), title="Mine", identity=Identity(guest_id=GUEST_A)
+        )
+        service.ingest_document(
+            make_document("Theirs."), title="Theirs", identity=Identity(guest_id=GUEST_B)
+        )
+
+        response = client.get("/api/documents", headers={"X-Guest-Id": GUEST_A})
+
+        assert response.status_code == 200
+        assert [row["title"] for row in response.json()] == ["Mine"]
+
+    def test_rename_and_delete_endpoints(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Body."), title="Original", identity=Identity(guest_id=GUEST_A)
+        )
+        headers = {"X-Guest-Id": GUEST_A}
+
+        renamed = client.patch(
+            f"/api/documents/{document_id}",
+            json={"title": "Renamed"},
+            headers=headers,
+        )
+        assert renamed.status_code == 200
+        assert renamed.json()["title"] == "Renamed"
+
+        wrong_guest = client.delete(
+            f"/api/documents/{document_id}", headers={"X-Guest-Id": GUEST_B}
+        )
+        assert wrong_guest.status_code == 404
+
+        deleted = client.delete(f"/api/documents/{document_id}", headers=headers)
+        assert deleted.status_code == 204
+
+        assert client.get(f"/api/documents/{document_id}", headers=headers).status_code == 404
+
+    def test_rename_validates_title(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Body."), title="Original", identity=Identity(guest_id=GUEST_A)
+        )
+
+        response = client.patch(
+            f"/api/documents/{document_id}",
+            json={"title": ""},
+            headers={"X-Guest-Id": GUEST_A},
+        )
+
+        assert response.status_code == 422
+
+    def test_claim_endpoint_migrates_guest_documents(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        service.ingest_document(
+            make_document("Body."), title="Guest work", identity=Identity(guest_id=GUEST_A)
+        )
+
+        response = client.post(
+            "/api/documents/claim",
+            headers={"X-User-Id": USER_ONE, "X-Guest-Id": GUEST_A},
+        )
+
+        assert response.status_code == 200
+        assert response.json() == {"claimed": 1}
+        listed = client.get("/api/documents", headers={"X-User-Id": USER_ONE})
+        assert listed.json()[0]["title"] == "Guest work"
+
+    def test_text_endpoint_creates_document(
+        self, client: TestClient
+    ) -> None:
+        response = client.post(
+            "/api/documents/text",
+            json={"title": "Pasted note", "text": "Hello world.\n\nSecond paragraph."},
+        )
+
+        assert response.status_code == 201
+        body = response.json()
+        assert body["title"] == "Pasted note"
+        assert body["word_count"] == 4
+        assert body["char_count"] > 0
+        assert body["document_id"] is None
+        assert body["persisted"] is False
+
+    def test_text_endpoint_rejects_blank_text(self, client: TestClient) -> None:
+        response = client.post(
+            "/api/documents/text",
+            json={"title": "Blank", "text": "   "},
+        )
+
+        assert response.status_code == 422
+
+
     def test_detail_endpoint(self, client: TestClient, service: MemoryService) -> None:
         document_id = service.ingest_document(make_document("Page one.", "Page two."), title="Detail")
         service.update_progress(document_id, current_page=2)
@@ -560,12 +839,14 @@ class TestDocumentEndpoints:
         response = TestClient(app).post(
             "/api/documents/upload",
             files={"file": ("notes.txt", b"Paragraph one.\n\nParagraph two.", "text/plain")},
+            headers={"X-Guest-Id": GUEST_A},
         )
 
         assert response.status_code == 201
         body = response.json()
         assert body["persisted"] is True
         assert body["document_id"] == db.tables["documents"][0]["id"]
+        assert db.tables["documents"][0]["guest_id"] == GUEST_A
         assert db.tables["document_chunks"]
 
 
@@ -575,7 +856,9 @@ class UnorderedMemory:
     def __init__(self, source_url: str | None = None) -> None:
         self.source_url = source_url
 
-    def get_document(self, document_id: str) -> dict[str, Any]:
+    def get_document(
+        self, document_id: str, identity: Any = None, *, touch: bool = False
+    ) -> dict[str, Any]:
         return {
             "document": {
                 "id": document_id,
@@ -626,7 +909,7 @@ class TestDocumentReopen:
 
 
 class ExplodingMemory:
-    def list_documents(self) -> list[dict[str, Any]]:
+    def list_documents(self, identity: Any = None) -> list[dict[str, Any]]:
         raise RuntimeError("boom")
 
 

@@ -1,4 +1,4 @@
-export type SourceType = "pdf" | "txt" | "url";
+export type SourceType = "pdf" | "txt" | "url" | "docx";
 
 export interface PageText {
   page: number;
@@ -14,6 +14,7 @@ export interface DocumentSummary {
   word_count?: number;
   created_at: string | null;
   updated_at?: string | null;
+  last_opened_at?: string | null;
 }
 
 export interface Progress {
@@ -47,6 +48,14 @@ export interface ArticleResponse {
   char_count: number;
   document_id: string | null;
   persisted: boolean;
+}
+
+export interface TextIngestResponse {
+  document_id: string | null;
+  persisted: boolean;
+  title: string;
+  word_count: number;
+  char_count: number;
 }
 
 export interface ChatMessage {

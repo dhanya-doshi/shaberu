@@ -1,0 +1,271 @@
+"use client";
+
+import Link from "next/link";
+import { useEffect, useRef, useState, type FormEvent } from "react";
+
+import { XIcon } from "@/components/icons";
+import { errorMessage } from "@/lib/api";
+import type { DocumentSummary } from "@/lib/types";
+
+const LISTENING_WORDS_PER_MINUTE = 200;
+
+function sourceLabel(source: string): string {
+  if (source === "pdf") return "PDF";
+  if (source === "url") return "Article";
+  if (source === "docx") return "Word";
+  if (source === "txt") return "Text";
+  return source.toUpperCase();
+}
+
+function metaLabel(document: DocumentSummary): string {
+  const words = document.word_count ?? 0;
+  if (words > 0) {
+    const minutes = Math.max(1, Math.round(words / LISTENING_WORDS_PER_MINUTE));
+    return `${words.toLocaleString()} words · ~${minutes} min`;
+  }
+  return `${document.total_pages || 0} page${(document.total_pages || 0) === 1 ? "" : "s"}`;
+}
+
+function dateLabel(value: string | null | undefined): string {
+  if (!value) return "Just added";
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) return "Just added";
+  return date.toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" });
+}
+
+interface DocumentCardProps {
+  document: DocumentSummary;
+  onRename: (id: string, title: string) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+}
+
+export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps) {
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [renameOpen, setRenameOpen] = useState(false);
+  const [deleteOpen, setDeleteOpen] = useState(false);
+  const [draftTitle, setDraftTitle] = useState(document.title);
+  const [busy, setBusy] = useState(false);
+  const [dialogError, setDialogError] = useState<string | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!menuOpen) return;
+    const onPointerDown = (event: MouseEvent | TouchEvent) => {
+      if (menuRef.current && !menuRef.current.contains(event.target as Node)) {
+        setMenuOpen(false);
+      }
+    };
+    window.document.addEventListener("mousedown", onPointerDown);
+    window.document.addEventListener("touchstart", onPointerDown);
+    return () => {
+      window.document.removeEventListener("mousedown", onPointerDown);
+      window.document.removeEventListener("touchstart", onPointerDown);
+    };
+  }, [menuOpen]);
+
+  useEffect(() => {
+    if (!renameOpen && !deleteOpen) return;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") {
+        setRenameOpen(false);
+        setDeleteOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [renameOpen, deleteOpen]);
+
+  const openRename = () => {
+    setMenuOpen(false);
+    setDraftTitle(document.title);
+    setDialogError(null);
+    setRenameOpen(true);
+  };
+
+  const openDelete = () => {
+    setMenuOpen(false);
+    setDialogError(null);
+    setDeleteOpen(true);
+  };
+
+  const handleRename = async (event: FormEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    const nextTitle = draftTitle.trim();
+    if (!nextTitle) return;
+    setBusy(true);
+    setDialogError(null);
+    try {
+      await onRename(document.id, nextTitle);
+      setRenameOpen(false);
+    } catch (cause) {
+      setDialogError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDelete = async () => {
+    setBusy(true);
+    setDialogError(null);
+    try {
+      await onDelete(document.id);
+      setDeleteOpen(false);
+    } catch (cause) {
+      setDialogError(errorMessage(cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <article className="group relative flex h-full flex-col justify-between rounded-2xl border border-line p-5 transition hover:border-accent/60 hover:bg-white/[0.02]">
+      <Link
+        href={`/read/${document.id}`}
+        className="absolute inset-0 z-0 rounded-2xl"
+        aria-label={`Open ${document.title}`}
+      />
+
+      <div className="pointer-events-none relative z-10">
+        <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-white/40">
+          <span className="rounded-full border border-line px-2 py-0.5 text-accent">
+            {sourceLabel(document.source_type)}
+          </span>
+          <span>{metaLabel(document)}</span>
+        </div>
+        <h3 className="mt-3 line-clamp-2 text-base font-semibold leading-snug tracking-tight">
+          <Link
+            href={`/read/${document.id}`}
+            className="pointer-events-auto hover:text-accent"
+          >
+            {document.title}
+          </Link>
+        </h3>
+      </div>
+
+      <div className="pointer-events-none relative z-10 mt-6 flex items-center justify-between text-xs text-white/35">
+        <span>{dateLabel(document.created_at)}</span>
+        <div ref={menuRef} className="pointer-events-auto relative">
+          <button
+            type="button"
+            aria-label={`Actions for ${document.title}`}
+            aria-expanded={menuOpen}
+            className="flex h-8 w-8 items-center justify-center rounded-lg text-lg leading-none text-white/45 transition hover:bg-white/10 hover:text-white"
+            onClick={() => setMenuOpen((open) => !open)}
+          >
+            ⋮
+          </button>
+          {menuOpen && (
+            <div className="absolute bottom-9 right-0 w-36 overflow-hidden rounded-xl border border-line bg-[#0b0b0b] py-1 text-xs shadow-xl">
+              <button
+                type="button"
+                className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
+                onClick={openRename}
+              >
+                Rename
+              </button>
+              <button
+                type="button"
+                className="block w-full px-3 py-2 text-left text-red-300 transition hover:bg-red-400/10"
+                onClick={openDelete}
+              >
+                Delete
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {renameOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 backdrop-blur-sm sm:items-center">
+          <button
+            type="button"
+            aria-label="Close rename"
+            className="absolute inset-0 cursor-default"
+            onClick={() => setRenameOpen(false)}
+          />
+          <form
+            className="relative w-full max-w-md rounded-3xl border border-line bg-[#0a0a0a] p-6 shadow-2xl"
+            onSubmit={handleRename}
+          >
+            <div className="flex items-start justify-between gap-4">
+              <h2 className="text-lg font-semibold tracking-tight">Rename document</h2>
+              <button
+                type="button"
+                aria-label="Close"
+                className="rounded-full p-1 text-white/50 hover:text-white"
+                onClick={() => setRenameOpen(false)}
+              >
+                <XIcon className="h-5 w-5" />
+              </button>
+            </div>
+            <input
+              className="input mt-5"
+              value={draftTitle}
+              maxLength={300}
+              autoFocus
+              onChange={(event) => setDraftTitle(event.target.value)}
+            />
+            {dialogError && <p className="mt-3 text-xs text-red-300">{dialogError}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setRenameOpen(false)}>
+                Cancel
+              </button>
+              <button type="submit" className="btn-primary" disabled={busy || !draftTitle.trim()}>
+                {busy ? "Saving…" : "Save"}
+              </button>
+            </div>
+          </form>
+        </div>
+      )}
+
+      {deleteOpen && (
+        <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 backdrop-blur-sm sm:items-center">
+          <button
+            type="button"
+            aria-label="Close delete confirmation"
+            className="absolute inset-0 cursor-default"
+            onClick={() => setDeleteOpen(false)}
+          />
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-title"
+            className="relative w-full max-w-md rounded-3xl border border-line bg-[#0a0a0a] p-6 shadow-2xl"
+          >
+            <div className="flex items-start justify-between gap-4">
+              <h2 id="delete-title" className="text-lg font-semibold tracking-tight">
+                Delete “{document.title}”?
+              </h2>
+              <button
+                type="button"
+                aria-label="Close"
+                className="rounded-full p-1 text-white/50 hover:text-white"
+                onClick={() => setDeleteOpen(false)}
+              >
+                <XIcon className="h-5 w-5" />
+              </button>
+            </div>
+            <p className="mt-3 text-sm leading-relaxed text-white/55">
+              This removes the document, its pages, reading progress, and chat history.
+              This cannot be undone.
+            </p>
+            {dialogError && <p className="mt-3 text-xs text-red-300">{dialogError}</p>}
+            <div className="mt-5 flex justify-end gap-2">
+              <button type="button" className="btn-ghost" onClick={() => setDeleteOpen(false)}>
+                Keep it
+              </button>
+              <button
+                type="button"
+                className="inline-flex items-center justify-center rounded-xl bg-red-500/90 px-4 py-3 text-sm font-semibold text-white transition hover:bg-red-500 disabled:opacity-40"
+                onClick={() => void handleDelete()}
+                disabled={busy}
+              >
+                {busy ? "Deleting…" : "Delete"}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </article>
+  );
+}

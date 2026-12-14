@@ -9,6 +9,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 
 from app.schemas import ChatRequest, ChatResponse, RecapResponse
 from app.services import llm
+from app.services.identity import Identity, get_identity
 from app.services.llm import LLMError, LLMService, get_llm_service
 from app.services.memory import (
     DocumentNotFoundError,
@@ -23,6 +24,7 @@ router = APIRouter(prefix="/api/documents", tags=["ai"])
 
 MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
 LLMDep = Annotated[LLMService, Depends(get_llm_service)]
+IdentityDep = Annotated[Identity, Depends(get_identity)]
 
 
 def _memory_unavailable(exc: MemoryError) -> HTTPException:
@@ -50,9 +52,10 @@ def recap_document(
     document_id: str,
     memory_service: MemoryDep,
     llm_service: LLMDep,
+    identity: IdentityDep,
 ) -> RecapResponse:
     try:
-        result = memory_service.get_document(document_id)
+        result = memory_service.get_document(document_id, identity)
     except MemoryError as exc:
         raise _memory_unavailable(exc) from exc
 
@@ -100,9 +103,10 @@ def chat_with_document(
     payload: ChatRequest,
     memory_service: MemoryDep,
     llm_service: LLMDep,
+    identity: IdentityDep,
 ) -> ChatResponse:
     try:
-        document = memory_service.get_document(document_id)
+        document = memory_service.get_document(document_id, identity)
     except MemoryError as exc:
         raise _memory_unavailable(exc) from exc
 
@@ -113,8 +117,10 @@ def chat_with_document(
         )
 
     try:
-        passages = memory_service.search_chunks(document_id, payload.message, match_count=5)
-        history = memory_service.list_chat_messages(document_id)[
+        passages = memory_service.search_chunks(
+            document_id, payload.message, match_count=5, identity=identity
+        )
+        history = memory_service.list_chat_messages(document_id, identity)[
             -llm.MAX_HISTORY_MESSAGES :
         ]
         answer = llm.generate_chat_answer(
@@ -124,11 +130,14 @@ def chat_with_document(
             passages=passages,
             history=history,
         )
-        memory_service.add_chat_message(document_id, role="user", content=payload.message)
+        memory_service.add_chat_message(
+            document_id, role="user", content=payload.message, identity=identity
+        )
         memory_service.add_chat_message(
             document_id,
             role="assistant",
             content=answer.answer,
+            identity=identity,
         )
     except DocumentNotFoundError as exc:
         raise HTTPException(

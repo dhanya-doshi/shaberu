@@ -1,6 +1,8 @@
 import type { Metadata, Viewport } from "next";
 import type { ReactNode } from "react";
 
+import { AuthModal } from "@/components/auth-modal";
+import { AuthProvider } from "@/components/auth-provider";
 import { PlayerProvider } from "@/components/player-provider";
 import { ServiceWorkerRegistrar } from "@/components/service-worker-registrar";
 
@@ -34,10 +36,13 @@ export default function RootLayout({ children }: { children: ReactNode }) {
   return (
     <html lang="en" className="bg-black">
       <body className="min-h-screen bg-black font-sans text-paper antialiased">
-        <PlayerProvider>
-          <ServiceWorkerRegistrar />
-          {children}
-        </PlayerProvider>
+        <AuthProvider>
+          <PlayerProvider>
+            <ServiceWorkerRegistrar />
+            {children}
+            <AuthModal />
+          </PlayerProvider>
+        </AuthProvider>
       </body>
     </html>
   );
