@@ -24,7 +24,7 @@ MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
 app = FastAPI(
     title="Shaberu API",
     version=settings.version,
-    summary="Document ingestion service for PDF uploads and pasted article URLs.",
+    summary="Document ingestion, library, reading and AI services for Shaberu.",
 )
 
 app.add_middleware(

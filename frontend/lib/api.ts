@@ -7,10 +7,12 @@ import type {
   PageText,
   Progress,
   Recap,
+  TextIngestResponse,
   UploadResponse,
   VoicePreset,
   VoiceProfile,
 } from "./types";
+import { getIdentityHeaders } from "./identity";
 
 const DEFAULT_API_URL = "http://localhost:8000";
 const HEALTH_TIMEOUT_MS = 60_000;
@@ -203,7 +205,11 @@ export function normalizeDocumentDetail(
     source_url: firstString(nested.source_url, root.source_url) ?? null,
     total_pages:
       firstNumber(nested.total_pages, root.total_pages, pages.length) ?? pages.length,
+    word_count: firstNumber(nested.word_count, root.word_count) ?? 0,
     created_at: firstString(nested.created_at, root.created_at) ?? null,
+    updated_at: firstString(nested.updated_at, root.updated_at) ?? null,
+    last_opened_at:
+      firstString(nested.last_opened_at, root.last_opened_at) ?? null,
     pages,
     progress: normalizeProgress(root.progress ?? nested.progress),
   };
@@ -229,9 +235,16 @@ async function readError(response: Response): Promise<string> {
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const method = init?.method ?? "GET";
 
+  // Identity travels on every call so the backend can scope the library to the
+  // signed-in user or this browser's guest id.
+  const headers = new Headers(init?.headers);
+  for (const [name, value] of Object.entries(getIdentityHeaders())) {
+    headers.set(name, value);
+  }
+
   let response: Response;
   try {
-    response = await fetch(`${API_URL}${path}`, init);
+    response = await fetch(`${API_URL}${path}`, { ...init, headers });
   } catch (cause) {
     // A rejected fetch() is a transport problem, never a server response.
     const detail = describeFetchError(cause);
@@ -358,6 +371,36 @@ export async function ingestUrl(url: string): Promise<ArticleResponse> {
   return normalizeArticleResponse(payload);
 }
 
+export function ingestText(
+  title: string,
+  text: string,
+): Promise<TextIngestResponse> {
+  return request<TextIngestResponse>("/api/documents/text", jsonInit({ title, text }));
+}
+
+export function renameDocument(
+  id: string,
+  title: string,
+): Promise<DocumentSummary> {
+  return request<DocumentSummary>(
+    `/api/documents/${encodeURIComponent(id)}`,
+    jsonInit({ title }, "PATCH"),
+  );
+}
+
+export function deleteDocument(id: string): Promise<void> {
+  return request<void>(`/api/documents/${encodeURIComponent(id)}`, {
+    method: "DELETE",
+  });
+}
+
+/** Move this browser's guest library onto the signed-in account. */
+export function claimDocuments(): Promise<{ claimed: number }> {
+  return request<{ claimed: number }>("/api/documents/claim", {
+    method: "POST",
+  });
+}
+
 export function getRecap(id: string): Promise<Recap> {
   return request<Recap>(`/api/documents/${encodeURIComponent(id)}/recap`, {
     method: "POST",
@@ -402,8 +445,13 @@ export async function synthesizeSpeech(
   const body: Record<string, string> = { text, voice_id: voiceId };
   if (options?.rate) body.rate = options.rate;
   if (options?.pitch) body.pitch = options.pitch;
+  const headers = new Headers(jsonInit(body).headers);
+  for (const [name, value] of Object.entries(getIdentityHeaders())) {
+    headers.set(name, value);
+  }
   const response = await fetch(`${API_URL}/api/tts/speak`, {
     ...jsonInit(body),
+    headers,
   });
   if (!response.ok) {
     throw new ApiError(await readError(response), response.status);

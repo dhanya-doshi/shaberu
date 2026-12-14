@@ -24,6 +24,7 @@ from google import genai
 from google.genai import types
 
 from app.config import get_settings
+from app.services.identity import Identity
 from app.services.parser import ParsedDocument
 from supabase import Client, create_client
 
@@ -40,13 +41,13 @@ WRITE_BATCH_SIZE = 200
 # temporary client-side handle into a permanently broken document.
 NON_PERSISTABLE_URL_PREFIXES = ("blob:", "data:", "javascript:")
 
-DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url"}
+DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url", "docx"}
 CHAT_ROLES = {"system", "user", "assistant"}
 
 # Columns needed by the library grid. Deliberately excludes page text and
 # embeddings so listing a large shelf stays a small metadata round-trip.
 DOCUMENT_LIST_COLUMNS = (
-    "id,title,source_type,word_count,created_at,updated_at"
+    "id,title,source_type,word_count,created_at,updated_at,last_opened_at"
 )
 # Used only when migration 003 has not reached a Supabase project yet. Still
 # excludes page text and embeddings so the fallback stays lightweight.
@@ -257,12 +258,40 @@ class MemoryService:
             inserted.extend(response.data or [])
         return inserted
 
+    # -- ownership ----------------------------------------------------------
+    @staticmethod
+    def _owner_columns(identity: Identity | None) -> dict[str, Any]:
+        """Columns written on creation so the row belongs to this caller."""
+        if identity is None:
+            return {}
+        if identity.user_id:
+            return {"user_id": identity.user_id, "guest_id": None}
+        if identity.guest_id:
+            return {"user_id": None, "guest_id": identity.guest_id}
+        return {}
+
+    @staticmethod
+    def _scope(query: Any, identity: Identity | None) -> Any:
+        """Restrict a query to the caller's user or guest partition.
+
+        No identity means legacy single-tenant mode (scripts, health checks and
+        pre-auth clients), so the query is returned untouched.
+        """
+        if identity is None:
+            return query
+        if identity.user_id:
+            return query.eq("user_id", identity.user_id)
+        if identity.guest_id:
+            return query.eq("guest_id", identity.guest_id)
+        return query
+
     def ingest_document(
         self,
         document: ParsedDocument,
         *,
         title: str,
         source_url: str | None = None,
+        identity: Identity | None = None,
     ) -> str:
         """Store a parsed document, its pages, and embedded chunks.
 
@@ -295,6 +324,7 @@ class MemoryService:
             "word_count": word_count,
             "created_at": now,
             "updated_at": now,
+            **self._owner_columns(identity),
         }
         created = self._insert("documents", [document_row])
         if not created:
@@ -341,9 +371,10 @@ class MemoryService:
         *,
         current_page: int,
         current_paragraph: int = 0,
+        identity: Identity | None = None,
     ) -> dict[str, Any]:
         """Create or update reading progress for a document."""
-        if self._fetch_document(document_id) is None:
+        if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
         row = {
@@ -359,11 +390,18 @@ class MemoryService:
         data = response.data or []
         return data[0] if data else row
 
-    def add_chat_message(self, document_id: str, *, role: str, content: str) -> dict[str, Any]:
+    def add_chat_message(
+        self,
+        document_id: str,
+        *,
+        role: str,
+        content: str,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
         """Persist a single chat message for a document."""
         if role not in CHAT_ROLES:
             raise MemoryError(f"Unsupported chat role: {role!r}.")
-        if self._fetch_document(document_id) is None:
+        if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
         row = {
@@ -377,19 +415,22 @@ class MemoryService:
         return created[0] if created else row
 
     # -- reads --------------------------------------------------------------
-    def _fetch_document(self, document_id: str) -> dict[str, Any] | None:
-        response = self._run(
-            self.client.table("documents").select("*").eq("id", document_id).limit(1),
-            "fetch document",
+    def _fetch_document(
+        self, document_id: str, identity: Identity | None = None
+    ) -> dict[str, Any] | None:
+        query = self._scope(
+            self.client.table("documents").select("*").eq("id", document_id),
+            identity,
         )
+        response = self._run(query.limit(1), "fetch document")
         data = response.data or []
         return data[0] if data else None
 
-    def list_documents(self) -> list[dict[str, Any]]:
-        """Return lightweight metadata for all documents, newest first."""
+    def list_documents(self, identity: Identity | None = None) -> list[dict[str, Any]]:
+        """Return lightweight metadata for the caller's documents, newest first."""
         try:
             response = self._run(
-                self.client.table("documents")
+                self._scope(self.client.table("documents"), identity)
                 .select(DOCUMENT_LIST_COLUMNS)
                 .order("created_at", desc=True),
                 "list documents",
@@ -398,14 +439,15 @@ class MemoryService:
             cause = exc.__cause__
             if cause is None or "column" not in str(cause).lower():
                 raise
-            # Deployments that have not applied migration 003 yet still get a
-            # fast list; page text is never part of either projection.
+            # Deployments that have not applied migrations 003/004 yet still get
+            # a fast list; page text is never part of either projection.
             logger.warning(
                 "Lightweight document columns missing; using base metadata. "
-                "Apply supabase/migrations/003_library_metadata.sql."
+                "Apply supabase/migrations/003_library_metadata.sql and "
+                "004_auth_ownership_crud.sql."
             )
             response = self._run(
-                self.client.table("documents")
+                self._scope(self.client.table("documents"), identity)
                 .select(DOCUMENT_LIST_FALLBACK_COLUMNS)
                 .order("created_at", desc=True),
                 "list documents",
@@ -423,9 +465,19 @@ class MemoryService:
             "ping documents",
         )
 
-    def get_document(self, document_id: str) -> dict[str, Any] | None:
-        """Return a document with its pages and reading progress."""
-        document = self._fetch_document(document_id)
+    def get_document(
+        self,
+        document_id: str,
+        identity: Identity | None = None,
+        *,
+        touch: bool = False,
+    ) -> dict[str, Any] | None:
+        """Return a document with its pages and reading progress.
+
+        ``touch`` updates ``last_opened_at`` so the dashboard can show a
+        Recently Accessed row. A failed touch never blocks reading.
+        """
+        document = self._fetch_document(document_id, identity)
         if document is None:
             return None
 
@@ -444,15 +496,86 @@ class MemoryService:
             "fetch reading progress",
         )
         progress_rows = progress_response.data or []
+        if touch:
+            self._touch_document(document_id, identity)
         return {
             "document": document,
             "pages": list(pages_response.data or []),
             "progress": progress_rows[0] if progress_rows else None,
         }
 
-    def list_chat_messages(self, document_id: str) -> list[dict[str, Any]]:
+    def _touch_document(self, document_id: str, identity: Identity | None) -> None:
+        try:
+            query = self._scope(
+                self.client.table("documents").update({"last_opened_at": _now_iso()}),
+                identity,
+            )
+            self._run(query.eq("id", document_id), "touch document")
+        except MemoryError:
+            logger.warning("Could not update last_opened_at for %s", document_id)
+
+    def rename_document(
+        self,
+        document_id: str,
+        title: str,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """Rename a document, scoped to the caller."""
+        clean_title = (title or "").strip()
+        if not clean_title:
+            raise MemoryError("A document title is required.")
+        if self._fetch_document(document_id, identity) is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        query = self._scope(
+            self.client.table("documents").update(
+                {"title": clean_title, "updated_at": _now_iso()}
+            ),
+            identity,
+        )
+        self._run(query.eq("id", document_id), "rename document")
+
+        updated = self._fetch_document(document_id, identity)
+        if updated is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+        return updated
+
+    def delete_document(self, document_id: str, identity: Identity | None = None) -> None:
+        """Delete a document and every dependent row via ``ON DELETE CASCADE``."""
+        if self._fetch_document(document_id, identity) is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        query = self._scope(self.client.table("documents").delete(), identity)
+        self._run(query.eq("id", document_id), "delete document")
+
+    def claim_guest_documents(self, *, guest_id: str, user_id: str) -> int:
+        """Move a guest's documents onto a signed-in Supabase user.
+
+        Runs after sign-in so a reader never loses the library they built
+        before creating an account. Already-claimed rows no longer carry the
+        guest id and are left untouched.
+        """
+        response = self._run(
+            self.client.table("documents")
+            .select("id")
+            .eq("guest_id", guest_id),
+            "find guest documents",
+        )
+        rows = response.data or []
+        if not rows:
+            return 0
+
+        update = self.client.table("documents").update(
+            {"user_id": user_id, "guest_id": None}
+        )
+        self._run(update.eq("guest_id", guest_id), "claim guest documents")
+        return len(rows)
+
+    def list_chat_messages(
+        self, document_id: str, identity: Identity | None = None
+    ) -> list[dict[str, Any]]:
         """Return the full chat history for a document, oldest first."""
-        if self._fetch_document(document_id) is None:
+        if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
         response = self._run(
@@ -469,10 +592,13 @@ class MemoryService:
         document_id: str,
         query: str,
         match_count: int = 8,
+        identity: Identity | None = None,
     ) -> list[dict[str, Any]]:
         """Return the document chunks most similar to ``query`` (cosine)."""
         if not query.strip():
             raise MemoryError("A search query is required.")
+        if identity is not None and self._fetch_document(document_id, identity) is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
         vectors = self._embed([query], "RETRIEVAL_QUERY")
         response = self._run(

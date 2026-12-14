@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from datetime import datetime
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 
 class Page(BaseModel):
@@ -15,10 +15,10 @@ class Page(BaseModel):
 
 
 class DocumentUploadResponse(BaseModel):
-    """Response returned after a PDF/TXT upload is parsed."""
+    """Response returned after a PDF, Word, or text upload is parsed."""
 
     filename: str
-    kind: str = Field(..., description="Detected document type: 'pdf' or 'txt'")
+    kind: str = Field(..., description="Detected document type: 'pdf', 'docx', or 'txt'")
     page_count: int
     pages: list[Page]
     text: str
@@ -72,6 +72,47 @@ class DocumentSummary(BaseModel):
     word_count: int = 0
     created_at: datetime | None = None
     updated_at: datetime | None = None
+    last_opened_at: datetime | None = None
+
+
+class RenameRequest(BaseModel):
+    """Payload for renaming a stored document."""
+
+    title: str = Field(..., min_length=1, max_length=300)
+
+    @field_validator("title")
+    @classmethod
+    def _title_must_not_be_blank(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("title must not be blank")
+        return clean
+
+
+class TextRequest(BaseModel):
+    """Payload for creating a document from pasted text."""
+
+    title: str = Field(default="Untitled note", max_length=300)
+    text: str = Field(..., min_length=1, max_length=2_000_000)
+
+
+class TextResponse(BaseModel):
+    """A pasted-text document after it has been parsed and stored."""
+
+    document_id: str | None = Field(
+        default=None,
+        description="Stored document id when Supabase persistence is configured",
+    )
+    persisted: bool = False
+    title: str
+    word_count: int
+    char_count: int
+
+
+class ClaimResponse(BaseModel):
+    """How many guest documents were migrated to a signed-in account."""
+
+    claimed: int
 
 
 class ProgressOut(BaseModel):

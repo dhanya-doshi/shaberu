@@ -111,7 +111,9 @@ class FakeMemory:
         self.saved: list[dict[str, Any]] = []
         self.search_calls: list[tuple[str, int]] = []
 
-    def get_document(self, document_id: str) -> dict[str, Any] | None:
+    def get_document(
+        self, document_id: str, identity: Any = None, *, touch: bool = False
+    ) -> dict[str, Any] | None:
         if self.title is None:
             return None
         progress = (
@@ -139,16 +141,31 @@ class FakeMemory:
             "progress": progress,
         }
 
-    def search_chunks(self, document_id: str, query: str, match_count: int = 8) -> list[dict[str, Any]]:
+    def search_chunks(
+        self,
+        document_id: str,
+        query: str,
+        match_count: int = 8,
+        identity: Any = None,
+    ) -> list[dict[str, Any]]:
         self.search_calls.append((query, match_count))
         if self.search_error is not None:
             raise self.search_error
         return self.passages[:match_count]
 
-    def list_chat_messages(self, document_id: str) -> list[dict[str, Any]]:
+    def list_chat_messages(
+        self, document_id: str, identity: Any = None
+    ) -> list[dict[str, Any]]:
         return list(self.history)
 
-    def add_chat_message(self, document_id: str, *, role: str, content: str) -> dict[str, Any]:
+    def add_chat_message(
+        self,
+        document_id: str,
+        *,
+        role: str,
+        content: str,
+        identity: Any = None,
+    ) -> dict[str, Any]:
         message = {"document_id": document_id, "role": role, "content": content}
         self.saved.append(message)
         return message

@@ -1,38 +1,45 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useState } from "react";
 
-import { BookIcon, LinkIcon, PlusIcon, UploadIcon } from "@/components/icons";
+import { AddContentModal } from "@/components/add-content-modal";
+import { AuthButton } from "@/components/auth-button";
+import { LIBRARY_CHANGED_EVENT } from "@/components/auth-provider";
+import { DocumentCard } from "@/components/document-card";
+import { BookIcon, PlusIcon } from "@/components/icons";
 import { InstallPrompt } from "@/components/install-prompt";
 import {
+  deleteDocument,
   errorMessage,
-  ingestUrl,
   listDocuments,
-  uploadDocument,
+  renameDocument,
 } from "@/lib/api";
-import { readLibraryCache, writeLibraryCache } from "@/lib/library-cache";
+import {
+  readLibraryCache,
+  removeCachedDocument,
+  updateCachedDocument,
+  writeLibraryCache,
+} from "@/lib/library-cache";
 import type { DocumentSummary } from "@/lib/types";
 
-function sourceLabel(source: string): string {
-  if (source === "pdf") return "PDF";
-  if (source === "url") return "Article";
-  if (source === "txt") return "Text";
-  return source.toUpperCase();
+function recentDocuments(documents: DocumentSummary[]): DocumentSummary[] {
+  return documents
+    .filter((document) => Boolean(document.last_opened_at))
+    .sort(
+      (left, right) =>
+        new Date(right.last_opened_at ?? 0).getTime() -
+        new Date(left.last_opened_at ?? 0).getTime(),
+    )
+    .slice(0, 4);
 }
 
 export default function LibraryPage() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [loading, setLoading] = useState(true);
-  const [isUploading, setIsUploading] = useState(false);
-  const [isExtracting, setIsExtracting] = useState(false);
-  const [url, setUrl] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [lastFailedFile, setLastFailedFile] = useState<File | null>(null);
-  const [lastFailedUrl, setLastFailedUrl] = useState<string | null>(null);
-  const fileInput = useRef<HTMLInputElement | null>(null);
-  const busy = isUploading || isExtracting;
+  const [addOpen, setAddOpen] = useState(false);
 
   const refresh = useCallback(async () => {
     try {
@@ -57,87 +64,55 @@ export default function LibraryPage() {
     void refresh();
   }, [refresh]);
 
-  const handleFile = useCallback(
-    async (file: File | undefined) => {
-      if (!file) return;
-      setIsUploading(true);
+  useEffect(() => {
+    // Signing in claims guest documents; adding content changes the library.
+    const onLibraryChanged = () => void refresh();
+    window.addEventListener(LIBRARY_CHANGED_EVENT, onLibraryChanged);
+    return () => window.removeEventListener(LIBRARY_CHANGED_EVENT, onLibraryChanged);
+  }, [refresh]);
+
+  const handleAdded = useCallback(
+    (message: string) => {
+      setNotice(message);
       setError(null);
-      setNotice(null);
-      try {
-        const result = await uploadDocument(file);
-        // The endpoint only resolves on a 201, so the file is now safely
-        // stored and can no longer be a retry target.
-        setLastFailedFile(null);
-        if (result.persisted && result.document_id) {
-          setNotice(`Added "${result.filename}" — ${result.page_count} page(s).`);
-          await refresh();
-        } else if (result.persisted) {
-          setNotice(`Added "${result.filename}".`);
-          await refresh();
-        } else {
-          setNotice(
-            "Text extracted, but persistent storage is not configured on the server. Add Supabase credentials to save documents.",
-          );
-        }
-      } catch (cause) {
-        // Keep the exact same file until a 201 succeeds so Retry re-sends it.
-        setLastFailedFile(file);
-        setError(errorMessage(cause));
-      } finally {
-        setIsUploading(false);
-        if (fileInput.current) fileInput.current.value = "";
-      }
-    },
-    [refresh],
-  );
-
-  const handleUrlRequest = useCallback(
-    async (target: string) => {
-      setIsExtracting(true);
-      setError(null);
-      setNotice(null);
-      try {
-        const article = await ingestUrl(target);
-        setLastFailedUrl(null);
-        if (article.persisted) {
-          setNotice(`Added "${article.title || "Article"}".`);
-          setUrl("");
-          await refresh();
-        } else {
-          setNotice(
-            "Article extracted, but persistent storage is not configured on the server.",
-          );
-        }
-      } catch (cause) {
-        setLastFailedUrl(target);
-        setError(errorMessage(cause));
-      } finally {
-        setIsExtracting(false);
-      }
-    },
-    [refresh],
-  );
-
-  const handleUrl = (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault();
-    const target = url.trim();
-    if (!target) return;
-    void handleUrlRequest(target);
-  };
-
-  const handleRetry = () => {
-    if (lastFailedFile) {
-      void handleFile(lastFailedFile);
-    } else if (lastFailedUrl) {
-      void handleUrlRequest(lastFailedUrl);
-    } else {
       void refresh();
-    }
-  };
+    },
+    [refresh],
+  );
+
+  const handleRename = useCallback(
+    async (id: string, title: string) => {
+      await renameDocument(id, title);
+      updateCachedDocument(id, { title });
+      setDocuments((current) =>
+        current.map((document) =>
+          document.id === id ? { ...document, title } : document,
+        ),
+      );
+      setNotice(`Renamed to “${title}”.`);
+      setError(null);
+      void refresh();
+    },
+    [refresh],
+  );
+
+  const handleDelete = useCallback(
+    async (id: string) => {
+      await deleteDocument(id);
+      removeCachedDocument(id);
+      setDocuments((current) => current.filter((document) => document.id !== id));
+      setNotice("Document deleted.");
+      setError(null);
+      void refresh();
+    },
+    [refresh],
+  );
+
+  const recent = recentDocuments(documents);
 
   return (
     <main className="mx-auto flex min-h-screen w-full max-w-5xl flex-col px-5 pb-24 pt-8 sm:px-8">
-      <header className="flex items-center justify-between gap-4">
+      <header className="flex items-center justify-between gap-3">
         <div className="flex items-center gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-accent/40 bg-accent/10 text-lg font-semibold text-accent">
             喋
@@ -149,10 +124,13 @@ export default function LibraryPage() {
             </p>
           </div>
         </div>
-        <InstallPrompt compact />
+        <div className="flex items-center gap-2">
+          <AuthButton />
+          <InstallPrompt compact />
+        </div>
       </header>
 
-      <section className="mt-14">
+      <section className="mt-12">
         <p className="text-xs uppercase tracking-[0.28em] text-accent">Your library</p>
         <h1 className="mt-4 max-w-2xl text-4xl font-semibold leading-[1.05] tracking-tight sm:text-5xl">
           Read less.
@@ -160,61 +138,23 @@ export default function LibraryPage() {
           Remember more.
         </h1>
         <p className="mt-5 max-w-xl text-sm leading-relaxed text-white/60">
-          Turn books and articles into clean, narrated reading with lock-screen
-          playback, offline chapters, and an AI companion that remembers your place.
+          Bring books, notes, documents, and articles into one narrated library with
+          lock-screen playback, offline chapters, and an AI companion that remembers
+          your place.
         </p>
-      </section>
-
-      <section className="mt-10 grid gap-4 lg:grid-cols-[1.15fr_0.85fr]">
-        <div className="card p-5">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h2 className="text-sm font-semibold">Upload a book</h2>
-              <p className="mt-1 text-xs text-white/45">PDF or plain text · parsed into pages</p>
-            </div>
-            <UploadIcon className="h-5 w-5 text-accent" />
-          </div>
-          <label className="mt-5 flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line px-4 py-8 text-center transition hover:border-accent/60 hover:bg-accent/5">
-            <input
-              ref={fileInput}
-              type="file"
-              accept=".pdf,.txt,application/pdf,text/plain"
-              className="sr-only"
-              disabled={busy}
-              onChange={(event) => void handleFile(event.target.files?.[0])}
-            />
-            <PlusIcon className="h-5 w-5 text-accent" />
-            <span className="text-sm font-medium">
-              {busy ? "Working…" : "Choose a PDF or TXT"}
-            </span>
-            <span className="text-xs text-white/40">Max 25 MB · text-based PDFs</span>
-          </label>
-        </div>
-
-        <form onSubmit={handleUrl} className="card flex flex-col p-5">
-          <div className="flex items-start justify-between gap-4">
-            <div>
-              <h2 className="text-sm font-semibold">Paste an article</h2>
-              <p className="mt-1 text-xs text-white/45">Clean text · ads and nav removed</p>
-            </div>
-            <LinkIcon className="h-5 w-5 text-accent" />
-          </div>
-          <input
-            className="input mt-5"
-            placeholder="https://example.com/article"
-            inputMode="url"
-            value={url}
-            disabled={busy}
-            onChange={(event) => setUrl(event.target.value)}
-          />
-          <button type="submit" className="btn-primary mt-auto pt-3" disabled={busy || !url.trim()}>
-            {busy ? "Extracting…" : "Add article"}
+        <div className="mt-7 flex flex-wrap items-center gap-3">
+          <button type="button" className="btn-primary" onClick={() => setAddOpen(true)}>
+            <PlusIcon className="h-4 w-4" />
+            Add Content
           </button>
-        </form>
+          <span className="text-xs text-white/40">
+            PDF · Word · text · article URL · pasted text
+          </span>
+        </div>
       </section>
 
       {(notice || error) && (
-        <div className="mt-4 space-y-2">
+        <div className="mt-6 space-y-2">
           {notice && (
             <p className="rounded-xl border border-accent/30 bg-accent/5 px-4 py-3 text-xs text-accent">
               {notice}
@@ -226,8 +166,7 @@ export default function LibraryPage() {
               <button
                 type="button"
                 className="text-accent underline-offset-4 hover:underline disabled:opacity-50"
-                disabled={busy}
-                onClick={handleRetry}
+                onClick={() => void refresh()}
               >
                 Retry
               </button>
@@ -236,7 +175,40 @@ export default function LibraryPage() {
         </div>
       )}
 
-      <section className="mt-12">
+      {recent.length > 0 && (
+        <section className="mt-10">
+          <div className="flex items-end justify-between">
+            <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-white/50">
+              Recently accessed
+            </h2>
+            <span className="text-xs text-white/30">Pick up where you left off</span>
+          </div>
+          <ul className="mt-3 flex gap-3 overflow-x-auto pb-2">
+            {recent.map((document) => (
+              <li key={document.id} className="shrink-0">
+                <Link
+                  href={`/read/${document.id}`}
+                  className="flex h-24 w-56 flex-col justify-between rounded-2xl border border-line px-4 py-3 transition hover:border-accent/60 hover:bg-white/[0.02]"
+                >
+                  <span className="line-clamp-2 text-sm font-medium leading-snug">
+                    {document.title}
+                  </span>
+                  <span className="text-[10px] uppercase tracking-[0.18em] text-white/35">
+                    {document.last_opened_at
+                      ? new Date(document.last_opened_at).toLocaleDateString(undefined, {
+                          month: "short",
+                          day: "numeric",
+                        })
+                      : "Recently"}
+                  </span>
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
+
+      <section className="mt-10">
         <div className="flex items-end justify-between">
           <h2 className="text-sm font-semibold uppercase tracking-[0.18em] text-white/50">
             Documents
@@ -249,7 +221,10 @@ export default function LibraryPage() {
         {loading ? (
           <div className="mt-4 grid gap-3 sm:grid-cols-2">
             {[0, 1, 2, 3].map((key) => (
-              <div key={key} className="h-28 animate-pulse rounded-2xl border border-line bg-white/[0.02]" />
+              <div
+                key={key}
+                className="h-28 animate-pulse rounded-2xl border border-line bg-white/[0.02]"
+              />
             ))}
           </div>
         ) : documents.length === 0 ? (
@@ -257,43 +232,22 @@ export default function LibraryPage() {
             <BookIcon className="h-7 w-7 text-white/25" />
             <p className="mt-4 text-sm font-medium">Your library is quiet.</p>
             <p className="mt-1 max-w-xs text-xs text-white/40">
-              Upload a PDF or paste an article to start listening.
+              Add a PDF, document, article, or a few pasted paragraphs to start listening.
             </p>
+            <button type="button" className="btn-primary mt-6" onClick={() => setAddOpen(true)}>
+              <PlusIcon className="h-4 w-4" />
+              Add your first item
+            </button>
           </div>
         ) : (
           <ul className="mt-4 grid gap-3 sm:grid-cols-2">
             {documents.map((document) => (
               <li key={document.id}>
-                <Link
-                  href={`/read/${document.id}`}
-                  className="group flex h-full flex-col justify-between rounded-2xl border border-line p-5 transition hover:border-accent/60 hover:bg-white/[0.02]"
-                >
-                  <div>
-                    <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-white/40">
-                      <span className="rounded-full border border-line px-2 py-0.5 text-accent">
-                        {sourceLabel(document.source_type)}
-                      </span>
-                      <span>
-                        {document.word_count && document.word_count > 0
-                          ? `${document.word_count.toLocaleString()} words`
-                          : `${document.total_pages} pages`}
-                      </span>
-                    </div>
-                    <h3 className="mt-3 text-base font-semibold leading-snug tracking-tight">
-                      {document.title}
-                    </h3>
-                  </div>
-                  <div className="mt-6 flex items-center justify-between text-xs text-white/35">
-                    <span>
-                      {document.created_at
-                        ? new Date(document.created_at).toLocaleDateString()
-                        : "Just added"}
-                    </span>
-                    <span className="text-accent opacity-0 transition group-hover:opacity-100">
-                      Open →
-                    </span>
-                  </div>
-                </Link>
+                <DocumentCard
+                  document={document}
+                  onRename={handleRename}
+                  onDelete={handleDelete}
+                />
               </li>
             ))}
           </ul>
@@ -303,6 +257,8 @@ export default function LibraryPage() {
       <footer className="mt-auto pt-16 text-center text-[11px] text-white/25">
         Shaberu · listen, read, remember. Works offline once chapters are downloaded.
       </footer>
+
+      <AddContentModal open={addOpen} onClose={() => setAddOpen(false)} onAdded={handleAdded} />
     </main>
   );
 }

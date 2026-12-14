@@ -12,15 +12,20 @@ from app.config import get_settings
 from app.schemas import (
     ArticleResponse,
     ChatMessage,
+    ClaimResponse,
     DocumentDetail,
     DocumentSummary,
     DocumentUploadResponse,
     Page,
     ProgressOut,
     ProgressUpdate,
+    RenameRequest,
+    TextRequest,
+    TextResponse,
     UrlRequest,
 )
 from app.services import parser
+from app.services.identity import Identity, get_identity
 from app.services.memory import (
     DocumentNotFoundError,
     MemoryError,
@@ -35,10 +40,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/api/documents", tags=["documents"])
 
 PDF_SUFFIXES = {".pdf"}
-TEXT_SUFFIXES = {".txt", ".text", ".md"}
+DOCX_SUFFIXES = {".docx"}
+TEXT_SUFFIXES = {".txt", ".text", ".md", ".markdown"}
 UNPROCESSABLE_CONTENT = 422
 
 MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
+IdentityDep = Annotated[Identity, Depends(get_identity)]
 
 
 def _persistence_enabled() -> bool:
@@ -51,6 +58,7 @@ def _persist_document(
     *,
     title: str,
     source_url: str | None = None,
+    identity: Identity | None = None,
 ) -> str | None:
     """Best-effort persistence: parsing still succeeds if memory is offline."""
     if not _persistence_enabled():
@@ -60,6 +68,7 @@ def _persist_document(
             document,
             title=title,
             source_url=source_url,
+            identity=identity,
         )
     except MemoryError as exc:
         logger.warning("Document persistence failed: %s", exc)
@@ -78,15 +87,18 @@ def _memory_unavailable(exc: MemoryError) -> HTTPException:
     "/upload",
     response_model=DocumentUploadResponse,
     status_code=status.HTTP_201_CREATED,
-    summary="Upload and parse a PDF or TXT document",
+    summary="Upload and parse a PDF, Word, or text document",
 )
-async def upload_document(file: Annotated[UploadFile, File()]) -> DocumentUploadResponse:
+async def upload_document(
+    file: Annotated[UploadFile, File()],
+    identity: IdentityDep,
+) -> DocumentUploadResponse:
     filename = Path(file.filename or "upload").name
     suffix = Path(filename).suffix.lower()
-    if suffix not in PDF_SUFFIXES | TEXT_SUFFIXES:
+    if suffix not in PDF_SUFFIXES | DOCX_SUFFIXES | TEXT_SUFFIXES:
         raise HTTPException(
             status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
-            detail="Only PDF and plain-text (.txt) files are supported.",
+            detail="Only PDF, Word (.docx), and text (.txt/.md) files are supported.",
         )
 
     data = await file.read()
@@ -98,14 +110,19 @@ async def upload_document(file: Annotated[UploadFile, File()]) -> DocumentUpload
         )
 
     try:
-        document = parser.extract_pdf(data) if suffix in PDF_SUFFIXES else parser.extract_plain_text(data)
+        if suffix in PDF_SUFFIXES:
+            document = parser.extract_pdf(data)
+        elif suffix in DOCX_SUFFIXES:
+            document = parser.extract_docx(data)
+        else:
+            document = parser.extract_plain_text(data)
     except parser.ParserError as exc:
         raise HTTPException(
             status_code=UNPROCESSABLE_CONTENT,
             detail=str(exc),
         ) from exc
 
-    document_id = _persist_document(document, title=filename)
+    document_id = _persist_document(document, title=filename, identity=identity)
 
     return DocumentUploadResponse(
         filename=filename,
@@ -120,11 +137,38 @@ async def upload_document(file: Annotated[UploadFile, File()]) -> DocumentUpload
 
 
 @router.post(
+    "/text",
+    response_model=TextResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a document from pasted text",
+)
+def create_text_document(payload: TextRequest, identity: IdentityDep) -> TextResponse:
+    text = parser.clean_text(payload.text)
+    if not text:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail="The pasted text is empty.",
+        )
+
+    title = (payload.title or "").strip() or "Untitled note"
+    parsed = ParsedDocument(kind="txt", pages=(ParsedPage(number=1, text=text),))
+    document_id = _persist_document(parsed, title=title, identity=identity)
+
+    return TextResponse(
+        document_id=document_id,
+        persisted=document_id is not None,
+        title=title,
+        word_count=len(text.split()),
+        char_count=len(text),
+    )
+
+
+@router.post(
     "/url",
     response_model=ArticleResponse,
     summary="Extract a clean article from a URL",
 )
-def ingest_url(payload: UrlRequest) -> ArticleResponse:
+def ingest_url(payload: UrlRequest, identity: IdentityDep) -> ArticleResponse:
     try:
         article = parser.extract_article(payload.url)
     except parser.ParserError as exc:
@@ -138,6 +182,7 @@ def ingest_url(payload: UrlRequest) -> ArticleResponse:
         parsed,
         title=article.title or "Untitled article",
         source_url=article.url,
+        identity=identity,
     )
 
     return ArticleResponse(
@@ -156,12 +201,30 @@ def ingest_url(payload: UrlRequest) -> ArticleResponse:
     response_model=list[DocumentSummary],
     summary="List stored documents",
 )
-def list_documents(service: MemoryDep) -> list[DocumentSummary]:
+def list_documents(service: MemoryDep, identity: IdentityDep) -> list[DocumentSummary]:
     try:
-        documents = service.list_documents()
+        documents = service.list_documents(identity)
     except MemoryError as exc:
         raise _memory_unavailable(exc) from exc
     return [DocumentSummary.model_validate(row) for row in documents]
+
+
+@router.post(
+    "/claim",
+    response_model=ClaimResponse,
+    summary="Move this guest's documents onto the signed-in account",
+)
+def claim_documents(service: MemoryDep, identity: IdentityDep) -> ClaimResponse:
+    if not identity.user_id or not identity.guest_id:
+        return ClaimResponse(claimed=0)
+    try:
+        claimed = service.claim_guest_documents(
+            guest_id=identity.guest_id,
+            user_id=identity.user_id,
+        )
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
+    return ClaimResponse(claimed=claimed)
 
 
 @router.get(
@@ -169,9 +232,13 @@ def list_documents(service: MemoryDep) -> list[DocumentSummary]:
     response_model=DocumentDetail,
     summary="Get a document with pages and reading progress",
 )
-def get_document(document_id: str, service: MemoryDep) -> DocumentDetail:
+def get_document(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> DocumentDetail:
     try:
-        result = service.get_document(document_id)
+        result = service.get_document(document_id, identity, touch=True)
     except MemoryError as exc:
         raise _memory_unavailable(exc) from exc
 
@@ -196,6 +263,50 @@ def get_document(document_id: str, service: MemoryDep) -> DocumentDetail:
         pages=pages,
         progress=ProgressOut.model_validate(progress) if progress else None,
     )
+
+
+@router.patch(
+    "/{document_id}",
+    response_model=DocumentSummary,
+    summary="Rename a document",
+)
+def rename_document(
+    document_id: str,
+    payload: RenameRequest,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> DocumentSummary:
+    try:
+        document = service.rename_document(document_id, payload.title, identity)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
+    return DocumentSummary.model_validate(document)
+
+
+@router.delete(
+    "/{document_id}",
+    status_code=status.HTTP_204_NO_CONTENT,
+    summary="Delete a document with its pages, progress and chats",
+)
+def delete_document(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> None:
+    try:
+        service.delete_document(document_id, identity)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise _memory_unavailable(exc) from exc
 
 
 def _ordered_pages(rows: list[dict[str, object]]) -> list[Page]:
@@ -230,12 +341,14 @@ def update_progress(
     document_id: str,
     payload: ProgressUpdate,
     service: MemoryDep,
+    identity: IdentityDep,
 ) -> ProgressOut:
     try:
         progress = service.update_progress(
             document_id,
             current_page=payload.current_page,
             current_paragraph=payload.current_paragraph,
+            identity=identity,
         )
     except DocumentNotFoundError as exc:
         raise HTTPException(
@@ -253,9 +366,13 @@ def update_progress(
     response_model=list[ChatMessage],
     summary="Get the full chat history for a document",
 )
-def list_chats(document_id: str, service: MemoryDep) -> list[ChatMessage]:
+def list_chats(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> list[ChatMessage]:
     try:
-        messages = service.list_chat_messages(document_id)
+        messages = service.list_chat_messages(document_id, identity)
     except DocumentNotFoundError as exc:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,

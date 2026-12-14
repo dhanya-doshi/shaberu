@@ -1,14 +1,17 @@
 """Document parsing services.
 
-Two entry points power ingestion:
+Entry points power ingestion:
 
 * :func:`extract_pdf` turns a PDF byte stream into page-indexed, cleaned text.
+* :func:`extract_plain_text` handles ``.txt``/``.md`` sources.
+* :func:`extract_docx` reads Word ``.docx`` documents.
 * :func:`extract_article` turns a URL into a structured, boilerplate-free article.
 """
 
 from __future__ import annotations
 
 import gc
+import io
 import ipaddress
 import re
 from dataclasses import dataclass
@@ -16,6 +19,7 @@ from urllib.parse import urlsplit
 
 import fitz  # PyMuPDF
 import trafilatura
+from docx import Document as DocxDocument
 
 
 class ParserError(ValueError):
@@ -151,6 +155,32 @@ def extract_plain_text(data: bytes) -> ParsedDocument:
     if not text:
         raise ParserError("The uploaded text file is empty.")
     return ParsedDocument(kind="txt", pages=(Page(number=1, text=text),))
+
+
+def extract_docx(data: bytes) -> ParsedDocument:
+    """Extract clean text from a Word ``.docx`` document.
+
+    Paragraphs and table cells are flattened into one page of readable text.
+    Legacy binary ``.doc`` files are not ZIP archives and are rejected here.
+    """
+    if not data:
+        raise ParserError("The uploaded document is empty.")
+    try:
+        document = DocxDocument(io.BytesIO(data))
+    except Exception as exc:  # python-docx raises several zip/XML errors
+        raise ParserError("The uploaded file is not a valid .docx document.") from exc
+
+    blocks = [paragraph.text for paragraph in document.paragraphs if paragraph.text.strip()]
+    for table in document.tables:
+        for row in table.rows:
+            cells = [cell.text.strip() for cell in row.cells if cell.text.strip()]
+            if cells:
+                blocks.append(" | ".join(cells))
+
+    text = clean_text("\n\n".join(blocks))
+    if not text:
+        raise ParserError("No extractable text found in the document.")
+    return ParsedDocument(kind="docx", pages=(Page(number=1, text=text),))
 
 
 def normalise_url(url: str) -> str:
