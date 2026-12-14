@@ -7,6 +7,8 @@ export interface PageText {
 
 export interface DocumentSummary {
   id: string;
+  /** Legacy alias emitted by older caches; normalized into ``id`` on read. */
+  document_id?: string | null;
   title: string;
   source_type: SourceType | string;
   source_url: string | null;

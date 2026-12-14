@@ -699,9 +699,54 @@ class TestDocumentEndpoints:
         assert wrong_guest.status_code == 404
 
         deleted = client.delete(f"/api/documents/{document_id}", headers=headers)
-        assert deleted.status_code == 204
+        assert deleted.status_code == 200
+        assert deleted.json() == {"deleted": True, "document_id": document_id}
 
         assert client.get(f"/api/documents/{document_id}", headers=headers).status_code == 404
+
+    def test_delete_trailing_slash_returns_200_not_405(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        """A trailing slash must hit DELETE directly instead of redirecting.
+
+        Redirecting ``DELETE /api/documents/{id}/`` onto the no-slash path used
+        to fall through to the ``GET`` route and surface an opaque ``405``.
+        """
+        document_id = service.ingest_document(
+            make_document("Body."), title="Slash", identity=Identity(guest_id=GUEST_A)
+        )
+
+        response = client.delete(
+            f"/api/documents/{document_id}/", headers={"X-Guest-Id": GUEST_A}
+        )
+
+        assert response.status_code == 200
+        assert response.json()["document_id"] == document_id
+
+    def test_delete_without_id_returns_400_not_405(self, client: TestClient) -> None:
+        """An empty id must fail with a clear 400, never a method downgrade."""
+        response = client.delete("/api/documents/", headers={"X-Guest-Id": GUEST_A})
+
+        assert response.status_code == 400
+        assert "document id" in response.json()["detail"].lower()
+
+    def test_delete_works_with_no_child_rows(
+        self, client: TestClient, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        """Documents saved without pages, progress or chats still delete cleanly."""
+        document_id = service.ingest_document(
+            make_document("Body."), title="Only parent", identity=Identity(guest_id=GUEST_A)
+        )
+        # Simulate a legacy row whose children were never written.
+        for table in ("document_pages", "document_chunks", "reading_progress", "chat_messages"):
+            db.tables[table] = []
+
+        response = client.delete(
+            f"/api/documents/{document_id}", headers={"X-Guest-Id": GUEST_A}
+        )
+
+        assert response.status_code == 200
+        assert db.tables["documents"] == []
 
     def test_rename_validates_title(
         self, client: TestClient, service: MemoryService

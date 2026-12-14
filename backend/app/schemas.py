@@ -115,6 +115,13 @@ class ClaimResponse(BaseModel):
     claimed: int
 
 
+class DeleteResponse(BaseModel):
+    """Confirmation returned after a document and its children are removed."""
+
+    deleted: bool = True
+    document_id: str
+
+
 class ProgressOut(BaseModel):
     """Reading progress for a document."""
 

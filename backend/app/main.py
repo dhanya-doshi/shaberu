@@ -32,6 +32,8 @@ app.add_middleware(
     allow_origins=list(settings.allowed_origins),
     allow_origin_regex=r"https://.*\.vercel\.app",
     allow_credentials=settings.allow_credentials,
+    # "*" includes DELETE (document removal) and the OPTIONS preflight browsers
+    # send before it, so cross-origin library mutations are never blocked.
     allow_methods=["*"],
     allow_headers=["*"],
 )
