@@ -68,8 +68,10 @@ class DocumentSummary(BaseModel):
     title: str
     source_type: str
     source_url: str | None = None
-    total_pages: int
+    total_pages: int = 0
+    word_count: int = 0
     created_at: datetime | None = None
+    updated_at: datetime | None = None
 
 
 class ProgressOut(BaseModel):

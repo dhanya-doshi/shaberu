@@ -9,6 +9,7 @@ import pytest
 from app import config
 from app.main import app
 from app.services import parser
+from app.services.memory import MemoryError, get_memory_service
 from fastapi.testclient import TestClient
 
 client = TestClient(app)
@@ -41,8 +42,26 @@ def build_pdf(text: str) -> bytes:
         document.close()
 
 
+class PingMemory:
+    def __init__(self) -> None:
+        self.pinged = False
+
+    def ping(self) -> None:
+        self.pinged = True
+
+
+class FailingPingMemory:
+    def ping(self) -> None:
+        raise MemoryError("Supabase is offline")
+
+
 def test_health_reports_status_and_uptime() -> None:
-    response = client.get("/health")
+    stub = PingMemory()
+    app.dependency_overrides[get_memory_service] = lambda: stub
+    try:
+        response = client.get("/health")
+    finally:
+        app.dependency_overrides.pop(get_memory_service, None)
 
     assert response.status_code == 200
     body = response.json()
@@ -50,6 +69,18 @@ def test_health_reports_status_and_uptime() -> None:
     assert body["service"] == "shaberu-backend"
     assert body["uptime_seconds"] >= 0
     assert len(body["uptime"].split(":")) == 3
+    assert stub.pinged
+
+
+def test_health_stays_ok_when_supabase_ping_fails() -> None:
+    app.dependency_overrides[get_memory_service] = FailingPingMemory
+    try:
+        response = client.get("/health")
+    finally:
+        app.dependency_overrides.pop(get_memory_service, None)
+
+    assert response.status_code == 200
+    assert response.json()["status"] == "ok"
 
 
 def test_upload_pdf_returns_pages() -> None:

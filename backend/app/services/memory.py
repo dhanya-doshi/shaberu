@@ -43,6 +43,15 @@ NON_PERSISTABLE_URL_PREFIXES = ("blob:", "data:", "javascript:")
 DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url"}
 CHAT_ROLES = {"system", "user", "assistant"}
 
+# Columns needed by the library grid. Deliberately excludes page text and
+# embeddings so listing a large shelf stays a small metadata round-trip.
+DOCUMENT_LIST_COLUMNS = (
+    "id,title,source_type,word_count,created_at,updated_at"
+)
+# Used only when migration 003 has not reached a Supabase project yet. Still
+# excludes page text and embeddings so the fallback stays lightweight.
+DOCUMENT_LIST_FALLBACK_COLUMNS = "id,title,source_type,total_pages,created_at"
+
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
@@ -276,12 +285,16 @@ class MemoryService:
             logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
             safe_source_url = None
 
+        word_count = sum(len(page.text.split()) for page in pages)
+        now = _now_iso()
         document_row = {
             "title": (title or "").strip() or "Untitled document",
             "source_type": document.kind,
             "source_url": safe_source_url,
             "total_pages": len(document.pages),
-            "created_at": _now_iso(),
+            "word_count": word_count,
+            "created_at": now,
+            "updated_at": now,
         }
         created = self._insert("documents", [document_row])
         if not created:
@@ -373,12 +386,42 @@ class MemoryService:
         return data[0] if data else None
 
     def list_documents(self) -> list[dict[str, Any]]:
-        """Return all documents, newest first."""
-        response = self._run(
-            self.client.table("documents").select("*").order("created_at", desc=True),
-            "list documents",
-        )
+        """Return lightweight metadata for all documents, newest first."""
+        try:
+            response = self._run(
+                self.client.table("documents")
+                .select(DOCUMENT_LIST_COLUMNS)
+                .order("created_at", desc=True),
+                "list documents",
+            )
+        except MemoryError as exc:
+            cause = exc.__cause__
+            if cause is None or "column" not in str(cause).lower():
+                raise
+            # Deployments that have not applied migration 003 yet still get a
+            # fast list; page text is never part of either projection.
+            logger.warning(
+                "Lightweight document columns missing; using base metadata. "
+                "Apply supabase/migrations/003_library_metadata.sql."
+            )
+            response = self._run(
+                self.client.table("documents")
+                .select(DOCUMENT_LIST_FALLBACK_COLUMNS)
+                .order("created_at", desc=True),
+                "list documents",
+            )
         return list(response.data or [])
+
+    def ping(self) -> None:
+        """Issue a cheap Supabase read so the free project never goes idle.
+
+        ``GET /health`` is polled by an external monitor; touching one row keeps
+        both Render and Supabase warm without loading page text.
+        """
+        self._run(
+            self.client.table("documents").select("id").limit(1),
+            "ping documents",
+        )
 
     def get_document(self, document_id: str) -> dict[str, Any] | None:
         """Return a document with its pages and reading progress."""

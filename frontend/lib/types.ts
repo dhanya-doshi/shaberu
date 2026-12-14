@@ -11,7 +11,9 @@ export interface DocumentSummary {
   source_type: SourceType | string;
   source_url: string | null;
   total_pages: number;
+  word_count?: number;
   created_at: string | null;
+  updated_at?: string | null;
 }
 
 export interface Progress {

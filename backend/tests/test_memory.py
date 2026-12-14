@@ -41,6 +41,7 @@ class FakeTableQuery:
         self.operation = "select"
         self.rows: list[dict[str, Any]] = []
         self.on_conflict: str | None = None
+        self.columns: list[str] = []
 
     def _assign(self, operation: str, rows: Any) -> FakeTableQuery:
         self.operation = operation
@@ -55,6 +56,8 @@ class FakeTableQuery:
         return self._assign("upsert", rows)
 
     def select(self, *_columns: str) -> FakeTableQuery:
+        self.columns = list(_columns)
+        self.db.select_calls.append((self.table, list(_columns)))
         return self
 
     def eq(self, column: str, value: Any) -> FakeTableQuery:
@@ -101,6 +104,14 @@ class FakeTableQuery:
                     stored.append(prepared)
             return FakeResponse([dict(row) for row in self.rows])
 
+        if (
+            self.operation == "select"
+            and self.db.fail_lightweight_columns
+            and self.table == "documents"
+            and any("word_count" in column for column in self.columns)
+        ):
+            raise RuntimeError("column documents.word_count does not exist")
+
         matches = [
             row
             for row in stored
@@ -126,6 +137,8 @@ class FakeSupabase:
         self.tables: dict[str, list[dict[str, Any]]] = {}
         self.rpc_calls: list[tuple[str, dict[str, Any]]] = []
         self.rpc_result: list[dict[str, Any]] = []
+        self.select_calls: list[tuple[str, list[str]]] = []
+        self.fail_lightweight_columns = False
 
     def table(self, name: str) -> FakeTableQuery:
         return FakeTableQuery(self, name)
@@ -219,6 +232,8 @@ class TestIngestDocument:
         assert documents[0]["title"] == "A Book"
         assert documents[0]["source_type"] == "pdf"
         assert documents[0]["total_pages"] == 2
+        assert documents[0]["word_count"] > 0
+        assert documents[0]["updated_at"]
 
         assert [page["page_number"] for page in db.tables["document_pages"]] == [1, 2]
         assert all(page["document_id"] == document_id for page in db.tables["document_pages"])
@@ -302,6 +317,41 @@ class TestReadDocuments:
 
     def test_get_missing_document_returns_none(self, service: MemoryService) -> None:
         assert service.get_document(str(uuid.uuid4())) is None
+
+    def test_list_documents_selects_only_lightweight_columns(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        service.ingest_document(make_document("Body."), title="Metadata")
+        db.select_calls.clear()
+
+        service.list_documents()
+
+        table, columns = db.select_calls[-1]
+        assert table == "documents"
+        joined = ",".join(columns)
+        for column in ("id", "title", "source_type", "word_count", "created_at", "updated_at"):
+            assert column in joined
+        assert "total_pages" not in joined
+        assert "content" not in joined
+
+    def test_ping_uses_a_cheap_document_select(self, service: MemoryService, db: FakeSupabase) -> None:
+        db.select_calls.clear()
+
+        service.ping()
+
+        assert db.select_calls[-1] == ("documents", ["id"])
+
+    def test_list_documents_falls_back_when_new_columns_are_missing(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        service.ingest_document(make_document("Body."), title="Legacy schema")
+        db.fail_lightweight_columns = True
+        db.select_calls.clear()
+
+        documents = service.list_documents()
+
+        assert documents[0]["title"] == "Legacy schema"
+        assert db.select_calls[-1][1] == ["id,title,source_type,total_pages,created_at"]
 
 
 # ---------------------------------------------------------------------------
