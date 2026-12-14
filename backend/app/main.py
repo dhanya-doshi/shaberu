@@ -4,18 +4,22 @@ from __future__ import annotations
 
 import logging
 import time
+from typing import Annotated
 
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import get_settings
 from app.routers import ai, documents, tts
 from app.schemas import HealthResponse
+from app.services.memory import MemoryError, MemoryService, get_memory_service
 
 logger = logging.getLogger(__name__)
 settings = get_settings()
 STARTED_AT = time.monotonic()
+
+MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
 
 app = FastAPI(
     title="Shaberu API",
@@ -71,8 +75,15 @@ def _format_uptime(seconds: float) -> str:
 
 
 @app.get("/health", response_model=HealthResponse, tags=["system"])
-def health() -> HealthResponse:
-    """Report service status and uptime."""
+def health(service: MemoryDep) -> HealthResponse:
+    """Report service status and uptime, touching Supabase to keep it warm."""
+    try:
+        service.ping()
+    except MemoryError:
+        # Monitoring must still see a healthy web process; persistence is a
+        # separate concern and may simply be unconfigured locally.
+        logger.warning("Supabase keep-warm ping failed", exc_info=True)
+
     uptime_seconds = time.monotonic() - STARTED_AT
     return HealthResponse(
         status="ok",

@@ -11,6 +11,7 @@ import {
   listDocuments,
   uploadDocument,
 } from "@/lib/api";
+import { readLibraryCache, writeLibraryCache } from "@/lib/library-cache";
 import type { DocumentSummary } from "@/lib/types";
 
 function sourceLabel(source: string): string {
@@ -37,6 +38,7 @@ export default function LibraryPage() {
     try {
       const data = await listDocuments();
       setDocuments(data);
+      writeLibraryCache(data);
       setError(null);
     } catch (cause) {
       setError(errorMessage(cause));
@@ -46,6 +48,12 @@ export default function LibraryPage() {
   }, []);
 
   useEffect(() => {
+    // Paint the last known library immediately, then revalidate silently.
+    const cached = readLibraryCache();
+    if (cached !== null) {
+      setDocuments(cached);
+      setLoading(false);
+    }
     void refresh();
   }, [refresh]);
 
@@ -265,7 +273,11 @@ export default function LibraryPage() {
                       <span className="rounded-full border border-line px-2 py-0.5 text-accent">
                         {sourceLabel(document.source_type)}
                       </span>
-                      <span>{document.total_pages} pages</span>
+                      <span>
+                        {document.word_count && document.word_count > 0
+                          ? `${document.word_count.toLocaleString()} words`
+                          : `${document.total_pages} pages`}
+                      </span>
                     </div>
                     <h3 className="mt-3 text-base font-semibold leading-snug tracking-tight">
                       {document.title}
