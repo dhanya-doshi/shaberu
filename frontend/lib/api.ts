@@ -16,7 +16,15 @@ import type {
   VoicePreset,
   VoiceProfile,
 } from "./types";
-import { isHighlightColor } from "./annotations";
+import {
+  createLocalAnnotationId,
+  isHighlightColor,
+  isLocalAnnotationId,
+  readLocalBookmarks,
+  readLocalHighlights,
+  writeLocalBookmarks,
+  writeLocalHighlights,
+} from "./annotations";
 import { getRequestHeaders } from "./identity";
 
 const DEFAULT_API_URL = "http://localhost:8000";
@@ -514,19 +522,63 @@ export function normalizeBookmark(value: unknown): Bookmark | null {
   };
 }
 
-export function listHighlights(id: string): Promise<Highlight[]> {
-  return request<unknown[]>(
-    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/highlights`,
-  ).then((rows) =>
-    Array.isArray(rows)
-      ? rows
-          .map(normalizeHighlight)
-          .filter((row): row is Highlight => row !== null)
-      : [],
+function warnAnnotationFallback(action: string, cause: unknown): void {
+  console.warn(
+    `[shaberu] ${action} unavailable; using localStorage annotations: ${describeFetchError(cause)}`,
+    cause,
   );
 }
 
-export function createHighlight(
+function mergeServerWithPendingHighlights(
+  documentId: string,
+  serverRows: Highlight[],
+): Highlight[] {
+  const pendingLocal = readLocalHighlights(documentId).filter((row) =>
+    isLocalAnnotationId(row.id),
+  );
+  const merged = [...serverRows];
+  for (const row of pendingLocal) {
+    if (!merged.some((item) => item.id === row.id)) merged.push(row);
+  }
+  writeLocalHighlights(documentId, merged);
+  return merged;
+}
+
+function mergeServerWithPendingBookmarks(
+  documentId: string,
+  serverRows: Bookmark[],
+): Bookmark[] {
+  const pendingLocal = readLocalBookmarks(documentId).filter((row) =>
+    isLocalAnnotationId(row.id),
+  );
+  const merged = [...serverRows];
+  for (const row of pendingLocal) {
+    if (!merged.some((item) => item.id === row.id)) merged.push(row);
+  }
+  merged.sort((left, right) => left.page_number - right.page_number);
+  writeLocalBookmarks(documentId, merged);
+  return merged;
+}
+
+export async function listHighlights(id: string): Promise<Highlight[]> {
+  const documentId = requireDocumentId(id);
+  try {
+    const rows = await request<unknown[]>(
+      `/api/documents/${encodeURIComponent(documentId)}/highlights`,
+    );
+    const normalized = Array.isArray(rows)
+      ? rows
+          .map(normalizeHighlight)
+          .filter((row): row is Highlight => row !== null)
+      : [];
+    return mergeServerWithPendingHighlights(documentId, normalized);
+  } catch (cause) {
+    warnAnnotationFallback("Highlights", cause);
+    return readLocalHighlights(documentId);
+  }
+}
+
+export async function createHighlight(
   id: string,
   payload: {
     page_number: number;
@@ -535,54 +587,143 @@ export function createHighlight(
     offsets?: Record<string, unknown>;
   },
 ): Promise<Highlight> {
-  return request<unknown>(
-    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/highlights`,
-    jsonInit(payload, "POST"),
-  ).then((row) => {
+  const documentId = requireDocumentId(id);
+  try {
+    const row = await request<unknown>(
+      `/api/documents/${encodeURIComponent(documentId)}/highlights`,
+      jsonInit(payload, "POST"),
+    );
     const normalized = normalizeHighlight(row);
     if (!normalized) throw new Error("The server returned an invalid highlight.");
+    const localRows = readLocalHighlights(documentId).filter(
+      (item) => item.id !== normalized.id,
+    );
+    writeLocalHighlights(documentId, [...localRows, normalized]);
     return normalized;
-  });
+  } catch (cause) {
+    warnAnnotationFallback("Saving a highlight", cause);
+    const local: Highlight = {
+      id: createLocalAnnotationId("highlight"),
+      document_id: documentId,
+      page_number: Math.max(Math.trunc(payload.page_number) || 1, 1),
+      text: payload.text,
+      color: isHighlightColor(payload.color) ? payload.color : "yellow",
+      offsets: payload.offsets ?? {},
+      created_at: new Date().toISOString(),
+    };
+    writeLocalHighlights(documentId, [...readLocalHighlights(documentId), local]);
+    return local;
+  }
 }
 
-export function deleteHighlight(id: string, highlightId: string): Promise<void> {
-  return request<void>(
-    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/highlights/${encodeURIComponent(highlightId)}`,
-    { method: "DELETE" },
-  );
+export async function deleteHighlight(
+  id: string,
+  highlightId: string,
+): Promise<void> {
+  const documentId = requireDocumentId(id);
+  const removeLocal = () => {
+    writeLocalHighlights(
+      documentId,
+      readLocalHighlights(documentId).filter((row) => row.id !== highlightId),
+    );
+  };
+  try {
+    await request<void>(
+      `/api/documents/${encodeURIComponent(documentId)}/highlights/${encodeURIComponent(highlightId)}`,
+      { method: "DELETE" },
+    );
+    removeLocal();
+  } catch (cause) {
+    warnAnnotationFallback("Deleting a highlight", cause);
+    removeLocal();
+  }
 }
 
-export function listBookmarks(id: string): Promise<Bookmark[]> {
-  return request<unknown[]>(
-    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/bookmarks`,
-  ).then((rows) =>
-    Array.isArray(rows)
+export async function listBookmarks(id: string): Promise<Bookmark[]> {
+  const documentId = requireDocumentId(id);
+  try {
+    const rows = await request<unknown[]>(
+      `/api/documents/${encodeURIComponent(documentId)}/bookmarks`,
+    );
+    const normalized = Array.isArray(rows)
       ? rows
           .map(normalizeBookmark)
           .filter((row): row is Bookmark => row !== null)
-      : [],
-  );
+      : [];
+    return mergeServerWithPendingBookmarks(documentId, normalized);
+  } catch (cause) {
+    warnAnnotationFallback("Bookmarks", cause);
+    return readLocalBookmarks(documentId);
+  }
 }
 
-export function createBookmark(
+export async function createBookmark(
   id: string,
   payload: { page_number: number; label?: string },
 ): Promise<Bookmark> {
-  return request<unknown>(
-    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/bookmarks`,
-    jsonInit(payload, "POST"),
-  ).then((row) => {
+  const documentId = requireDocumentId(id);
+  const pageNumber = Math.max(Math.trunc(payload.page_number) || 1, 1);
+  try {
+    const row = await request<unknown>(
+      `/api/documents/${encodeURIComponent(documentId)}/bookmarks`,
+      jsonInit(payload, "POST"),
+    );
     const normalized = normalizeBookmark(row);
     if (!normalized) throw new Error("The server returned an invalid bookmark.");
+    const localRows = readLocalBookmarks(documentId).filter(
+      (item) => item.id !== normalized.id && item.page_number !== normalized.page_number,
+    );
+    writeLocalBookmarks(
+      documentId,
+      [...localRows, normalized].sort(
+        (left, right) => left.page_number - right.page_number,
+      ),
+    );
     return normalized;
-  });
+  } catch (cause) {
+    warnAnnotationFallback("Saving a bookmark", cause);
+    const existing = readLocalBookmarks(documentId).find(
+      (item) => item.page_number === pageNumber,
+    );
+    if (existing) return existing;
+    const local: Bookmark = {
+      id: createLocalAnnotationId("bookmark"),
+      document_id: documentId,
+      page_number: pageNumber,
+      label: (payload.label ?? "").trim() || `Page ${pageNumber}`,
+      created_at: new Date().toISOString(),
+    };
+    writeLocalBookmarks(
+      documentId,
+      [...readLocalBookmarks(documentId), local].sort(
+        (left, right) => left.page_number - right.page_number,
+      ),
+    );
+    return local;
+  }
 }
 
-export function deleteBookmark(id: string, bookmarkId: string): Promise<void> {
-  return request<void>(
-    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/bookmarks/${encodeURIComponent(bookmarkId)}`,
-    { method: "DELETE" },
-  );
+export async function deleteBookmark(
+  id: string,
+  bookmarkId: string,
+): Promise<void> {
+  const documentId = requireDocumentId(id);
+  const removeLocal = () => {
+    writeLocalBookmarks(
+      documentId,
+      readLocalBookmarks(documentId).filter((row) => row.id !== bookmarkId),
+    );
+  };
+  try {
+    await request<void>(
+      `/api/documents/${encodeURIComponent(documentId)}/bookmarks/${encodeURIComponent(bookmarkId)}`,
+      { method: "DELETE" },
+    );
+    removeLocal();
+  } catch (cause) {
+    warnAnnotationFallback("Deleting a bookmark", cause);
+    removeLocal();
+  }
 }
 
 export function getRecap(id: string): Promise<Recap> {

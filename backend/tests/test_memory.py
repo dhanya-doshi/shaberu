@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import uuid
 from datetime import UTC, datetime
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -102,6 +103,9 @@ class FakeTableQuery:
 
     def execute(self) -> FakeResponse:
         stored = self.db.tables.setdefault(self.table, [])
+
+        if self.table in self.db.missing_tables:
+            raise RuntimeError(f'relation "public.{self.table}" does not exist')
 
         if self.db.missing_columns:
             if self.operation in {"insert", "upsert", "update"} and self.rows:
@@ -256,6 +260,9 @@ class FakeSupabase:
         # Columns an older deployment never received (simulates unapplied
         # migrations such as guest_id/word_count/last_opened_at).
         self.missing_columns: set[str] = set()
+        # Tables an older deployment never created (e.g. annotations before
+        # migration 007 was applied).
+        self.missing_tables: set[str] = set()
         self.storage = FakeStorage()
 
     def table(self, name: str) -> FakeTableQuery:
@@ -848,6 +855,52 @@ class TestAnnotations:
 
         assert db.tables["document_highlights"] == []
         assert db.tables["document_bookmarks"] == []
+
+    def test_annotations_fall_back_to_memory_when_tables_missing(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("First page.", "Second page."), title="No tables"
+        )
+        db.missing_tables = {"document_highlights", "document_bookmarks"}
+
+        created_highlight = service.add_highlight(
+            document_id,
+            page_number=2,
+            text="Second page.",
+            color="pink",
+            offsets={"start": 0, "end": 12},
+        )
+        created_bookmark = service.add_bookmark(
+            document_id, page_number=2, label="Second"
+        )
+
+        assert service.list_highlights(document_id) == [created_highlight]
+        assert service.list_bookmarks(document_id) == [created_bookmark]
+
+        service.delete_highlight(document_id, created_highlight["id"])
+        service.delete_bookmark(document_id, created_bookmark["id"])
+
+        assert service.list_highlights(document_id) == []
+        assert service.list_bookmarks(document_id) == []
+        assert db.tables["document_highlights"] == []
+        assert db.tables["document_bookmarks"] == []
+
+    def test_supabase_annotation_sql_is_idempotent(self) -> None:
+        root = Path(__file__).resolve().parents[2]
+        scripts = [
+            root / "supabase" / "schema.sql",
+            root / "supabase" / "migrations" / "007_annotations.sql",
+        ]
+
+        for path in scripts:
+            sql = path.read_text(encoding="utf-8").lower()
+            assert (
+                "create table if not exists public.document_highlights" in sql
+            ), f"{path} must create document_highlights idempotently"
+            assert (
+                "create table if not exists public.document_bookmarks" in sql
+            ), f"{path} must create document_bookmarks idempotently"
 
 
 # ---------------------------------------------------------------------------
@@ -1518,6 +1571,72 @@ class TestDocumentEndpoints:
             f"/api/documents/{uuid.uuid4()}/bookmarks"
         )
         assert missing_document.status_code == 404
+
+    def test_annotation_endpoints_fall_back_when_supabase_tables_missing(
+        self, client: TestClient, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Page one.", "Page two."),
+            title="Fallback annotations",
+            identity=Identity(guest_id=GUEST_A),
+        )
+        headers = {"X-Guest-Id": GUEST_A}
+        db.missing_tables = {"document_highlights", "document_bookmarks"}
+
+        highlight = client.post(
+            f"/api/documents/{document_id}/highlights",
+            json={"page_number": 2, "text": "Page two.", "color": "blue"},
+            headers=headers,
+        )
+        assert highlight.status_code == 201
+        highlight_id = highlight.json()["id"]
+        listed_highlights = client.get(
+            f"/api/documents/{document_id}/highlights", headers=headers
+        )
+        assert listed_highlights.status_code == 200
+        assert [row["id"] for row in listed_highlights.json()] == [highlight_id]
+
+        bookmark = client.post(
+            f"/api/documents/{document_id}/bookmarks",
+            json={"page_number": 2, "label": "Page two"},
+            headers=headers,
+        )
+        assert bookmark.status_code == 201
+        bookmark_id = bookmark.json()["id"]
+        listed_bookmarks = client.get(
+            f"/api/documents/{document_id}/bookmarks", headers=headers
+        )
+        assert listed_bookmarks.status_code == 200
+        assert [row["id"] for row in listed_bookmarks.json()] == [bookmark_id]
+
+        other_guest = client.get(
+            f"/api/documents/{document_id}/bookmarks",
+            headers={"X-Guest-Id": GUEST_B},
+        )
+        assert other_guest.status_code == 404
+
+        removed_highlight = client.delete(
+            f"/api/documents/{document_id}/highlights/{highlight_id}",
+            headers=headers,
+        )
+        assert removed_highlight.status_code == 200
+        removed_bookmark = client.delete(
+            f"/api/documents/{document_id}/bookmarks/{bookmark_id}",
+            headers=headers,
+        )
+        assert removed_bookmark.status_code == 200
+        assert (
+            client.get(
+                f"/api/documents/{document_id}/highlights", headers=headers
+            ).json()
+            == []
+        )
+        assert (
+            client.get(
+                f"/api/documents/{document_id}/bookmarks", headers=headers
+            ).json()
+            == []
+        )
 
     def test_upload_persists_when_memory_is_configured(
         self,
