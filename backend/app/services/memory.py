@@ -727,16 +727,34 @@ class MemoryService:
 
         try:
             document = self._fetch_document(document_id, identity)
-            if document is None:
-                return None
-
-            pages_response = self._run(
-                self.client.table("document_pages")
-                .select("*")
-                .eq("document_id", document_id)
-                .order("page_number"),
-                "fetch document pages",
+        except MemoryError as exc:
+            # A broken/legacy ``documents`` row must not turn opening a document
+            # into a 500; use the local copy when this deployment has one.
+            logger.warning(
+                "Supabase document read failed; using the in-memory store: %s", exc
             )
+            return self._get_local(document_id, identity, touch=touch)
+
+        if document is None:
+            return None
+
+        # Pages, progress and the last-opened timestamp are all optional for
+        # reading. Each is loaded defensively so a missing table/column (for
+        # example ``last_opened_at`` from an unapplied migration) degrades to an
+        # empty section instead of raising an unhandled error.
+        pages: list[dict[str, Any]] = []
+        try:
+            pages = self._fetch_pages(document_id)
+        except MemoryError as exc:
+            logger.warning(
+                "Could not load pages for %s; serving the document without "
+                "pages: %s",
+                document_id,
+                exc,
+            )
+
+        progress: dict[str, Any] | None = None
+        try:
             progress_response = self._run(
                 self.client.table("reading_progress")
                 .select("*")
@@ -745,18 +763,47 @@ class MemoryService:
                 "fetch reading progress",
             )
             progress_rows = progress_response.data or []
-            if touch:
-                self._touch_document(document_id, identity)
-            return {
-                "document": document,
-                "pages": list(pages_response.data or []),
-                "progress": progress_rows[0] if progress_rows else None,
-            }
+            progress = progress_rows[0] if progress_rows else None
         except MemoryError as exc:
             logger.warning(
-                "Supabase read failed; using the in-memory store: %s", exc
+                "Could not load reading progress for %s: %s", document_id, exc
             )
-            return self._get_local(document_id, identity, touch=touch)
+
+        if touch:
+            # ``_touch_document`` swallows its own failures; a timestamp is
+            # never worth failing a read.
+            self._touch_document(document_id, identity)
+
+        return {"document": document, "pages": pages, "progress": progress}
+
+    def _fetch_pages(self, document_id: str) -> list[dict[str, Any]]:
+        """Load page rows, retrying with a plain ``select("*")``.
+
+        Older Supabase projects may be missing ``page_number`` or the whole
+        ``document_pages`` table. The retry keeps an otherwise readable document
+        open (the API defaults page numbers/order when they are absent).
+        """
+        try:
+            response = self._run(
+                self.client.table("document_pages")
+                .select("*")
+                .eq("document_id", document_id)
+                .order("page_number"),
+                "fetch document pages",
+            )
+        except MemoryError as exc:
+            logger.warning(
+                "Ordered page query failed for %s; retrying without ordering: %s",
+                document_id,
+                exc,
+            )
+            response = self._run(
+                self.client.table("document_pages")
+                .select("*")
+                .eq("document_id", document_id),
+                "fetch document pages",
+            )
+        return [dict(row) for row in (response.data or []) if isinstance(row, dict)]
 
     def _touch_document(self, document_id: str, identity: Identity | None) -> None:
         try:
