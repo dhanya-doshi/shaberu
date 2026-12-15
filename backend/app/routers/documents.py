@@ -193,7 +193,10 @@ def ingest_url(payload: UrlRequest, identity: IdentityDep) -> ArticleResponse:
 )
 def list_documents(service: MemoryDep, identity: IdentityDep) -> list[DocumentSummary]:
     documents = service.list_documents(identity)
-    return [DocumentSummary.model_validate(row) for row in documents]
+    return [
+        DocumentSummary.model_validate(_normalized_document(row))
+        for row in documents
+    ]
 
 
 @router.post(
@@ -221,15 +224,21 @@ def get_document(
     service: MemoryDep,
     identity: IdentityDep,
 ) -> DocumentDetail:
-    result = service.get_document(document_id, identity, touch=True)
+    try:
+        result = service.get_document(document_id, identity, touch=True)
+    except MemoryError as exc:
+        # The storage layer already falls back to the in-memory store; a
+        # remaining error means the id is unavailable, never a server fault.
+        logger.warning("Document %s could not be opened: %s", document_id, exc)
+        result = None
 
-    if result is None:
+    if not result:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=f"Document {document_id} was not found.",
         )
 
-    document = result["document"]
+    document = _normalized_document(result.get("document"), document_id)
     source_url = document.get("source_url")
     if isinstance(source_url, str) and source_url.strip().lower().startswith(
         ("blob:", "data:", "javascript:")
@@ -237,13 +246,24 @@ def get_document(
         # Defensive cleanup for rows saved by older builds: a browser-only
         # handle must never reach the reader.
         document = {**document, "source_url": None}
-    pages = _ordered_pages(result.get("pages", []))
-    progress = result.get("progress")
-    return DocumentDetail(
-        **document,
-        pages=pages,
-        progress=ProgressOut.model_validate(progress) if progress else None,
-    )
+    pages = _ordered_pages(result.get("pages"))
+    progress = _safe_progress(result.get("progress"))
+    try:
+        return DocumentDetail(**document, pages=pages, progress=progress)
+    except ValueError as exc:
+        # Last-resort guard: never surface response-validation details as 500.
+        logger.warning(
+            "Document %s metadata was invalid; returning a minimal payload: %s",
+            document_id,
+            exc,
+        )
+        return DocumentDetail(
+            id=str(document.get("id") or document_id),
+            title=str(document.get("title") or "Untitled document"),
+            source_type=str(document.get("source_type") or "txt"),
+            pages=pages,
+            progress=progress,
+        )
 
 
 @router.patch(
@@ -332,15 +352,64 @@ def delete_document(
     return DeleteResponse(deleted=True, id=clean_id)
 
 
-def _ordered_pages(rows: list[dict[str, object]]) -> list[Page]:
+def _as_int(value: object, default: int = 0) -> int:
+    """Best-effort int conversion for nullable/legacy Supabase values."""
+    try:
+        return int(value)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return default
+
+
+def _normalized_document(
+    document: dict[str, object] | None, fallback_id: str = ""
+) -> dict[str, object]:
+    """Coerce stored metadata into a shape ``DocumentSummary`` always accepts.
+
+    Supabase rows written before a migration can have ``NULL`` counts, an empty
+    title or a UUID-ish ``id``. Normalising here means response validation can
+    never turn opening a document into an HTTP 500.
+    """
+    row = dict(document or {})
+    row["id"] = str(row.get("id") or fallback_id or "")
+    row["title"] = str(row.get("title") or "Untitled document")
+    row["source_type"] = str(row.get("source_type") or "txt")
+    row["total_pages"] = max(_as_int(row.get("total_pages")), 0)
+    row["word_count"] = max(_as_int(row.get("word_count")), 0)
+    row["source_url"] = row.get("source_url") or None
+    for key in ("created_at", "updated_at", "last_opened_at"):
+        if row.get(key) in ("", 0):
+            row[key] = None
+    return row
+
+
+def _safe_progress(progress: dict[str, object] | None) -> ProgressOut | None:
+    """Validate reading progress without ever raising on legacy rows."""
+    if not progress:
+        return None
+    try:
+        return ProgressOut(
+            document_id=str(progress.get("document_id") or ""),
+            current_page=max(_as_int(progress.get("current_page"), 1), 1),
+            current_paragraph=max(_as_int(progress.get("current_paragraph")), 0),
+            updated_at=progress.get("updated_at") or None,  # type: ignore[arg-type]
+        )
+    except (TypeError, ValueError):
+        logger.warning("Ignoring unreadable reading progress row")
+        return None
+
+
+def _ordered_pages(rows: list[dict[str, object]] | None) -> list[Page]:
     """Map stored page rows to API pages, ordered by page number.
 
     Supabase ``order`` clauses are a hint; sorting here guarantees the reader
     always receives a monotonic 1..N sequence even if a row is out of order,
     missing a number, or stores its text under ``text`` instead of ``content``.
+    ``None`` or malformed rows are treated as an empty page list.
     """
     numbered: list[tuple[int, str]] = []
-    for index, row in enumerate(rows, start=1):
+    for index, row in enumerate(rows or [], start=1):
+        if not isinstance(row, dict):
+            continue
         raw_number = row.get("page_number")
         try:
             number = int(raw_number) if raw_number not in (None, "") else index

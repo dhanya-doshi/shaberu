@@ -94,6 +94,17 @@ class FakeTableQuery:
     def execute(self) -> FakeResponse:
         stored = self.db.tables.setdefault(self.table, [])
 
+        if (
+            self.operation == "update"
+            and self.db.fail_touch_column
+            and self.table == "documents"
+            and "last_opened_at" in self.rows[0]
+        ):
+            raise RuntimeError("column documents.last_opened_at does not exist")
+
+        if self.operation == "select" and self.db.fail_pages_table and self.table == "document_pages":
+            raise RuntimeError('relation "public.document_pages" does not exist')
+
         if self.operation == "insert":
             prepared = [self._prepare(row) for row in self.rows]
             stored.extend(prepared)
@@ -172,6 +183,8 @@ class FakeSupabase:
         self.rpc_result: list[dict[str, Any]] = []
         self.select_calls: list[tuple[str, list[str]]] = []
         self.fail_lightweight_columns = False
+        self.fail_touch_column = False
+        self.fail_pages_table = False
 
     def table(self, name: str) -> FakeTableQuery:
         return FakeTableQuery(self, name)
@@ -968,6 +981,107 @@ class TestDocumentEndpoints:
         response = client.get(f"/api/documents/{uuid.uuid4()}")
 
         assert response.status_code == 404
+
+    def test_detail_endpoint_normalizes_pages_in_memory_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Opening a locally stored document returns ordered page dicts, not 500."""
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        headers = {"X-Guest-Id": GUEST_A}
+        try:
+            document_id = service.ingest_document(
+                make_document("First page.", "Second page."),
+                title="Fallback detail",
+                identity=Identity(guest_id=GUEST_A),
+            )
+
+            response = TestClient(app).get(
+                f"/api/documents/{document_id}", headers=headers
+            )
+
+            assert response.status_code == 200
+            body = response.json()
+            assert body["pages"] == [
+                {"page": 1, "text": "First page."},
+                {"page": 2, "text": "Second page."},
+            ]
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+    def test_detail_in_memory_fallback_unknown_id_is_404(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        try:
+            response = TestClient(app).get(f"/api/documents/{uuid.uuid4()}")
+
+            assert response.status_code == 404
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+    def test_detail_endpoint_survives_missing_last_opened_at_column(
+        self, client: TestClient, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        """A project without the ``last_opened_at`` migration still opens docs."""
+        document_id = service.ingest_document(
+            make_document("Page one.", "Page two."), title="Legacy schema"
+        )
+        db.fail_touch_column = True
+
+        response = client.get(f"/api/documents/{document_id}")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [page["text"] for page in body["pages"]] == ["Page one.", "Page two."]
+
+    def test_detail_endpoint_normalizes_null_metadata(
+        self, client: TestClient, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        """NULL counts, a blank title and unsorted pages must not raise 500."""
+        document_id = service.ingest_document(
+            make_document("One.", "Two."), title="Legacy row"
+        )
+        db.tables["documents"][0].update(
+            {"title": None, "word_count": None, "total_pages": None}
+        )
+        db.tables["document_pages"] = [
+            {"document_id": document_id, "page_number": 2, "content": "Two."},
+            {"document_id": document_id, "page_number": 1, "content": "One."},
+        ]
+
+        response = client.get(f"/api/documents/{document_id}")
+
+        assert response.status_code == 200
+        body = response.json()
+        assert [page["page"] for page in body["pages"]] == [1, 2]
+        assert [page["text"] for page in body["pages"]] == ["One.", "Two."]
+        assert body["title"] == "Untitled document"
+        assert body["word_count"] == 0
+        assert body["total_pages"] == 0
+
+    def test_detail_endpoint_returns_empty_pages_when_table_is_missing(
+        self, client: TestClient, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        """A missing ``document_pages`` table degrades to an empty page list."""
+        document_id = service.ingest_document(make_document("Body."), title="No pages table")
+        db.fail_pages_table = True
+
+        response = client.get(f"/api/documents/{document_id}")
+
+        assert response.status_code == 200
+        assert response.json()["pages"] == []
 
     def test_progress_endpoint_updates_document(self, client: TestClient, service: MemoryService) -> None:
         document_id = service.ingest_document(make_document("Body."), title="Progress")

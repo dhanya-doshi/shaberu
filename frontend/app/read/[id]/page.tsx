@@ -1,18 +1,24 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useParams, useRouter } from "next/navigation";
+import { useCallback, useEffect, useState } from "react";
 
 import { Reader } from "@/components/reader";
-import { errorMessage, getDocument } from "@/lib/api";
+import { ApiError, errorMessage, getDocument } from "@/lib/api";
+import { removeCachedDocument } from "@/lib/library-cache";
 import type { DocumentDetail } from "@/lib/types";
+
+const STALE_MESSAGE =
+  "This older item was stored in temporary memory before database persistence was enabled. Please re-upload or re-paste it once to save it permanently.";
 
 export default function ReadPage() {
   const params = useParams<{ id: string }>();
+  const router = useRouter();
   const documentId = typeof params.id === "string" ? params.id : "";
   const [document, setDocument] = useState<DocumentDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [stale, setStale] = useState(false);
   const [loading, setLoading] = useState(true);
 
   useEffect(() => {
@@ -24,7 +30,15 @@ export default function ReadPage() {
         if (!cancelled) setDocument(data);
       })
       .catch((cause) => {
-        if (!cancelled) setError(errorMessage(cause));
+        if (cancelled) return;
+        // A 404 means the item only ever lived in temporary server memory (or
+        // in a stale browser cache). Show an actionable message instead of a
+        // generic failure.
+        if (cause instanceof ApiError && cause.status === 404) {
+          setStale(true);
+        } else {
+          setError(errorMessage(cause));
+        }
       })
       .finally(() => {
         if (!cancelled) setLoading(false);
@@ -33,6 +47,11 @@ export default function ReadPage() {
       cancelled = true;
     };
   }, [documentId]);
+
+  const handleRemoveStale = useCallback(() => {
+    removeCachedDocument(documentId);
+    router.push("/");
+  }, [documentId, router]);
 
   if (loading) {
     return (
@@ -52,6 +71,23 @@ export default function ReadPage() {
     );
   }
 
+  if (stale) {
+    return (
+      <main className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center px-6 text-center">
+        <p className="text-sm font-semibold">This document is no longer available.</p>
+        <p className="mt-2 text-xs leading-relaxed text-white/50">{STALE_MESSAGE}</p>
+        <div className="mt-6 flex flex-col items-center gap-2 sm:flex-row">
+          <button type="button" className="btn-primary" onClick={handleRemoveStale}>
+            Remove from library
+          </button>
+          <Link href="/" className="btn-ghost">
+            Back to library
+          </Link>
+        </div>
+      </main>
+    );
+  }
+
   if (error || !document) {
     return (
       <main className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center px-6 text-center">
@@ -64,7 +100,7 @@ export default function ReadPage() {
     );
   }
 
-  if (document.pages.length === 0) {
+  if (!document.pages || document.pages.length === 0) {
     return (
       <main className="mx-auto flex min-h-screen max-w-md flex-col items-center justify-center px-6 text-center">
         <p className="text-sm font-semibold">No pages found.</p>
