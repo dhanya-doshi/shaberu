@@ -213,6 +213,25 @@ class MemoryService:
         self._embedder = embedder or embed_texts
         self.chunk_size = chunk_size
         self.chunk_overlap = chunk_overlap
+        # Fallback store for deployments without Supabase. Keeping it on the
+        # service (not module globals) means tests can create isolated instances
+        # while the cached FastAPI dependency still shares one across requests.
+        self._local_documents: dict[str, dict[str, Any]] = {}
+        self._local_pages: dict[str, list[dict[str, Any]]] = {}
+        self._local_progress: dict[str, dict[str, Any]] = {}
+        self._local_chats: dict[str, list[dict[str, Any]]] = {}
+
+    def _use_memory_store(self) -> bool:
+        """True when no Supabase client is configured or injected.
+
+        An injected client always wins so tests and callers that deliberately
+        hand in a backend keep using it even when environment credentials are
+        absent.
+        """
+        if self._client is not None:
+            return False
+        settings = get_settings()
+        return not (settings.supabase_url and settings.supabase_key)
 
     @property
     def client(self) -> Client:
@@ -285,6 +304,101 @@ class MemoryService:
             return query.eq("guest_id", identity.guest_id)
         return query
 
+    # -- in-memory fallback -------------------------------------------------
+    @staticmethod
+    def _owns(row: dict[str, Any], identity: Identity | None) -> bool:
+        """Apply the same user/guest partition rules to local rows."""
+        if identity is None:
+            return True
+        if identity.user_id:
+            return row.get("user_id") == identity.user_id
+        if identity.guest_id:
+            return row.get("guest_id") == identity.guest_id
+        return True
+
+    def _ingest_local(
+        self,
+        document: ParsedDocument,
+        *,
+        title: str,
+        source_url: str | None,
+        identity: Identity | None,
+    ) -> str:
+        pages = [page for page in document.pages if page.text.strip()]
+        if not pages:
+            raise MemoryError("Document contains no text to ingest.")
+
+        safe_source_url = (source_url or "").strip() or None
+        if safe_source_url and safe_source_url.lower().startswith(
+            NON_PERSISTABLE_URL_PREFIXES
+        ):
+            logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
+            safe_source_url = None
+
+        document_id = str(uuid.uuid4())
+        now = _now_iso()
+        self._local_documents[document_id] = {
+            "id": document_id,
+            "title": (title or "").strip() or "Untitled document",
+            "source_type": document.kind,
+            "source_url": safe_source_url,
+            "total_pages": len(document.pages),
+            "word_count": sum(len(page.text.split()) for page in pages),
+            "created_at": now,
+            "updated_at": now,
+            "last_opened_at": None,
+            **self._owner_columns(identity),
+        }
+        self._local_pages[document_id] = [
+            {
+                "document_id": document_id,
+                "page_number": page.number,
+                "content": page.text,
+            }
+            for page in pages
+        ]
+        return document_id
+
+    def _list_local(self, identity: Identity | None) -> list[dict[str, Any]]:
+        rows = [
+            dict(row)
+            for row in self._local_documents.values()
+            if self._owns(row, identity)
+        ]
+        rows.sort(key=lambda row: str(row.get("created_at") or ""), reverse=True)
+        return rows
+
+    def _get_local(
+        self,
+        document_id: str,
+        identity: Identity | None,
+        *,
+        touch: bool = False,
+    ) -> dict[str, Any] | None:
+        row = self._local_documents.get(document_id)
+        if row is None or not self._owns(row, identity):
+            return None
+        if touch:
+            row["last_opened_at"] = _now_iso()
+        progress = self._local_progress.get(document_id)
+        return {
+            "document": dict(row),
+            "pages": [dict(page) for page in self._local_pages.get(document_id, [])],
+            "progress": dict(progress) if progress else None,
+        }
+
+    def _delete_local(self, document_id: str, identity: Identity | None) -> bool:
+        """Remove a local document and all local children. Returns ``False``
+        when the id is not present for this caller."""
+        row = self._local_documents.get(document_id)
+        if row is None or not self._owns(row, identity):
+            return False
+        self._local_documents.pop(document_id, None)
+        self._local_pages.pop(document_id, None)
+        self._local_progress.pop(document_id, None)
+        self._local_chats.pop(document_id, None)
+        return True
+
     def ingest_document(
         self,
         document: ParsedDocument,
@@ -299,6 +413,14 @@ class MemoryService:
         """
         if document.kind not in DOCUMENT_SOURCE_TYPES:
             raise MemoryError(f"Unsupported source type: {document.kind!r}.")
+
+        if self._use_memory_store():
+            return self._ingest_local(
+                document,
+                title=title,
+                source_url=source_url,
+                identity=identity,
+            )
 
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -374,6 +496,18 @@ class MemoryService:
         identity: Identity | None = None,
     ) -> dict[str, Any]:
         """Create or update reading progress for a document."""
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            row = {
+                "document_id": document_id,
+                "current_page": current_page,
+                "current_paragraph": current_paragraph,
+                "updated_at": _now_iso(),
+            }
+            self._local_progress[document_id] = row
+            return dict(row)
+
         if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
@@ -401,6 +535,19 @@ class MemoryService:
         """Persist a single chat message for a document."""
         if role not in CHAT_ROLES:
             raise MemoryError(f"Unsupported chat role: {role!r}.")
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            row = {
+                "id": str(uuid.uuid4()),
+                "document_id": document_id,
+                "role": role,
+                "content": content,
+                "created_at": _now_iso(),
+            }
+            self._local_chats.setdefault(document_id, []).append(row)
+            return dict(row)
+
         if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
@@ -418,6 +565,11 @@ class MemoryService:
     def _fetch_document(
         self, document_id: str, identity: Identity | None = None
     ) -> dict[str, Any] | None:
+        if self._use_memory_store():
+            row = self._local_documents.get(document_id)
+            if row is None or not self._owns(row, identity):
+                return None
+            return dict(row)
         query = self._scope(
             self.client.table("documents").select("*").eq("id", document_id),
             identity,
@@ -428,6 +580,8 @@ class MemoryService:
 
     def list_documents(self, identity: Identity | None = None) -> list[dict[str, Any]]:
         """Return lightweight metadata for the caller's documents, newest first."""
+        if self._use_memory_store():
+            return self._list_local(identity)
         try:
             response = self._run(
                 self._scope(self.client.table("documents"), identity)
@@ -460,6 +614,8 @@ class MemoryService:
         ``GET /health`` is polled by an external monitor; touching one row keeps
         both Render and Supabase warm without loading page text.
         """
+        if self._use_memory_store():
+            return
         self._run(
             self.client.table("documents").select("id").limit(1),
             "ping documents",
@@ -477,6 +633,9 @@ class MemoryService:
         ``touch`` updates ``last_opened_at`` so the dashboard can show a
         Recently Accessed row. A failed touch never blocks reading.
         """
+        if self._use_memory_store():
+            return self._get_local(document_id, identity, touch=touch)
+
         document = self._fetch_document(document_id, identity)
         if document is None:
             return None
@@ -524,6 +683,14 @@ class MemoryService:
         clean_title = (title or "").strip()
         if not clean_title:
             raise MemoryError("A document title is required.")
+        if self._use_memory_store():
+            row = self._local_documents.get(document_id)
+            if row is None or not self._owns(row, identity):
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            row["title"] = clean_title
+            row["updated_at"] = _now_iso()
+            return dict(row)
+
         if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
@@ -541,14 +708,41 @@ class MemoryService:
         return updated
 
     def delete_document(self, document_id: str, identity: Identity | None = None) -> None:
-        """Delete a document and every dependent row.
+        """Delete a document from Supabase or the in-memory fallback.
 
-        Children are removed explicitly before the parent so older Supabase
-        projects that never received ``ON DELETE CASCADE`` still end up clean.
-        Deleting rows that do not exist (a document with no pages, progress or
-        chats) is a no-op and must never fail the request.
+        Supabase deployments remove children explicitly before the parent so
+        older projects that never received ``ON DELETE CASCADE`` still end up
+        clean. Each optional child table is best-effort: a missing table must
+        never block deleting the main ``documents`` row.
+
+        When Supabase is unconfigured or unreachable, deleting from the local
+        store still succeeds and never surfaces as HTTP 503. The request only
+        becomes a 404 when the id is present in neither store.
         """
-        if self._fetch_document(document_id, identity) is None:
+        if self._use_memory_store():
+            if not self._delete_local(document_id, identity):
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            return
+
+        try:
+            document = self._fetch_document(document_id, identity)
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase unavailable while looking up %s; using the in-memory store: %s",
+                document_id,
+                exc,
+            )
+            if self._delete_local(document_id, identity):
+                return
+            raise DocumentNotFoundError(
+                f"Document {document_id} was not found."
+            ) from exc
+
+        if document is None:
+            # A legacy document may live only in a previous process's local
+            # store. The caller can treat the 404 as "prune the stale cache".
+            if self._delete_local(document_id, identity):
+                return
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
         for table in (
@@ -557,13 +751,30 @@ class MemoryService:
             "reading_progress",
             "document_pages",
         ):
-            self._run(
-                self.client.table(table).delete().eq("document_id", document_id),
-                f"delete {table}",
-            )
+            try:
+                self._run(
+                    self.client.table(table).delete().eq("document_id", document_id),
+                    f"delete {table}",
+                )
+            except MemoryError as exc:
+                logger.warning(
+                    "Could not delete %s rows for %s; continuing: %s",
+                    table,
+                    document_id,
+                    exc,
+                )
 
-        query = self._scope(self.client.table("documents").delete(), identity)
-        self._run(query.eq("id", document_id), "delete document")
+        try:
+            query = self._scope(self.client.table("documents").delete(), identity)
+            self._run(query.eq("id", document_id), "delete document")
+        except MemoryError as exc:
+            logger.warning(
+                "Could not delete document %s from Supabase: %s", document_id, exc
+            )
+            if not self._delete_local(document_id, identity):
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
 
     def claim_guest_documents(self, *, guest_id: str, user_id: str) -> int:
         """Move a guest's documents onto a signed-in Supabase user.
@@ -572,6 +783,15 @@ class MemoryService:
         before creating an account. Already-claimed rows no longer carry the
         guest id and are left untouched.
         """
+        if self._use_memory_store():
+            claimed = 0
+            for row in self._local_documents.values():
+                if row.get("guest_id") == guest_id:
+                    row["user_id"] = user_id
+                    row["guest_id"] = None
+                    claimed += 1
+            return claimed
+
         response = self._run(
             self.client.table("documents")
             .select("id")
@@ -592,6 +812,13 @@ class MemoryService:
         self, document_id: str, identity: Identity | None = None
     ) -> list[dict[str, Any]]:
         """Return the full chat history for a document, oldest first."""
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            rows = [dict(row) for row in self._local_chats.get(document_id, [])]
+            rows.sort(key=lambda row: str(row.get("created_at") or ""))
+            return rows
+
         if self._fetch_document(document_id, identity) is None:
             raise DocumentNotFoundError(f"Document {document_id} was not found.")
 

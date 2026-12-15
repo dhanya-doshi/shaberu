@@ -119,7 +119,7 @@ class DeleteResponse(BaseModel):
     """Confirmation returned after a document and its children are removed."""
 
     deleted: bool = True
-    document_id: str
+    id: str
 
 
 class ProgressOut(BaseModel):

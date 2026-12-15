@@ -700,7 +700,7 @@ class TestDocumentEndpoints:
 
         deleted = client.delete(f"/api/documents/{document_id}", headers=headers)
         assert deleted.status_code == 200
-        assert deleted.json() == {"deleted": True, "document_id": document_id}
+        assert deleted.json() == {"deleted": True, "id": document_id}
 
         assert client.get(f"/api/documents/{document_id}", headers=headers).status_code == 404
 
@@ -721,7 +721,7 @@ class TestDocumentEndpoints:
         )
 
         assert response.status_code == 200
-        assert response.json()["document_id"] == document_id
+        assert response.json()["id"] == document_id
 
     def test_delete_without_id_returns_400_not_405(self, client: TestClient) -> None:
         """An empty id must fail with a clear 400, never a method downgrade."""
@@ -747,6 +747,56 @@ class TestDocumentEndpoints:
 
         assert response.status_code == 200
         assert db.tables["documents"] == []
+
+    def test_delete_in_memory_fallback_returns_200_not_503(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Deleting without Supabase must use the local store, never a 503."""
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        try:
+            document_id = service.ingest_document(
+                make_document("Local body."),
+                title="Local note",
+                identity=Identity(guest_id=GUEST_A),
+            )
+            assert service.list_documents(Identity(guest_id=GUEST_A))[0]["id"] == document_id
+
+            response = TestClient(app).delete(
+                f"/api/documents/{document_id}", headers={"X-Guest-Id": GUEST_A}
+            )
+
+            assert response.status_code == 200
+            assert response.json() == {"deleted": True, "id": document_id}
+            assert service.list_documents(Identity(guest_id=GUEST_A)) == []
+            assert service.get_document(document_id, Identity(guest_id=GUEST_A)) is None
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+    def test_delete_in_memory_fallback_missing_id_is_404(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """An id present in neither store is still a 404, not a 503."""
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        try:
+            response = TestClient(app).delete(
+                f"/api/documents/{uuid.uuid4()}", headers={"X-Guest-Id": GUEST_A}
+            )
+
+            assert response.status_code == 404
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
 
     def test_rename_validates_title(
         self, client: TestClient, service: MemoryService
