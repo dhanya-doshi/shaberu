@@ -126,6 +126,34 @@ class TestExtractPdf:
             parser.extract_pdf(blank)
 
 
+class TestExtractPdfToc:
+    def test_reads_embedded_outline(self) -> None:
+        document = fitz.open()
+        try:
+            for _ in range(3):
+                page = document.new_page()
+                page.insert_textbox(fitz.Rect(72, 72, 523, 770), "Body.", fontsize=11)
+            document.set_toc([[1, "Chapter One", 1], [2, "Section A", 2], [1, "Chapter Two", 3]])
+            pdf = document.tobytes()
+        finally:
+            document.close()
+
+        toc = parser.extract_pdf_toc(pdf)
+
+        assert toc == [
+            {"title": "Chapter One", "page": 1, "level": 1},
+            {"title": "Section A", "page": 2, "level": 2},
+            {"title": "Chapter Two", "page": 3, "level": 1},
+        ]
+
+    def test_pdf_without_outline_returns_empty_list(self) -> None:
+        assert parser.extract_pdf_toc(build_pdf(["No bookmarks here."])) == []
+
+    def test_invalid_pdf_raises(self) -> None:
+        with pytest.raises(parser.ParserError, match="not a valid PDF"):
+            parser.extract_pdf_toc(b"not a pdf")
+
+
 class TestExtractPlainText:
     def test_decodes_utf8_and_cleans(self) -> None:
         document = parser.extract_plain_text(b"Hello world.\r\n\r\nSecond paragraph.")

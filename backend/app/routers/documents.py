@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi.responses import Response
 
 from app.config import get_settings
 from app.schemas import (
@@ -23,6 +24,7 @@ from app.schemas import (
     RenameRequest,
     TextRequest,
     TextResponse,
+    TocEntry,
     UrlRequest,
 )
 from app.services import parser
@@ -32,6 +34,7 @@ from app.services.memory import (
     MemoryError,
     MemoryService,
     get_memory_service,
+    normalize_toc,
 )
 from app.services.parser import Page as ParsedPage
 from app.services.parser import ParsedDocument
@@ -55,6 +58,8 @@ def _persist_document(
     title: str,
     source_url: str | None = None,
     identity: Identity | None = None,
+    toc: list[dict[str, object]] | None = None,
+    pdf_bytes: bytes | None = None,
 ) -> str | None:
     """Persist through the unified layer: Supabase first, in-memory fallback.
 
@@ -67,6 +72,8 @@ def _persist_document(
             title=title,
             source_url=source_url,
             identity=identity,
+            toc=toc,
+            pdf_bytes=pdf_bytes,
         )
     except MemoryError as exc:
         logger.warning("Document persistence failed: %s", exc)
@@ -112,7 +119,23 @@ async def upload_document(
             detail=str(exc),
         ) from exc
 
-    document_id = _persist_document(document, title=filename, identity=identity)
+    toc: list[dict[str, object]] = []
+    pdf_bytes: bytes | None = None
+    if suffix in PDF_SUFFIXES:
+        pdf_bytes = data
+        try:
+            toc = parser.extract_pdf_toc(data)
+        except parser.ParserError as exc:
+            # An unreadable outline must never block reading the PDF itself.
+            logger.warning("Could not extract the outline for %s: %s", filename, exc)
+
+    document_id = _persist_document(
+        document,
+        title=filename,
+        identity=identity,
+        toc=toc,
+        pdf_bytes=pdf_bytes,
+    )
 
     return DocumentUploadResponse(
         filename=filename,
@@ -239,6 +262,9 @@ def get_document(
         )
 
     document = _normalized_document(result.get("document"), document_id)
+    stored_toc = document.pop("toc", None)
+    document.pop("pdf_path", None)
+    toc = [TocEntry(**entry) for entry in normalize_toc(stored_toc)]
     source_url = document.get("source_url")
     if isinstance(source_url, str) and source_url.strip().lower().startswith(
         ("blob:", "data:", "javascript:")
@@ -248,8 +274,22 @@ def get_document(
         document = {**document, "source_url": None}
     pages = _ordered_pages(result.get("pages"))
     progress = _safe_progress(result.get("progress"))
+    pdf_url: str | None = None
+    raw_document = result.get("document")
+    resolver = getattr(service, "pdf_url", None)
+    if isinstance(raw_document, dict) and callable(resolver):
+        try:
+            pdf_url = resolver(document_id, raw_document)
+        except Exception as exc:  # noqa: BLE001 - signing must never block opening
+            logger.warning("Could not build a PDF URL for %s: %s", document_id, exc)
     try:
-        return DocumentDetail(**document, pages=pages, progress=progress)
+        return DocumentDetail(
+            **document,
+            pages=pages,
+            progress=progress,
+            toc=toc,
+            pdf_url=pdf_url,
+        )
     except ValueError as exc:
         # Last-resort guard: never surface response-validation details as 500.
         logger.warning(
@@ -263,7 +303,44 @@ def get_document(
             source_type=str(document.get("source_type") or "txt"),
             pages=pages,
             progress=progress,
+            toc=toc,
+            pdf_url=pdf_url,
         )
+
+
+@router.get(
+    "/{document_id}/pdf",
+    summary="Stream the original uploaded PDF",
+    response_class=Response,
+)
+def get_document_pdf(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> Response:
+    """Serve the original PDF bytes so the reader can render real pages.
+
+    Supabase Storage is preferred when configured; the in-memory copy keeps
+    previews working while storage is unavailable or unconfigured.
+    """
+    try:
+        data = service.get_pdf(document_id, identity)
+    except MemoryError as exc:
+        logger.warning("Could not load the PDF for %s: %s", document_id, exc)
+        data = None
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No PDF is stored for document {document_id}.",
+        )
+    return Response(
+        content=data,
+        media_type="application/pdf",
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "Content-Disposition": 'inline; filename="document.pdf"',
+        },
+    )
 
 
 @router.patch(

@@ -28,6 +28,8 @@ alter table public.documents
     add column if not exists guest_id uuid,
     add column if not exists word_count integer not null default 0,
     add column if not exists last_opened_at timestamptz,
+    add column if not exists toc jsonb not null default '[]'::jsonb,
+    add column if not exists pdf_path text,
     add column if not exists updated_at timestamptz not null default now();
 
 -- Word documents join the source types accepted by the parser.
@@ -175,4 +177,9 @@ $$;
 -- ---------------------------------------------------------------------------
 insert into storage.buckets (id, name, public)
 values ('voice-samples', 'voice-samples', true)
+on conflict (id) do update set public = true;
+
+-- Original PDFs rendered by the reader.
+insert into storage.buckets (id, name, public)
+values ('documents', 'documents', true)
 on conflict (id) do update set public = true;

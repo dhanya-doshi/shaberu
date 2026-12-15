@@ -5,6 +5,12 @@ export interface PageText {
   text: string;
 }
 
+export interface TocEntry {
+  title: string;
+  page: number;
+  level: number;
+}
+
 export interface DocumentSummary {
   id: string;
   /** Legacy alias emitted by older caches; normalized into ``id`` on read. */
@@ -29,6 +35,10 @@ export interface Progress {
 export interface DocumentDetail extends DocumentSummary {
   pages: PageText[];
   progress: Progress | null;
+  /** Retrieval URL for the original PDF (signed Storage URL or API proxy). */
+  pdf_url?: string | null;
+  /** Embedded PDF outline; empty for text/URL documents. */
+  toc?: TocEntry[];
 }
 
 export interface UploadResponse {
