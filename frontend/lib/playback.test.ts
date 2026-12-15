@@ -143,6 +143,19 @@ describe("buildPlaybackQueue", () => {
     ]);
   });
 
+  it("auto-advances from the last sentence of a page to sentence 0 of the next page", () => {
+    const queue = buildPlaybackQueue(pages, 1, 0);
+    const lastSentenceOnPageTwo = queue.findIndex(
+      (item) => item.page === 2 && item.sentence === 2,
+    );
+    expect(lastSentenceOnPageTwo).toBeGreaterThanOrEqual(0);
+    expect(queue[lastSentenceOnPageTwo + 1]).toEqual({
+      text: "Six.",
+      page: 3,
+      sentence: 0,
+    });
+  });
+
   it("falls back to the first page for unknown start pages", () => {
     expect(buildPlaybackQueue(pages, 99, 0)[0]).toEqual({
       text: "One.",
