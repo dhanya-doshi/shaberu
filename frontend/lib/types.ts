@@ -29,6 +29,8 @@ export interface Progress {
   document_id: string;
   current_page: number;
   current_paragraph: number;
+  /** 0-based index of the sentence inside ``current_page``. */
+  sentence_index: number;
   updated_at: string | null;
 }
 

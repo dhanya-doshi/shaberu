@@ -92,6 +92,7 @@ create table if not exists public.reading_progress (
     document_id uuid primary key references public.documents (id) on delete cascade,
     current_page integer not null default 1 check (current_page >= 1),
     current_paragraph integer not null default 0 check (current_paragraph >= 0),
+    sentence_index integer not null default 0 check (sentence_index >= 0),
     updated_at timestamptz not null default now()
 );
 

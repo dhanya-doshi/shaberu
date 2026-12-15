@@ -468,6 +468,7 @@ def _safe_progress(progress: dict[str, object] | None) -> ProgressOut | None:
             document_id=str(progress.get("document_id") or ""),
             current_page=max(_as_int(progress.get("current_page"), 1), 1),
             current_paragraph=max(_as_int(progress.get("current_paragraph")), 0),
+            sentence_index=max(_as_int(progress.get("sentence_index")), 0),
             updated_at=progress.get("updated_at") or None,  # type: ignore[arg-type]
         )
     except (TypeError, ValueError):
@@ -501,6 +502,29 @@ def _ordered_pages(rows: list[dict[str, object]] | None) -> list[Page]:
     return [Page(page=number, text=text) for number, text in numbered]
 
 
+def _save_progress(
+    document_id: str,
+    payload: ProgressUpdate,
+    service: MemoryService,
+    identity: Identity | None,
+) -> ProgressOut:
+    try:
+        progress = service.update_progress(
+            document_id,
+            current_page=payload.current_page,
+            current_paragraph=payload.current_paragraph,
+            sentence_index=payload.sentence_index,
+            identity=identity,
+        )
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+
+    return ProgressOut.model_validate(progress)
+
+
 @router.put(
     "/{document_id}/progress",
     response_model=ProgressOut,
@@ -512,20 +536,22 @@ def update_progress(
     service: MemoryDep,
     identity: IdentityDep,
 ) -> ProgressOut:
-    try:
-        progress = service.update_progress(
-            document_id,
-            current_page=payload.current_page,
-            current_paragraph=payload.current_paragraph,
-            identity=identity,
-        )
-    except DocumentNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
+    return _save_progress(document_id, payload, service, identity)
 
-    return ProgressOut.model_validate(progress)
+
+@router.patch(
+    "/{document_id}/progress",
+    response_model=ProgressOut,
+    summary="Update reading progress (alias for PUT)",
+)
+def patch_progress(
+    document_id: str,
+    payload: ProgressUpdate,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> ProgressOut:
+    """PATCH alias so clients can send only the changed position fields."""
+    return _save_progress(document_id, payload, service, identity)
 
 
 @router.get(

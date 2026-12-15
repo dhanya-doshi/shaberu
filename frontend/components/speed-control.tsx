@@ -3,14 +3,74 @@
 import { useEffect, useRef, useState } from "react";
 
 import { MinusIcon, PlusIcon, SpeedIcon } from "@/components/icons";
+import {
+  clampPlaybackSpeed,
+  MAX_PLAYBACK_SPEED,
+  MIN_PLAYBACK_SPEED,
+  PLAYBACK_SPEED_STEP,
+} from "@/lib/playback";
 
-const MIN_RATE = 0.5;
-const MAX_RATE = 3;
-const STEP = 0.1;
+export function SpeedPopover({
+  rate,
+  onChange,
+  className = "",
+}: {
+  rate: number;
+  onChange: (rate: number) => void;
+  className?: string;
+}) {
+  const step = (delta: number) => onChange(clampPlaybackSpeed(rate + delta));
 
-function clampRate(value: number): number {
-  const clamped = Math.min(Math.max(value, MIN_RATE), MAX_RATE);
-  return Math.round(clamped * 10) / 10;
+  return (
+    <div
+      role="dialog"
+      aria-label="Playback speed"
+      className={`rounded-2xl border border-line bg-black/95 p-4 shadow-2xl backdrop-blur ${className}`}
+    >
+      <div className="flex items-center justify-between">
+        <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
+          Speed
+        </span>
+        <span className="text-sm font-semibold text-white">{rate.toFixed(1)}×</span>
+      </div>
+
+      <div className="mt-3 flex items-center gap-2">
+        <button
+          type="button"
+          className="icon-button h-9 w-9 shrink-0"
+          aria-label="Slower"
+          onClick={() => step(-PLAYBACK_SPEED_STEP)}
+        >
+          <MinusIcon className="h-4 w-4" />
+        </button>
+        <input
+          type="range"
+          min={MIN_PLAYBACK_SPEED}
+          max={MAX_PLAYBACK_SPEED}
+          step={0.05}
+          value={rate}
+          onChange={(event) =>
+            onChange(clampPlaybackSpeed(Number(event.target.value)))
+          }
+          className="h-1 w-full accent-[#3B82F6]"
+          aria-label="Playback speed"
+        />
+        <button
+          type="button"
+          className="icon-button h-9 w-9 shrink-0"
+          aria-label="Faster"
+          onClick={() => step(PLAYBACK_SPEED_STEP)}
+        >
+          <PlusIcon className="h-4 w-4" />
+        </button>
+      </div>
+
+      <div className="mt-2 flex justify-between text-[10px] text-white/30">
+        <span>{MIN_PLAYBACK_SPEED.toFixed(1)}×</span>
+        <span>{MAX_PLAYBACK_SPEED.toFixed(1)}×</span>
+      </div>
+    </div>
+  );
 }
 
 export function SpeedControl({
@@ -47,59 +107,14 @@ export function SpeedControl({
     };
   }, [open]);
 
-  const step = (delta: number) => onChange(clampRate(rate + delta));
-
   return (
     <div ref={container} className="fixed bottom-4 right-3 z-50">
       {open && (
-        <div
-          role="dialog"
-          aria-label="Playback speed"
-          className="absolute bottom-full right-0 mb-3 w-64 rounded-2xl border border-line bg-black/95 p-4 shadow-2xl backdrop-blur"
-        >
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
-              Speed
-            </span>
-            <span className="text-sm font-semibold text-white">
-              {rate.toFixed(1)}×
-            </span>
-          </div>
-
-          <div className="mt-3 flex items-center gap-2">
-            <button
-              type="button"
-              className="icon-button h-9 w-9 shrink-0"
-              aria-label="Slower"
-              onClick={() => step(-STEP)}
-            >
-              <MinusIcon className="h-4 w-4" />
-            </button>
-            <input
-              type="range"
-              min={MIN_RATE}
-              max={MAX_RATE}
-              step={0.05}
-              value={rate}
-              onChange={(event) => onChange(clampRate(Number(event.target.value)))}
-              className="h-1 w-full accent-[#3B82F6]"
-              aria-label="Playback speed"
-            />
-            <button
-              type="button"
-              className="icon-button h-9 w-9 shrink-0"
-              aria-label="Faster"
-              onClick={() => step(STEP)}
-            >
-              <PlusIcon className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="mt-2 flex justify-between text-[10px] text-white/30">
-            <span>{MIN_RATE.toFixed(1)}×</span>
-            <span>{MAX_RATE.toFixed(1)}×</span>
-          </div>
-        </div>
+        <SpeedPopover
+          rate={rate}
+          onChange={onChange}
+          className="absolute bottom-full right-0 mb-3 w-64"
+        />
       )}
 
       <button

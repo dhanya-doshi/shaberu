@@ -130,6 +130,7 @@ class ProgressOut(BaseModel):
     document_id: str
     current_page: int
     current_paragraph: int
+    sentence_index: int = Field(default=0, ge=0)
     updated_at: datetime | None = None
 
 
@@ -138,6 +139,7 @@ class ProgressUpdate(BaseModel):
 
     current_page: int = Field(..., ge=1)
     current_paragraph: int = Field(default=0, ge=0)
+    sentence_index: int = Field(default=0, ge=0)
 
 
 class TocEntry(BaseModel):

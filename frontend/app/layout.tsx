@@ -3,7 +3,8 @@ import type { ReactNode } from "react";
 
 import { AuthModal } from "@/components/auth-modal";
 import { AuthProvider } from "@/components/auth-provider";
-import { PlayerProvider } from "@/components/player-provider";
+import { MiniPlayer } from "@/components/mini-player";
+import { PlaybackProvider } from "@/components/playback-provider";
 import { ServiceWorkerRegistrar } from "@/components/service-worker-registrar";
 
 import "./globals.css";
@@ -37,11 +38,12 @@ export default function RootLayout({ children }: { children: ReactNode }) {
     <html lang="en" className="bg-black">
       <body className="min-h-screen bg-black font-sans text-paper antialiased">
         <AuthProvider>
-          <PlayerProvider>
+          <PlaybackProvider>
             <ServiceWorkerRegistrar />
             {children}
+            <MiniPlayer />
             <AuthModal />
-          </PlayerProvider>
+          </PlaybackProvider>
         </AuthProvider>
       </body>
     </html>

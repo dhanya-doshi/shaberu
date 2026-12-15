@@ -32,6 +32,24 @@ export function PauseIcon(props: IconProps) {
   );
 }
 
+export function PreviousSentenceIcon(props: IconProps) {
+  return (
+    <svg {...base(props)} fill="currentColor" stroke="none">
+      <rect x="5" y="5" width="2.2" height="14" rx="1" />
+      <path d="M19 6.2v11.6L9.6 12 19 6.2Z" />
+    </svg>
+  );
+}
+
+export function NextSentenceIcon(props: IconProps) {
+  return (
+    <svg {...base(props)} fill="currentColor" stroke="none">
+      <path d="M5 6.2v11.6L14.4 12 5 6.2Z" />
+      <rect x="16.8" y="5" width="2.2" height="14" rx="1" />
+    </svg>
+  );
+}
+
 export function Skip15Icon({ back = false, ...props }: IconProps & { back?: boolean }) {
   return (
     <svg {...base(props)} className={props.className}>

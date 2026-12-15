@@ -20,7 +20,7 @@ import {
   Skip15Icon,
   SparklesIcon,
 } from "@/components/icons";
-import { DEFAULT_VOICE_ID, usePlayer } from "@/components/player-provider";
+import { usePlayback } from "@/components/playback-provider";
 import { RecapPanel } from "@/components/recap-panel";
 import { SpeedControl } from "@/components/speed-control";
 import { TocDrawer } from "@/components/toc-drawer";
@@ -31,7 +31,6 @@ import {
   getRecap,
   listVoices,
   synthesizeSpeech,
-  updateProgress,
 } from "@/lib/api";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
 import { detectScript, preferredVoiceForScript } from "@/lib/language";
@@ -40,6 +39,10 @@ import {
   listOfflinePages,
   saveOfflineChapter,
 } from "@/lib/offline";
+import {
+  readResumePosition,
+  type PlaybackPageSentences,
+} from "@/lib/playback";
 import type { DocumentDetail, Recap, VoicePreset, VoiceProfile } from "@/lib/types";
 
 const PdfViewer = dynamic(
@@ -96,14 +99,20 @@ function PageParagraphs({
 }
 
 export function Reader({ book }: { book: DocumentDetail }) {
-  const player = usePlayer();
+  const player = usePlayback();
   const totalPages = book.pages.length;
-  const initialPage = book.progress?.current_page ?? 0;
-  const resumePage = initialPage > 0 ? Math.min(initialPage, Math.max(totalPages, 1)) : 0;
+  const progressPage = book.progress?.current_page ?? 0;
+  const progressSentence = Math.max(book.progress?.sentence_index ?? 0, 0);
+  // Server render only knows the API progress; localStorage and the
+  // ``?page=&sentence=`` deep link are applied after hydration below.
+  const [resume, setResume] = useState(() => ({
+    page: progressPage > 0 ? Math.min(progressPage, Math.max(totalPages, 1)) : 0,
+    sentence: progressSentence,
+  }));
+  const resumePage = resume.page;
 
   const [mode, setMode] = useState<"clean" | "page">(book.pdf_url ? "page" : "clean");
   const [currentPage, setCurrentPage] = useState(resumePage > 0 ? resumePage : 1);
-  const [voiceId, setVoiceId] = useState(DEFAULT_VOICE_ID);
   const [voices, setVoices] = useState<VoicePreset[]>([]);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [autoDetect, setAutoDetect] = useState(true);
@@ -118,51 +127,53 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [autoScroll, setAutoScroll] = useState(true);
   const [tocOpen, setTocOpen] = useState(false);
   const [pdfPageCount, setPdfPageCount] = useState(0);
-  const [bookPlayback, setBookPlayback] = useState(false);
-  const [playbackStart, setPlaybackStart] = useState(0);
+  const [resumeReady, setResumeReady] = useState(false);
 
-  const pageSentenceLists = useMemo(
-    () => book.pages.map((entry) => flattenParagraphs(buildParagraphs(entry.text))),
+  const pageSentenceLists = useMemo<PlaybackPageSentences[]>(
+    () =>
+      book.pages.map((entry) => ({
+        page: entry.page,
+        sentences: flattenParagraphs(buildParagraphs(entry.text)),
+      })),
     [book.pages],
   );
   const sentenceOffsets = useMemo(() => {
     const offsets: number[] = [];
     let running = 0;
-    for (const list of pageSentenceLists) {
+    for (const entry of pageSentenceLists) {
       offsets.push(running);
-      running += list.length;
+      running += entry.sentences.length;
     }
     return offsets;
   }, [pageSentenceLists]);
 
-  const page = book.pages.find((entry) => entry.page === currentPage) ?? book.pages[0];
+  const providerActive = player.activeDocument?.id === book.id;
+  const displayPage = providerActive ? player.currentPage : currentPage;
+  const pageIndex = book.pages.findIndex((entry) => entry.page === displayPage);
+  const page = book.pages[pageIndex] ?? book.pages[0];
   const pageText = page?.text ?? "";
   const sentences = useMemo(
     () => flattenParagraphs(buildParagraphs(pageText)),
     [pageText],
   );
-  const offline = offlinePages.includes(currentPage);
+  const offline = offlinePages.includes(displayPage);
 
-  const globalSentence = useMemo(() => {
-    if (!bookPlayback || player.sentenceIndex < 0) return -1;
-    return playbackStart + player.sentenceIndex;
-  }, [bookPlayback, playbackStart, player.sentenceIndex]);
+  const spokenSentence =
+    providerActive && player.sentenceIndex >= 0 ? player.currentSentenceIndex : -1;
+  const globalSentence =
+    spokenSentence >= 0 && pageIndex >= 0
+      ? (sentenceOffsets[pageIndex] ?? 0) + spokenSentence
+      : -1;
 
-  const activePage = useMemo(() => {
-    if (!bookPlayback || !player.playing || globalSentence < 0) return currentPage;
-    let candidate = currentPage;
-    sentenceOffsets.forEach((offset, index) => {
-      if (globalSentence >= offset) candidate = book.pages[index]?.page ?? candidate;
-    });
-    return candidate;
-  }, [book.pages, bookPlayback, currentPage, globalSentence, player.playing, sentenceOffsets]);
+  const startSentenceFor = useCallback(
+    (targetPage: number) => (targetPage === resume.page ? resume.sentence : 0),
+    [resume.page, resume.sentence],
+  );
 
-  const activePdfSentence = useMemo(() => {
-    if (globalSentence < 0) return null;
-    const index = book.pages.findIndex((entry) => entry.page === currentPage);
-    if (index < 0) return null;
-    return pageSentenceLists[index]?.[globalSentence - sentenceOffsets[index]] ?? null;
-  }, [book.pages, currentPage, globalSentence, pageSentenceLists, sentenceOffsets]);
+  const activePdfSentence =
+    spokenSentence >= 0 && pageIndex >= 0
+      ? (pageSentenceLists[pageIndex]?.sentences[spokenSentence] ?? null)
+      : null;
 
   const maxPage = Math.max(totalPages, pdfPageCount, 1);
   const pdfUrl = book.pdf_url ?? null;
@@ -172,6 +183,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
       : pdfUrl
     : null;
   const toc = book.toc ?? [];
+  const voiceId = player.voiceId;
 
   const refreshOffline = useCallback(async () => {
     try {
@@ -186,24 +198,54 @@ export function Reader({ book }: { book: DocumentDetail }) {
     void listVoices()
       .then(setVoices)
       .catch(() => setVoices([]));
-    const saved = window.localStorage.getItem("shaberu.voice");
-    if (saved) setVoiceId(saved);
     const savedAutoDetect = window.localStorage.getItem("shaberu.autodetect");
     if (savedAutoDetect !== null) setAutoDetect(savedAutoDetect === "true");
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
     if (savedAutoScroll !== null) setAutoScroll(savedAutoScroll !== "false");
   }, [refreshOffline]);
 
+  // Merge server progress, the local sentence cache, and ?page=&sentence= links
+  // after hydration so the first render matches the server HTML.
   useEffect(() => {
-    void updateProgress(book.id, currentPage, 0).catch(() => {
-      // Progress sync is best-effort.
-    });
-  }, [book.id, currentPage]);
+    let page = progressPage;
+    let sentence = progressSentence;
+    const stored = readResumePosition(book.id);
+    if (stored) {
+      page = stored.page;
+      sentence = stored.sentence;
+    }
+    const params = new URLSearchParams(window.location.search);
+    const queryPage = Number(params.get("page"));
+    const querySentence = Number(params.get("sentence"));
+    if (Number.isFinite(queryPage) && queryPage >= 1) {
+      page = queryPage;
+      sentence =
+        Number.isFinite(querySentence) && querySentence >= 0 ? querySentence : 0;
+    }
+    const resolvedPage = page > 0 ? Math.min(page, Math.max(totalPages, 1)) : 0;
+    setResume({ page: resolvedPage, sentence: Math.max(sentence, 0) });
+    if (resolvedPage > 0) setCurrentPage(resolvedPage);
+    setResumeReady(true);
+  }, [book.id, progressPage, progressSentence, totalPages]);
 
-  // Advance the visible page with the audio so the reader never has to scroll.
+  // Follow the global player when it is speaking this book.
   useEffect(() => {
-    if (activePage !== currentPage) setCurrentPage(activePage);
-  }, [activePage, currentPage]);
+    if (providerActive) setCurrentPage(player.currentPage);
+  }, [player.currentPage, providerActive]);
+
+  // Manual navigation while idle still writes sentence-level progress.
+  const reportPosition = player.reportPosition;
+  useEffect(() => {
+    if (providerActive || !resumeReady) return;
+    reportPosition(book.id, currentPage, startSentenceFor(currentPage));
+  }, [
+    book.id,
+    currentPage,
+    providerActive,
+    reportPosition,
+    resumeReady,
+    startSentenceFor,
+  ]);
 
   // Keep the spoken sentence centered in Clean Text View.
   useEffect(() => {
@@ -215,8 +257,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
   }, [autoScroll, globalSentence, mode]);
 
   const selectVoice = (next: string) => {
-    setVoiceId(next);
-    window.localStorage.setItem("shaberu.voice", next);
+    player.setVoiceId(next);
   };
 
   const toggleAutoDetect = (next: boolean) => {
@@ -242,30 +283,23 @@ export function Reader({ book }: { book: DocumentDetail }) {
   );
 
   const startBookPlayback = useCallback(
-    async (startPage: number) => {
-      const pageIndex = book.pages.findIndex((entry) => entry.page === startPage);
-      const firstIndex = pageIndex >= 0 ? pageIndex : 0;
-      const text = book.pages
-        .slice(firstIndex)
-        .map((entry) => entry.text)
-        .join("\n\n");
-      if (!text.trim()) return;
+    async (startPage: number, startSentence: number, autoplay = true) => {
+      if (pageSentenceLists.every((entry) => entry.sentences.length === 0)) return;
 
-      const startOffset = sentenceOffsets[firstIndex] ?? 0;
-      setPlaybackStart(startOffset);
-      setBookPlayback(true);
       setCurrentPage(startPage);
-
-      await player.playText(text, {
-        voiceId,
-        autoVoice: autoVoiceFor,
-        meta: {
-          title: `${book.title} — Page ${startPage}`,
-          docTitle: book.title,
+      await player.playTrack(
+        {
+          document: { id: book.id, title: book.title },
+          pages: pageSentenceLists,
+          startPage,
+          startSentence,
+          voiceId: player.voiceId,
+          resolveVoice: autoVoiceFor,
         },
-      });
+        { autoplay },
+      );
     },
-    [autoVoiceFor, book.pages, book.title, player, sentenceOffsets, voiceId],
+    [autoVoiceFor, book.id, book.title, pageSentenceLists, player],
   );
 
   const goToPage = (next: number) => {
@@ -279,33 +313,46 @@ export function Reader({ book }: { book: DocumentDetail }) {
         });
       }, 50);
     }
-    if (player.playing) {
-      void startBookPlayback(clamped);
+
+    if (providerActive) {
+      // Jump within the same book: keep playing if it was playing, otherwise
+      // prime the new page and stay paused at its first sentence.
+      void startBookPlayback(clamped, 0, player.playing);
+      return;
     }
+    if (player.playing) {
+      void startBookPlayback(clamped, 0, true);
+      return;
+    }
+    reportPosition(book.id, clamped, startSentenceFor(clamped));
   };
 
   const handlePlay = async () => {
     if (player.loading) return;
-    if (player.playing) {
+    if (providerActive) {
+      // Pause keeps both the sentence index and audio.currentTime, so Play
+      // resumes exactly where the user stopped instead of line 0.
       player.toggle();
       return;
     }
     if (!pageText.trim()) return;
     setError(null);
     try {
-      const cached = offline ? await getOfflineChapter(book.id, currentPage) : null;
+      const cached = offline ? await getOfflineChapter(book.id, displayPage) : null;
       if (cached) {
-        const pageIndex = book.pages.findIndex((entry) => entry.page === currentPage);
-        const startOffset = sentenceOffsets[Math.max(pageIndex, 0)] ?? 0;
-        setPlaybackStart(startOffset);
-        setBookPlayback(true);
         await player.playBlob(cached.blob, {
-          meta: { title: `${book.title} — Page ${currentPage}`, docTitle: book.title },
+          meta: {
+            title: `${book.title} — Page ${displayPage}`,
+            docTitle: book.title,
+          },
           sentences,
+          document: { id: book.id, title: book.title },
+          page: displayPage,
+          startSentence: startSentenceFor(displayPage),
         });
         return;
       }
-      await startBookPlayback(currentPage);
+      await startBookPlayback(displayPage, startSentenceFor(displayPage), true);
     } catch (cause) {
       setError(errorMessage(cause));
     }
@@ -317,7 +364,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setError(null);
     try {
       const blob = await synthesizeSpeech(pageText, voiceId);
-      await saveOfflineChapter(book.id, currentPage, blob, book.title);
+      await saveOfflineChapter(book.id, displayPage, blob, book.title);
       await refreshOffline();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -327,8 +374,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
   };
 
   const playNarration = async (data: Recap) => {
-    setBookPlayback(false);
-    setPlaybackStart(0);
     try {
       await player.playText(data.narration, {
         voiceId,
@@ -376,7 +421,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <p className="truncate text-sm font-semibold">{book.title}</p>
             <p className="truncate text-[11px] text-white/40">
               {maxPage} pages ·{" "}
-              {mode === "clean" ? "Clean Text View" : `Document View · Page ${currentPage}`}
+              {mode === "clean" ? "Clean Text View" : `Document View · Page ${displayPage}`}
             </p>
           </div>
           {toc.length > 0 && (
@@ -504,14 +549,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 key={entry.page}
                 id={`page-${entry.page}`}
                 className={`scroll-mt-24 border-b border-line/70 py-6 last:border-0 ${
-                  entry.page === currentPage ? "border-l-2 border-l-accent pl-4" : ""
+                  entry.page === displayPage ? "border-l-2 border-l-accent pl-4" : ""
                 }`}
               >
                 <div className="mb-3 flex items-center justify-between">
                   <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
                     Page {entry.page}
                   </span>
-                  {entry.page === currentPage && (
+                  {entry.page === displayPage && (
                     <span className="text-[10px] uppercase tracking-[0.16em] text-accent">
                       Listening here
                     </span>
@@ -529,7 +574,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <article className="pb-8 pt-2">
             <div className="mb-4 flex items-center justify-between">
               <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
-                Page {currentPage} of {maxPage}
+                Page {displayPage} of {maxPage}
               </span>
               <span className="text-[10px] uppercase tracking-[0.16em] text-accent">
                 {player.sentenceCount > 0
@@ -540,7 +585,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <PdfViewer
               url={pdfSource}
               withAuth={pdfUrl?.startsWith("/") ?? false}
-              pageNumber={currentPage}
+              pageNumber={displayPage}
               activeSentence={activePdfSentence}
               autoScroll={autoScroll}
               onPageCount={setPdfPageCount}
@@ -550,7 +595,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <article className="pb-8 pt-2">
             <div className="mb-4 flex items-center justify-between">
               <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
-                Page {currentPage} of {maxPage}
+                Page {displayPage} of {maxPage}
               </span>
               <span className="text-[10px] uppercase tracking-[0.16em] text-accent">
                 {player.sentenceCount > 0
@@ -563,7 +608,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
               offset={
                 sentenceOffsets[
                   Math.max(
-                    book.pages.findIndex((entry) => entry.page === currentPage),
+                    book.pages.findIndex((entry) => entry.page === displayPage),
                     0,
                   )
                 ] ?? 0
@@ -634,20 +679,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 type="button"
                 className="icon-button h-9 w-9"
                 aria-label="Previous page"
-                disabled={currentPage <= 1}
-                onClick={() => goToPage(currentPage - 1)}
+                disabled={displayPage <= 1}
+                onClick={() => goToPage(displayPage - 1)}
               >
                 <ChevronLeftIcon className="h-4 w-4" />
               </button>
               <span className="w-14 text-center text-[11px] text-white/50">
-                {currentPage} / {maxPage}
+                {displayPage} / {maxPage}
               </span>
               <button
                 type="button"
                 className="icon-button h-9 w-9"
                 aria-label="Next page"
-                disabled={currentPage >= maxPage}
-                onClick={() => goToPage(currentPage + 1)}
+                disabled={displayPage >= maxPage}
+                onClick={() => goToPage(displayPage + 1)}
               >
                 <ChevronRightIcon className="h-4 w-4" />
               </button>

@@ -102,12 +102,12 @@ class FakeTableQuery:
     def execute(self) -> FakeResponse:
         stored = self.db.tables.setdefault(self.table, [])
 
-        if self.db.missing_columns and self.table == "documents":
+        if self.db.missing_columns:
             if self.operation in {"insert", "upsert", "update"} and self.rows:
                 offending = self.db.missing_columns.intersection(self.rows[0])
                 if offending:
                     column = min(offending)
-                    raise RuntimeError(f"column documents.{column} does not exist")
+                    raise RuntimeError(f"column {self.table}.{column} does not exist")
             elif self.operation == "select":
                 joined = ",".join(self.columns)
                 offending = sorted(
@@ -117,7 +117,7 @@ class FakeTableQuery:
                 )
                 if offending:
                     raise RuntimeError(
-                        f"column documents.{offending[0]} does not exist"
+                        f"column {self.table}.{offending[0]} does not exist"
                     )
 
         if (
@@ -715,17 +715,41 @@ class TestReadingProgress:
     def test_creates_and_updates_a_single_row(self, service: MemoryService, db: FakeSupabase) -> None:
         document_id = service.ingest_document(make_document("Body."), title="Progress")
 
-        service.update_progress(document_id, current_page=2, current_paragraph=3)
+        service.update_progress(
+            document_id, current_page=2, current_paragraph=3, sentence_index=7
+        )
+        rows = db.tables["reading_progress"]
+        assert len(rows) == 1
+        assert rows[0]["sentence_index"] == 7
+
         service.update_progress(document_id, current_page=5)
 
         rows = db.tables["reading_progress"]
         assert len(rows) == 1
         assert rows[0]["current_page"] == 5
         assert rows[0]["current_paragraph"] == 0
+        assert rows[0]["sentence_index"] == 0
 
         result = service.get_document(document_id)
         assert result is not None
         assert result["progress"]["document_id"] == document_id
+        assert result["progress"]["sentence_index"] == 0
+
+    def test_progress_retries_without_missing_sentence_index_column(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        """Older deployments without migration 006 still save page progress."""
+        document_id = service.ingest_document(make_document("Body."), title="Legacy")
+        db.missing_columns = {"sentence_index"}
+
+        row = service.update_progress(
+            document_id, current_page=3, sentence_index=4
+        )
+
+        assert row["current_page"] == 3
+        stored = db.tables["reading_progress"][0]
+        assert "sentence_index" not in stored
+        assert stored["current_page"] == 3
 
     def test_missing_document_raises(self, service: MemoryService) -> None:
         with pytest.raises(DocumentNotFoundError):
@@ -1248,12 +1272,33 @@ class TestDocumentEndpoints:
 
         response = client.put(
             f"/api/documents/{document_id}/progress",
-            json={"current_page": 4, "current_paragraph": 2},
+            json={"current_page": 4, "current_paragraph": 2, "sentence_index": 9},
         )
 
         assert response.status_code == 200
         assert response.json()["current_page"] == 4
         assert response.json()["current_paragraph"] == 2
+        assert response.json()["sentence_index"] == 9
+
+        detail = client.get(f"/api/documents/{document_id}")
+        assert detail.json()["progress"]["sentence_index"] == 9
+
+    def test_patch_progress_preserves_sentence_index(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        """PATCH is the alias used by the reader when pausing mid-sentence."""
+        document_id = service.ingest_document(make_document("Body."), title="Paused")
+
+        response = client.patch(
+            f"/api/documents/{document_id}/progress",
+            json={"current_page": 2, "sentence_index": 5},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["current_page"] == 2
+        assert body["sentence_index"] == 5
+        assert body["current_paragraph"] == 0
 
     def test_progress_endpoint_returns_404(self, client: TestClient) -> None:
         response = client.put(
