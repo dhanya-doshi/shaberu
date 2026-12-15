@@ -53,6 +53,37 @@ DOCUMENT_LIST_COLUMNS = (
 # excludes page text and embeddings so the fallback stays lightweight.
 DOCUMENT_LIST_FALLBACK_COLUMNS = "id,title,source_type,total_pages,created_at"
 
+# Columns added by later migrations. Older Supabase projects may not have them;
+# inserts are retried without whichever column PostgREST rejects.
+OPTIONAL_DOCUMENT_COLUMNS = ("guest_id", "user_id", "word_count", "last_opened_at")
+
+_COLUMN_ERROR_PATTERNS = (
+    re.compile(
+        r"column\s+[\"']?([\w.]+)[\"']?\s+"
+        r"(?:of relation\s+[\"']?[\w.]+[\"']?\s+)?does not exist",
+        re.IGNORECASE,
+    ),
+    re.compile(r"find the\s+[\"']?([\w.]+)[\"']?\s+column", re.IGNORECASE),
+)
+
+
+def _missing_column_name(exc: BaseException) -> str | None:
+    """Return the column PostgREST complained about, if any.
+
+    Matches both Postgres (``column "guest_id" of relation ... does not
+    exist``) and PostgREST's schema-cache message (``Could not find the
+    'guest_id' column of 'documents' ...``).
+    """
+    message = str(exc.__cause__ or exc)
+    lowered = message.lower()
+    if "column" not in lowered and "schema cache" not in lowered:
+        return None
+    for pattern in _COLUMN_ERROR_PATTERNS:
+        match = pattern.search(message)
+        if match:
+            return match.group(1).split(".")[-1].lower()
+    return None
+
 _PARAGRAPH_SPLIT = re.compile(r"\n\s*\n")
 _SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+")
 
@@ -290,31 +321,23 @@ class MemoryService:
         return {}
 
     @staticmethod
-    def _scope(query: Any, identity: Identity | None) -> Any:
-        """Restrict a query to the caller's user or guest partition.
+    def _owns(row: dict[str, Any], identity: Identity | None) -> bool:
+        """Apply the same user/guest partition rules to local and remote rows.
 
-        No identity means legacy single-tenant mode (scripts, health checks and
-        pre-auth clients), so the query is returned untouched.
+        Rows with both ``user_id`` and ``guest_id`` unset predate accounts (or
+        were written by a legacy single-tenant client). They stay visible to
+        every caller so an old library never disappears after signing in.
         """
         if identity is None:
-            return query
-        if identity.user_id:
-            return query.eq("user_id", identity.user_id)
-        if identity.guest_id:
-            return query.eq("guest_id", identity.guest_id)
-        return query
-
-    # -- in-memory fallback -------------------------------------------------
-    @staticmethod
-    def _owns(row: dict[str, Any], identity: Identity | None) -> bool:
-        """Apply the same user/guest partition rules to local rows."""
-        if identity is None:
             return True
-        if identity.user_id:
-            return row.get("user_id") == identity.user_id
-        if identity.guest_id:
-            return row.get("guest_id") == identity.guest_id
-        return True
+        row_user = row.get("user_id")
+        row_guest = row.get("guest_id")
+        if row_user is None and row_guest is None:
+            return True
+        return bool(
+            (identity.user_id and row_user == identity.user_id)
+            or (identity.guest_id and row_guest == identity.guest_id)
+        )
 
     def _ingest_local(
         self,
@@ -323,6 +346,7 @@ class MemoryService:
         title: str,
         source_url: str | None,
         identity: Identity | None,
+        document_id: str | None = None,
     ) -> str:
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -335,7 +359,7 @@ class MemoryService:
             logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
             safe_source_url = None
 
-        document_id = str(uuid.uuid4())
+        document_id = document_id or str(uuid.uuid4())
         now = _now_iso()
         self._local_documents[document_id] = {
             "id": document_id,
@@ -386,6 +410,11 @@ class MemoryService:
             "pages": [dict(page) for page in self._local_pages.get(document_id, [])],
             "progress": dict(progress) if progress else None,
         }
+
+    def _touch_local(self, document_id: str) -> None:
+        row = self._local_documents.get(document_id)
+        if row is not None:
+            row["last_opened_at"] = _now_iso()
 
     def _delete_local(self, document_id: str, identity: Identity | None) -> bool:
         """Remove a local document and all local children. Returns ``False``
@@ -455,13 +484,20 @@ class MemoryService:
         if document.kind not in DOCUMENT_SOURCE_TYPES:
             raise MemoryError(f"Unsupported source type: {document.kind!r}.")
 
+        # Mirror every create into the shared in-memory store first. Reads and
+        # the library must work even when Supabase is slow, misconfigured or
+        # missing columns. The same id is reused for the Supabase row so both
+        # stores describe one document instead of two split-brain copies.
+        document_id = str(uuid.uuid4())
+        local_id = self._ingest_local(
+            document,
+            title=title,
+            source_url=source_url,
+            identity=identity,
+            document_id=document_id,
+        )
         if self._use_memory_store():
-            return self._ingest_local(
-                document,
-                title=title,
-                source_url=source_url,
-                identity=identity,
-            )
+            return local_id
 
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -481,6 +517,7 @@ class MemoryService:
             word_count = sum(len(page.text.split()) for page in pages)
             now = _now_iso()
             document_row = {
+                "id": document_id,
                 "title": (title or "").strip() or "Untitled document",
                 "source_type": document.kind,
                 "source_url": safe_source_url,
@@ -490,10 +527,7 @@ class MemoryService:
                 "updated_at": now,
                 **self._owner_columns(identity),
             }
-            created = self._insert("documents", [document_row])
-            if not created:
-                raise MemoryError("Supabase did not return the created document.")
-            document_id = str(created[0]["id"])
+            self._insert_document_row(document_row)
 
             self._insert(
                 "document_pages",
@@ -526,20 +560,52 @@ class MemoryService:
                 for row, vector in zip(chunk_rows, vectors, strict=True):
                     row["embedding"] = vector
                 self._insert("document_chunks", chunk_rows)
-
-            return document_id
         except MemoryError as exc:
             logger.warning(
-                "Supabase ingest failed; keeping the document in the in-memory "
-                "store instead: %s",
+                "Supabase ingest failed; document %s is still available from the "
+                "in-memory store: %s",
+                document_id,
                 exc,
             )
-            return self._ingest_local(
-                document,
-                title=title,
-                source_url=source_url,
-                identity=identity,
-            )
+
+        return document_id
+
+    def _insert_document_row(self, row: dict[str, Any]) -> dict[str, Any]:
+        """Insert a documents row, stripping optional columns Supabase rejects.
+
+        Older projects can be missing ownership/metadata columns (``guest_id``,
+        ``user_id``, ``word_count``, ``last_opened_at``). PostgREST then fails
+        the whole insert; retrying without the offending column keeps the
+        document persisted instead of failing silently.
+        """
+        candidate = dict(row)
+        strip_order = [
+            name for name in OPTIONAL_DOCUMENT_COLUMNS if name in candidate
+        ]
+        while True:
+            try:
+                created = self._insert("documents", [candidate])
+            except MemoryError as exc:
+                missing = _missing_column_name(exc)
+                if missing and missing in candidate and missing != "id":
+                    candidate.pop(missing, None)
+                    logger.warning(
+                        "Supabase documents table has no %r column; retrying "
+                        "the insert without it",
+                        missing,
+                    )
+                    continue
+                if missing is None or not strip_order:
+                    raise
+                candidate.pop(strip_order.pop(0), None)
+                logger.warning(
+                    "Supabase rejected an optional documents column; retrying "
+                    "the insert with fewer columns"
+                )
+                continue
+            if not created:
+                raise MemoryError("Supabase did not return the created document.")
+            return created[0]
 
     def update_progress(
         self,
@@ -578,6 +644,7 @@ class MemoryService:
                 "upsert reading progress",
             )
             data = response.data or []
+            self._local_progress[document_id] = row
             return data[0] if data else row
         except DocumentNotFoundError:
             raise
@@ -627,6 +694,7 @@ class MemoryService:
             if self._fetch_document(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
             created = self._insert("chat_messages", [row])
+            self._local_chats.setdefault(document_id, []).append(dict(row))
             return created[0] if created else row
         except DocumentNotFoundError:
             raise
@@ -650,30 +718,80 @@ class MemoryService:
             if row is None or not self._owns(row, identity):
                 return None
             return dict(row)
-        query = self._scope(
-            self.client.table("documents").select("*").eq("id", document_id),
-            identity,
-        )
+        # Look the row up by id only: filtering by owner in SQL used to hide
+        # legacy rows whose ``user_id`` and ``guest_id`` are both NULL. The
+        # ownership check below still applies, including those legacy rows.
+        query = self.client.table("documents").select("*").eq("id", document_id)
         response = self._run(query.limit(1), "fetch document")
         data = response.data or []
-        return data[0] if data else None
+        row = data[0] if data else None
+        if row is None or not self._owns(row, identity):
+            return None
+        return row
+
+    def _document_scopes(
+        self, identity: Identity | None
+    ) -> list[tuple[str, str] | str | None]:
+        """Filters that together describe everything the caller may see.
+
+        A signed-in user can still see the documents their guest session
+        created before they claimed them, plus legacy rows that have neither
+        owner column set.
+        """
+        if identity is None or identity.is_anonymous:
+            return [None]
+        scopes: list[tuple[str, str] | str | None] = []
+        if identity.user_id:
+            scopes.append(("user_id", identity.user_id))
+        if identity.guest_id:
+            scopes.append(("guest_id", identity.guest_id))
+        if not scopes:
+            return [None]
+        scopes.append("legacy")
+        return scopes
+
+    def _select_document_rows(
+        self,
+        columns: str,
+        scope: tuple[str, str] | str | None,
+    ) -> list[dict[str, Any]]:
+        query = self.client.table("documents").select(columns)
+        if isinstance(scope, tuple):
+            query = query.eq(scope[0], scope[1])
+        elif scope == "legacy":
+            query = query.is_("user_id", "null").is_("guest_id", "null")
+        response = self._run(
+            query.order("created_at", desc=True), "list documents"
+        )
+        return [row for row in (response.data or []) if isinstance(row, dict)]
 
     def list_documents(self, identity: Identity | None = None) -> list[dict[str, Any]]:
-        """Return lightweight metadata for the caller's documents, newest first."""
+        """Return lightweight metadata for the caller's documents, newest first.
+
+        Results merge Supabase and the shared in-memory store: a document that
+        is only in one of them is still listed, and a document present in both
+        (same id) appears once.
+        """
+        local_rows = self._list_local(identity)
         if self._use_memory_store():
-            return self._list_local(identity)
-        try:
+            return local_rows
+
+        merged: dict[str, dict[str, Any]] = {}
+        for row in local_rows:
+            row_id = str(row.get("id") or "")
+            if row_id:
+                merged[row_id] = row
+
+        for scope in self._document_scopes(identity):
+            rows: list[dict[str, Any]] = []
             try:
-                response = self._run(
-                    self._scope(self.client.table("documents"), identity)
-                    .select(DOCUMENT_LIST_COLUMNS)
-                    .order("created_at", desc=True),
-                    "list documents",
-                )
+                rows = self._select_document_rows(DOCUMENT_LIST_COLUMNS, scope)
             except MemoryError as exc:
-                cause = exc.__cause__
-                if cause is None or "column" not in str(cause).lower():
-                    raise
+                if _missing_column_name(exc) is None:
+                    logger.warning(
+                        "Supabase list failed; using the in-memory store: %s", exc
+                    )
+                    continue
                 # Deployments that have not applied migrations 003/004 yet still
                 # get a fast list; page text is never part of either projection.
                 logger.warning(
@@ -681,18 +799,51 @@ class MemoryService:
                     "Apply supabase/migrations/003_library_metadata.sql and "
                     "004_auth_ownership_crud.sql."
                 )
-                response = self._run(
-                    self._scope(self.client.table("documents"), identity)
-                    .select(DOCUMENT_LIST_FALLBACK_COLUMNS)
-                    .order("created_at", desc=True),
-                    "list documents",
+                try:
+                    rows = self._select_document_rows(
+                        DOCUMENT_LIST_FALLBACK_COLUMNS, scope
+                    )
+                except MemoryError as retry_exc:
+                    logger.warning(
+                        "Supabase list fallback failed; using the in-memory "
+                        "store: %s",
+                        retry_exc,
+                    )
+                    continue
+            for row in rows:
+                row_id = str(row.get("id") or "")
+                if row_id:
+                    merged[row_id] = row
+
+        return sorted(
+            merged.values(),
+            key=lambda row: str(row.get("created_at") or ""),
+            reverse=True,
+        )
+
+    def storage_status(self) -> tuple[str, str | None]:
+        """Report where documents are currently stored and why.
+
+        ``supabase`` means a cheap ``select id limit 1`` succeeded. ``memory``
+        means the service is using its in-memory fallback; ``storage_error``
+        carries the exact reason.
+        """
+        if self._client is None:
+            settings = get_settings()
+            if not (settings.supabase_url and settings.supabase_key):
+                return (
+                    "memory",
+                    "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured.",
                 )
-            return list(response.data or [])
-        except MemoryError as exc:
-            logger.warning(
-                "Supabase list failed; using the in-memory store: %s", exc
+        try:
+            self._run(
+                self.client.table("documents").select("id").limit(1),
+                "storage health check",
             )
-            return self._list_local(identity)
+        except MemoryError as exc:
+            cause = exc.__cause__
+            return "memory", str(cause) if cause is not None else str(exc)
+        return "supabase", None
 
     def ping(self) -> None:
         """Issue a cheap Supabase read so the free project never goes idle.
@@ -725,6 +876,7 @@ class MemoryService:
         if self._use_memory_store():
             return self._get_local(document_id, identity, touch=touch)
 
+        local = self._get_local(document_id, identity)
         try:
             document = self._fetch_document(document_id, identity)
         except MemoryError as exc:
@@ -733,10 +885,15 @@ class MemoryService:
             logger.warning(
                 "Supabase document read failed; using the in-memory store: %s", exc
             )
-            return self._get_local(document_id, identity, touch=touch)
+            if touch:
+                self._touch_local(document_id)
+            return local
 
         if document is None:
-            return None
+            # The Supabase row may be truly absent while the shared in-memory
+            # store still has the document (split-brain create). Never 404 when
+            # either store knows the id.
+            return local
 
         # Pages, progress and the last-opened timestamp are all optional for
         # reading. Each is loaded defensively so a missing table/column (for
@@ -752,6 +909,8 @@ class MemoryService:
                 document_id,
                 exc,
             )
+        if not pages and local is not None:
+            pages = local["pages"]
 
         progress: dict[str, Any] | None = None
         try:
@@ -768,6 +927,8 @@ class MemoryService:
             logger.warning(
                 "Could not load reading progress for %s: %s", document_id, exc
             )
+        if progress is None and local is not None:
+            progress = local["progress"]
 
         if touch:
             # ``_touch_document`` swallows its own failures; a timestamp is
@@ -807,9 +968,11 @@ class MemoryService:
 
     def _touch_document(self, document_id: str, identity: Identity | None) -> None:
         try:
-            query = self._scope(
-                self.client.table("documents").update({"last_opened_at": _now_iso()}),
-                identity,
+            # Ownership was already checked when the row was fetched; update by
+            # id so legacy rows with NULL owners (or a guest row read by its
+            # now-signed-in user) still record the open.
+            query = self.client.table("documents").update(
+                {"last_opened_at": _now_iso()}
             )
             self._run(query.eq("id", document_id), "touch document")
         except MemoryError:
@@ -837,17 +1000,18 @@ class MemoryService:
             if self._fetch_document(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
-            query = self._scope(
-                self.client.table("documents").update(
-                    {"title": clean_title, "updated_at": _now_iso()}
-                ),
-                identity,
+            query = self.client.table("documents").update(
+                {"title": clean_title, "updated_at": _now_iso()}
             )
             self._run(query.eq("id", document_id), "rename document")
 
             updated = self._fetch_document(document_id, identity)
             if updated is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            local_row = self._local_documents.get(document_id)
+            if local_row is not None:
+                local_row["title"] = clean_title
+                local_row["updated_at"] = _now_iso()
             return updated
         except DocumentNotFoundError:
             raise
@@ -922,8 +1086,9 @@ class MemoryService:
                 )
 
         try:
-            query = self._scope(self.client.table("documents").delete(), identity)
+            query = self.client.table("documents").delete()
             self._run(query.eq("id", document_id), "delete document")
+            self._delete_local(document_id, identity)
         except MemoryError as exc:
             logger.warning(
                 "Could not delete document %s from Supabase: %s", document_id, exc

@@ -10,7 +10,7 @@ import pytest
 from app import config
 from app.main import app
 from app.services import parser
-from app.services.memory import MemoryError, get_memory_service
+from app.services.memory import get_memory_service
 from docx import Document as DocxDocument
 from fastapi.testclient import TestClient
 
@@ -55,15 +55,16 @@ def build_docx(paragraphs: list[str]) -> bytes:
 
 class PingMemory:
     def __init__(self) -> None:
-        self.pinged = False
+        self.checked = False
 
-    def ping(self) -> None:
-        self.pinged = True
+    def storage_status(self) -> tuple[str, str | None]:
+        self.checked = True
+        return "supabase", None
 
 
 class FailingPingMemory:
-    def ping(self) -> None:
-        raise MemoryError("Supabase is offline")
+    def storage_status(self) -> tuple[str, str | None]:
+        return "memory", "Supabase is offline"
 
 
 def test_health_reports_status_and_uptime() -> None:
@@ -80,10 +81,12 @@ def test_health_reports_status_and_uptime() -> None:
     assert body["service"] == "shaberu-backend"
     assert body["uptime_seconds"] >= 0
     assert len(body["uptime"].split(":")) == 3
-    assert stub.pinged
+    assert body["storage_mode"] == "supabase"
+    assert body["storage_error"] is None
+    assert stub.checked
 
 
-def test_health_stays_ok_when_supabase_ping_fails() -> None:
+def test_health_reports_memory_mode_and_exact_error() -> None:
     app.dependency_overrides[get_memory_service] = FailingPingMemory
     try:
         response = client.get("/health")
@@ -91,7 +94,10 @@ def test_health_stays_ok_when_supabase_ping_fails() -> None:
         app.dependency_overrides.pop(get_memory_service, None)
 
     assert response.status_code == 200
-    assert response.json()["status"] == "ok"
+    body = response.json()
+    assert body["status"] == "ok"
+    assert body["storage_mode"] == "memory"
+    assert body["storage_error"] == "Supabase is offline"
 
 
 def test_upload_pdf_returns_pages() -> None:

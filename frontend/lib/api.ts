@@ -12,7 +12,7 @@ import type {
   VoicePreset,
   VoiceProfile,
 } from "./types";
-import { getIdentityHeaders } from "./identity";
+import { getRequestHeaders } from "./identity";
 
 const DEFAULT_API_URL = "http://localhost:8000";
 const HEALTH_TIMEOUT_MS = 60_000;
@@ -179,6 +179,28 @@ export function normalizeArticleResponse(payload: unknown): ArticleResponse {
   };
 }
 
+export function normalizeDocumentSummary(
+  value: unknown,
+): DocumentSummary | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const id = firstString(row.id, row.document_id);
+  if (!id) return null;
+  return {
+    ...(row as unknown as DocumentSummary),
+    id,
+    document_id: firstString(row.document_id) ?? id,
+    title: firstString(row.title) ?? "Untitled document",
+    source_type: firstString(row.source_type, row.kind) ?? "txt",
+    source_url: firstString(row.source_url) ?? null,
+    total_pages: firstNumber(row.total_pages, row.page_count) ?? 0,
+    word_count: firstNumber(row.word_count) ?? 0,
+    created_at: firstString(row.created_at) ?? null,
+    updated_at: firstString(row.updated_at) ?? null,
+    last_opened_at: firstString(row.last_opened_at) ?? null,
+  };
+}
+
 function normalizeProgress(value: unknown): Progress | null {
   const row = asRecord(value);
   if (!row) return null;
@@ -238,7 +260,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
   // Identity travels on every call so the backend can scope the library to the
   // signed-in user or this browser's guest id.
   const headers = new Headers(init?.headers);
-  for (const [name, value] of Object.entries(getIdentityHeaders())) {
+  for (const [name, value] of Object.entries(getRequestHeaders())) {
     headers.set(name, value);
   }
 
@@ -319,8 +341,12 @@ function sendUpload(file: File): Promise<unknown> {
   });
 }
 
-export function listDocuments(): Promise<DocumentSummary[]> {
-  return request<DocumentSummary[]>("/api/documents");
+export async function listDocuments(): Promise<DocumentSummary[]> {
+  const payload = await request<unknown>("/api/documents");
+  if (!Array.isArray(payload)) return [];
+  return payload
+    .map(normalizeDocumentSummary)
+    .filter((document): document is DocumentSummary => document !== null);
 }
 
 /**
@@ -468,7 +494,7 @@ export async function synthesizeSpeech(
   if (options?.rate) body.rate = options.rate;
   if (options?.pitch) body.pitch = options.pitch;
   const headers = new Headers(jsonInit(body).headers);
-  for (const [name, value] of Object.entries(getIdentityHeaders())) {
+  for (const [name, value] of Object.entries(getRequestHeaders())) {
     headers.set(name, value);
   }
   const response = await fetch(`${API_URL}/api/tts/speak`, {

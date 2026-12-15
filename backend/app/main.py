@@ -78,13 +78,13 @@ def _format_uptime(seconds: float) -> str:
 
 @app.get("/health", response_model=HealthResponse, tags=["system"])
 def health(service: MemoryDep) -> HealthResponse:
-    """Report service status and uptime, touching Supabase to keep it warm."""
+    """Report service status, uptime and where documents are being stored."""
     try:
-        service.ping()
-    except MemoryError:
-        # Monitoring must still see a healthy web process; persistence is a
-        # separate concern and may simply be unconfigured locally.
-        logger.warning("Supabase keep-warm ping failed", exc_info=True)
+        storage_mode, storage_error = service.storage_status()
+    except MemoryError as exc:
+        # Health must stay 200 even when the storage probe fails.
+        logger.warning("Storage status probe failed", exc_info=True)
+        storage_mode, storage_error = "memory", str(exc)
 
     uptime_seconds = time.monotonic() - STARTED_AT
     return HealthResponse(
@@ -93,4 +93,6 @@ def health(service: MemoryDep) -> HealthResponse:
         version=settings.version,
         uptime_seconds=round(uptime_seconds, 3),
         uptime=_format_uptime(uptime_seconds),
+        storage_mode=storage_mode,
+        storage_error=storage_error,
     )

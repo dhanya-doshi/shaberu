@@ -59,6 +59,8 @@ class HealthResponse(BaseModel):
     version: str
     uptime_seconds: float
     uptime: str
+    storage_mode: str = "memory"
+    storage_error: str | None = None
 
 
 class DocumentSummary(BaseModel):
