@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from typing import Annotated
+from typing import Annotated, Any
 
 from fastapi import APIRouter, Depends, HTTPException, status
 
@@ -27,14 +27,6 @@ LLMDep = Annotated[LLMService, Depends(get_llm_service)]
 IdentityDep = Annotated[Identity, Depends(get_identity)]
 
 
-def _memory_unavailable(exc: MemoryError) -> HTTPException:
-    logger.warning("Document memory unavailable: %s", exc)
-    return HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="The document memory service is unavailable.",
-    )
-
-
 def _llm_unavailable(exc: LLMError) -> HTTPException:
     logger.warning("Language model unavailable: %s", exc)
     return HTTPException(
@@ -54,10 +46,7 @@ def recap_document(
     llm_service: LLMDep,
     identity: IdentityDep,
 ) -> RecapResponse:
-    try:
-        result = memory_service.get_document(document_id, identity)
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
+    result = memory_service.get_document(document_id, identity)
 
     if result is None:
         raise HTTPException(
@@ -105,10 +94,7 @@ def chat_with_document(
     llm_service: LLMDep,
     identity: IdentityDep,
 ) -> ChatResponse:
-    try:
-        document = memory_service.get_document(document_id, identity)
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
+    document = memory_service.get_document(document_id, identity)
 
     if document is None:
         raise HTTPException(
@@ -120,9 +106,26 @@ def chat_with_document(
         passages = memory_service.search_chunks(
             document_id, payload.message, match_count=5, identity=identity
         )
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        # Vector search is an optimisation, not a requirement: answer from the
+        # model's own context instead of failing the whole request.
+        logger.warning("Document search unavailable; answering without passages: %s", exc)
+        passages = []
+
+    history: list[dict[str, Any]] = []
+    try:
         history = memory_service.list_chat_messages(document_id, identity)[
             -llm.MAX_HISTORY_MESSAGES :
         ]
+    except MemoryError as exc:
+        logger.warning("Chat history unavailable; continuing without it: %s", exc)
+
+    try:
         answer = llm.generate_chat_answer(
             llm_service,
             title=document["document"].get("title", ""),
@@ -130,24 +133,17 @@ def chat_with_document(
             passages=passages,
             history=history,
         )
-        memory_service.add_chat_message(
-            document_id, role="user", content=payload.message, identity=identity
-        )
-        memory_service.add_chat_message(
-            document_id,
-            role="assistant",
-            content=answer.answer,
-            identity=identity,
-        )
-    except DocumentNotFoundError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_404_NOT_FOUND,
-            detail=str(exc),
-        ) from exc
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
     except LLMError as exc:
         raise _llm_unavailable(exc) from exc
+
+    for role, content in (("user", payload.message), ("assistant", answer.answer)):
+        try:
+            memory_service.add_chat_message(
+                document_id, role=role, content=content, identity=identity
+            )
+        except MemoryError as exc:
+            # Persisting history is best effort; the answer is still useful.
+            logger.warning("Could not persist %s chat message: %s", role, exc)
 
     return ChatResponse(
         document_id=document_id,

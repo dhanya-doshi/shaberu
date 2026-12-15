@@ -59,7 +59,11 @@ def get_settings() -> Settings:
         allowed_origins=origins,
         max_upload_bytes=max_upload_mb * 1024 * 1024,
         supabase_url=os.getenv("SUPABASE_URL"),
-        supabase_key=os.getenv("SUPABASE_SERVICE_ROLE_KEY") or os.getenv("SUPABASE_KEY"),
+        supabase_key=(
+            os.getenv("SUPABASE_SERVICE_ROLE_KEY")
+            or os.getenv("SUPABASE_SERVICE_KEY")
+            or os.getenv("SUPABASE_KEY")
+        ),
         gemini_api_key=os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY"),
         embedding_model=os.getenv("EMBEDDING_MODEL", "gemini-embedding-001"),
         embedding_dimensions=int(os.getenv("EMBEDDING_DIMENSIONS", "768")),

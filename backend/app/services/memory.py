@@ -399,6 +399,47 @@ class MemoryService:
         self._local_chats.pop(document_id, None)
         return True
 
+    def _search_local(
+        self,
+        document_id: str,
+        query: str,
+        identity: Identity | None,
+        match_count: int,
+    ) -> list[dict[str, Any]]:
+        """Rank local pages by naive keyword overlap.
+
+        This keeps recap/chat usable when embeddings or Supabase are
+        unavailable; the model still receives real page text and page numbers.
+        """
+        result = self._get_local(document_id, identity)
+        if result is None:
+            return []
+        terms = {term for term in re.findall(r"\w+", query.lower()) if len(term) > 1}
+        passages: list[dict[str, Any]] = []
+        for page in result["pages"]:
+            text = str(page.get("content") or page.get("text") or "")
+            try:
+                number = int(page.get("page_number") or 1)
+            except (TypeError, ValueError):
+                number = 1
+            for chunk in chunk_text(text, self.chunk_size, self.chunk_overlap):
+                lowered = chunk.lower()
+                score = (
+                    sum(1 for term in terms if term in lowered) / len(terms)
+                    if terms
+                    else 0.0
+                )
+                passages.append(
+                    {
+                        "document_id": document_id,
+                        "page_number": number,
+                        "chunk_text": chunk,
+                        "similarity": score,
+                    }
+                )
+        passages.sort(key=lambda row: row["similarity"], reverse=True)
+        return passages[:match_count]
+
     def ingest_document(
         self,
         document: ParsedDocument,
@@ -436,56 +477,69 @@ class MemoryService:
             logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
             safe_source_url = None
 
-        word_count = sum(len(page.text.split()) for page in pages)
-        now = _now_iso()
-        document_row = {
-            "title": (title or "").strip() or "Untitled document",
-            "source_type": document.kind,
-            "source_url": safe_source_url,
-            "total_pages": len(document.pages),
-            "word_count": word_count,
-            "created_at": now,
-            "updated_at": now,
-            **self._owner_columns(identity),
-        }
-        created = self._insert("documents", [document_row])
-        if not created:
-            raise MemoryError("Supabase did not return the created document.")
-        document_id = str(created[0]["id"])
+        try:
+            word_count = sum(len(page.text.split()) for page in pages)
+            now = _now_iso()
+            document_row = {
+                "title": (title or "").strip() or "Untitled document",
+                "source_type": document.kind,
+                "source_url": safe_source_url,
+                "total_pages": len(document.pages),
+                "word_count": word_count,
+                "created_at": now,
+                "updated_at": now,
+                **self._owner_columns(identity),
+            }
+            created = self._insert("documents", [document_row])
+            if not created:
+                raise MemoryError("Supabase did not return the created document.")
+            document_id = str(created[0]["id"])
 
-        self._insert(
-            "document_pages",
-            [
-                {
-                    "document_id": document_id,
-                    "page_number": page.number,
-                    "content": page.text,
-                }
-                for page in pages
-            ],
-        )
-
-        chunk_rows: list[dict[str, Any]] = []
-        for page in pages:
-            for chunk in chunk_text(page.text, self.chunk_size, self.chunk_overlap):
-                chunk_rows.append(
+            self._insert(
+                "document_pages",
+                [
                     {
                         "document_id": document_id,
                         "page_number": page.number,
-                        "chunk_text": chunk,
+                        "content": page.text,
                     }
-                )
-
-        if chunk_rows:
-            vectors = self._embed(
-                [row["chunk_text"] for row in chunk_rows],
-                "RETRIEVAL_DOCUMENT",
+                    for page in pages
+                ],
             )
-            for row, vector in zip(chunk_rows, vectors, strict=True):
-                row["embedding"] = vector
-            self._insert("document_chunks", chunk_rows)
 
-        return document_id
+            chunk_rows: list[dict[str, Any]] = []
+            for page in pages:
+                for chunk in chunk_text(page.text, self.chunk_size, self.chunk_overlap):
+                    chunk_rows.append(
+                        {
+                            "document_id": document_id,
+                            "page_number": page.number,
+                            "chunk_text": chunk,
+                        }
+                    )
+
+            if chunk_rows:
+                vectors = self._embed(
+                    [row["chunk_text"] for row in chunk_rows],
+                    "RETRIEVAL_DOCUMENT",
+                )
+                for row, vector in zip(chunk_rows, vectors, strict=True):
+                    row["embedding"] = vector
+                self._insert("document_chunks", chunk_rows)
+
+            return document_id
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase ingest failed; keeping the document in the in-memory "
+                "store instead: %s",
+                exc,
+            )
+            return self._ingest_local(
+                document,
+                title=title,
+                source_url=source_url,
+                identity=identity,
+            )
 
     def update_progress(
         self,
@@ -508,21 +562,35 @@ class MemoryService:
             self._local_progress[document_id] = row
             return dict(row)
 
-        if self._fetch_document(document_id, identity) is None:
-            raise DocumentNotFoundError(f"Document {document_id} was not found.")
-
         row = {
             "document_id": document_id,
             "current_page": current_page,
             "current_paragraph": current_paragraph,
             "updated_at": _now_iso(),
         }
-        response = self._run(
-            self.client.table("reading_progress").upsert(row, on_conflict="document_id"),
-            "upsert reading progress",
-        )
-        data = response.data or []
-        return data[0] if data else row
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            response = self._run(
+                self.client.table("reading_progress").upsert(
+                    row, on_conflict="document_id"
+                ),
+                "upsert reading progress",
+            )
+            data = response.data or []
+            return data[0] if data else row
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase progress update failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            self._local_progress[document_id] = row
+            return dict(row)
 
     def add_chat_message(
         self,
@@ -548,9 +616,6 @@ class MemoryService:
             self._local_chats.setdefault(document_id, []).append(row)
             return dict(row)
 
-        if self._fetch_document(document_id, identity) is None:
-            raise DocumentNotFoundError(f"Document {document_id} was not found.")
-
         row = {
             "id": str(uuid.uuid4()),
             "document_id": document_id,
@@ -558,8 +623,23 @@ class MemoryService:
             "content": content,
             "created_at": _now_iso(),
         }
-        created = self._insert("chat_messages", [row])
-        return created[0] if created else row
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            created = self._insert("chat_messages", [row])
+            return created[0] if created else row
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase chat write failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            self._local_chats.setdefault(document_id, []).append(row)
+            return dict(row)
 
     # -- reads --------------------------------------------------------------
     def _fetch_document(
@@ -583,30 +663,36 @@ class MemoryService:
         if self._use_memory_store():
             return self._list_local(identity)
         try:
-            response = self._run(
-                self._scope(self.client.table("documents"), identity)
-                .select(DOCUMENT_LIST_COLUMNS)
-                .order("created_at", desc=True),
-                "list documents",
-            )
+            try:
+                response = self._run(
+                    self._scope(self.client.table("documents"), identity)
+                    .select(DOCUMENT_LIST_COLUMNS)
+                    .order("created_at", desc=True),
+                    "list documents",
+                )
+            except MemoryError as exc:
+                cause = exc.__cause__
+                if cause is None or "column" not in str(cause).lower():
+                    raise
+                # Deployments that have not applied migrations 003/004 yet still
+                # get a fast list; page text is never part of either projection.
+                logger.warning(
+                    "Lightweight document columns missing; using base metadata. "
+                    "Apply supabase/migrations/003_library_metadata.sql and "
+                    "004_auth_ownership_crud.sql."
+                )
+                response = self._run(
+                    self._scope(self.client.table("documents"), identity)
+                    .select(DOCUMENT_LIST_FALLBACK_COLUMNS)
+                    .order("created_at", desc=True),
+                    "list documents",
+                )
+            return list(response.data or [])
         except MemoryError as exc:
-            cause = exc.__cause__
-            if cause is None or "column" not in str(cause).lower():
-                raise
-            # Deployments that have not applied migrations 003/004 yet still get
-            # a fast list; page text is never part of either projection.
             logger.warning(
-                "Lightweight document columns missing; using base metadata. "
-                "Apply supabase/migrations/003_library_metadata.sql and "
-                "004_auth_ownership_crud.sql."
+                "Supabase list failed; using the in-memory store: %s", exc
             )
-            response = self._run(
-                self._scope(self.client.table("documents"), identity)
-                .select(DOCUMENT_LIST_FALLBACK_COLUMNS)
-                .order("created_at", desc=True),
-                "list documents",
-            )
-        return list(response.data or [])
+            return self._list_local(identity)
 
     def ping(self) -> None:
         """Issue a cheap Supabase read so the free project never goes idle.
@@ -616,10 +702,13 @@ class MemoryService:
         """
         if self._use_memory_store():
             return
-        self._run(
-            self.client.table("documents").select("id").limit(1),
-            "ping documents",
-        )
+        try:
+            self._run(
+                self.client.table("documents").select("id").limit(1),
+                "ping documents",
+            )
+        except MemoryError as exc:
+            logger.warning("Supabase ping failed; staying on the in-memory store: %s", exc)
 
     def get_document(
         self,
@@ -636,32 +725,38 @@ class MemoryService:
         if self._use_memory_store():
             return self._get_local(document_id, identity, touch=touch)
 
-        document = self._fetch_document(document_id, identity)
-        if document is None:
-            return None
+        try:
+            document = self._fetch_document(document_id, identity)
+            if document is None:
+                return None
 
-        pages_response = self._run(
-            self.client.table("document_pages")
-            .select("*")
-            .eq("document_id", document_id)
-            .order("page_number"),
-            "fetch document pages",
-        )
-        progress_response = self._run(
-            self.client.table("reading_progress")
-            .select("*")
-            .eq("document_id", document_id)
-            .limit(1),
-            "fetch reading progress",
-        )
-        progress_rows = progress_response.data or []
-        if touch:
-            self._touch_document(document_id, identity)
-        return {
-            "document": document,
-            "pages": list(pages_response.data or []),
-            "progress": progress_rows[0] if progress_rows else None,
-        }
+            pages_response = self._run(
+                self.client.table("document_pages")
+                .select("*")
+                .eq("document_id", document_id)
+                .order("page_number"),
+                "fetch document pages",
+            )
+            progress_response = self._run(
+                self.client.table("reading_progress")
+                .select("*")
+                .eq("document_id", document_id)
+                .limit(1),
+                "fetch reading progress",
+            )
+            progress_rows = progress_response.data or []
+            if touch:
+                self._touch_document(document_id, identity)
+            return {
+                "document": document,
+                "pages": list(pages_response.data or []),
+                "progress": progress_rows[0] if progress_rows else None,
+            }
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase read failed; using the in-memory store: %s", exc
+            )
+            return self._get_local(document_id, identity, touch=touch)
 
     def _touch_document(self, document_id: str, identity: Identity | None) -> None:
         try:
@@ -691,21 +786,36 @@ class MemoryService:
             row["updated_at"] = _now_iso()
             return dict(row)
 
-        if self._fetch_document(document_id, identity) is None:
-            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
-        query = self._scope(
-            self.client.table("documents").update(
-                {"title": clean_title, "updated_at": _now_iso()}
-            ),
-            identity,
-        )
-        self._run(query.eq("id", document_id), "rename document")
+            query = self._scope(
+                self.client.table("documents").update(
+                    {"title": clean_title, "updated_at": _now_iso()}
+                ),
+                identity,
+            )
+            self._run(query.eq("id", document_id), "rename document")
 
-        updated = self._fetch_document(document_id, identity)
-        if updated is None:
-            raise DocumentNotFoundError(f"Document {document_id} was not found.")
-        return updated
+            updated = self._fetch_document(document_id, identity)
+            if updated is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            return updated
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase rename failed; using the in-memory store: %s", exc
+            )
+            row = self._local_documents.get(document_id)
+            if row is None or not self._owns(row, identity):
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            row["title"] = clean_title
+            row["updated_at"] = _now_iso()
+            return dict(row)
 
     def delete_document(self, document_id: str, identity: Identity | None = None) -> None:
         """Delete a document from Supabase or the in-memory fallback.
@@ -792,21 +902,33 @@ class MemoryService:
                     claimed += 1
             return claimed
 
-        response = self._run(
-            self.client.table("documents")
-            .select("id")
-            .eq("guest_id", guest_id),
-            "find guest documents",
-        )
-        rows = response.data or []
-        if not rows:
-            return 0
+        try:
+            response = self._run(
+                self.client.table("documents")
+                .select("id")
+                .eq("guest_id", guest_id),
+                "find guest documents",
+            )
+            rows = response.data or []
+            if not rows:
+                return 0
 
-        update = self.client.table("documents").update(
-            {"user_id": user_id, "guest_id": None}
-        )
-        self._run(update.eq("guest_id", guest_id), "claim guest documents")
-        return len(rows)
+            update = self.client.table("documents").update(
+                {"user_id": user_id, "guest_id": None}
+            )
+            self._run(update.eq("guest_id", guest_id), "claim guest documents")
+            return len(rows)
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase claim failed; claiming from the in-memory store: %s", exc
+            )
+            claimed = 0
+            for row in self._local_documents.values():
+                if row.get("guest_id") == guest_id:
+                    row["user_id"] = user_id
+                    row["guest_id"] = None
+                    claimed += 1
+            return claimed
 
     def list_chat_messages(
         self, document_id: str, identity: Identity | None = None
@@ -819,17 +941,31 @@ class MemoryService:
             rows.sort(key=lambda row: str(row.get("created_at") or ""))
             return rows
 
-        if self._fetch_document(document_id, identity) is None:
-            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
 
-        response = self._run(
-            self.client.table("chat_messages")
-            .select("*")
-            .eq("document_id", document_id)
-            .order("created_at"),
-            "list chat messages",
-        )
-        return list(response.data or [])
+            response = self._run(
+                self.client.table("chat_messages")
+                .select("*")
+                .eq("document_id", document_id)
+                .order("created_at"),
+                "list chat messages",
+            )
+            return list(response.data or [])
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase chat read failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            rows = [dict(row) for row in self._local_chats.get(document_id, [])]
+            rows.sort(key=lambda row: str(row.get("created_at") or ""))
+            return rows
 
     def search_chunks(
         self,
@@ -841,22 +977,36 @@ class MemoryService:
         """Return the document chunks most similar to ``query`` (cosine)."""
         if not query.strip():
             raise MemoryError("A search query is required.")
-        if identity is not None and self._fetch_document(document_id, identity) is None:
-            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+        if self._use_memory_store():
+            return self._search_local(document_id, query, identity, match_count)
 
-        vectors = self._embed([query], "RETRIEVAL_QUERY")
-        response = self._run(
-            self.client.rpc(
-                "match_document_chunks",
-                {
-                    "p_document_id": document_id,
-                    "p_query_embedding": vectors[0],
-                    "p_match_count": match_count,
-                },
-            ),
-            "search document chunks",
-        )
-        return list(response.data or [])
+        try:
+            if (
+                identity is not None
+                and self._fetch_document(document_id, identity) is None
+            ):
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+            vectors = self._embed([query], "RETRIEVAL_QUERY")
+            response = self._run(
+                self.client.rpc(
+                    "match_document_chunks",
+                    {
+                        "p_document_id": document_id,
+                        "p_query_embedding": vectors[0],
+                        "p_match_count": match_count,
+                    },
+                ),
+                "search document chunks",
+            )
+            return list(response.data or [])
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase search failed; using local keyword search: %s", exc
+            )
+            return self._search_local(document_id, query, identity, match_count)
 
 
 @lru_cache(maxsize=1)
