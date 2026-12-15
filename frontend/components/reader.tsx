@@ -3,11 +3,13 @@
 import Link from "next/link";
 import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import type { ReactNode } from "react";
 
 import { CompanionDrawer } from "@/components/companion-drawer";
 import {
   ArrowDownIcon,
   BookIcon,
+  BookmarkIcon,
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
@@ -15,23 +17,48 @@ import {
   HeadphonesIcon,
   ListIcon,
   MicIcon,
+  MoreIcon,
   PauseIcon,
   PlayIcon,
   Skip15Icon,
   SparklesIcon,
+  XIcon,
 } from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
+import { ReaderMoreDrawer } from "@/components/reader-more-drawer";
 import { RecapPanel } from "@/components/recap-panel";
+import {
+  SelectionToolbar,
+  type PendingSelection,
+} from "@/components/selection-toolbar";
 import { SpeedControl } from "@/components/speed-control";
 import { TocDrawer } from "@/components/toc-drawer";
 import { VoiceStudioModal } from "@/components/voice-studio-modal";
 import {
   API_URL,
+  createBookmark,
+  createHighlight,
+  deleteBookmark,
+  deleteHighlight,
   errorMessage,
   getRecap,
+  listBookmarks,
+  listHighlights,
   listVoices,
   synthesizeSpeech,
 } from "@/lib/api";
+import {
+  applyAutoSkip,
+  DEFAULT_AUTO_SKIP_OVERRIDES,
+  bookmarkForPage,
+  findMatchRanges,
+  findSentenceForText,
+  highlightColorMeta,
+  highlightForSentence,
+  readAutoSkipOverrides,
+  searchBook,
+  writeAutoSkipOverrides,
+} from "@/lib/annotations";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
 import { detectScript, preferredVoiceForScript } from "@/lib/language";
 import {
@@ -43,7 +70,16 @@ import {
   readResumePosition,
   type PlaybackPageSentences,
 } from "@/lib/playback";
-import type { DocumentDetail, Recap, VoicePreset, VoiceProfile } from "@/lib/types";
+import type {
+  AutoSkipOverrides,
+  Bookmark,
+  DocumentDetail,
+  Highlight,
+  HighlightColor,
+  Recap,
+  VoicePreset,
+  VoiceProfile,
+} from "@/lib/types";
 
 const PdfViewer = dynamic(
   () => import("@/components/pdf-viewer").then((module) => module.PdfViewer),
@@ -57,11 +93,37 @@ const PdfViewer = dynamic(
   },
 );
 
+function renderMatchedText(text: string, query: string): ReactNode {
+  const ranges = findMatchRanges(text, query);
+  if (ranges.length === 0) return text;
+  const parts: ReactNode[] = [];
+  let cursor = 0;
+  ranges.forEach((range, index) => {
+    if (range.start > cursor) {
+      parts.push(text.slice(cursor, range.start));
+    }
+    parts.push(
+      <mark
+        key={`match-${index}-${range.start}`}
+        className="rounded-sm bg-yellow-300/40 text-white"
+      >
+        {text.slice(range.start, range.end)}
+      </mark>,
+    );
+    cursor = range.end;
+  });
+  if (cursor < text.length) parts.push(text.slice(cursor));
+  return parts;
+}
+
 function PageParagraphs({
   page,
   text,
   offset,
   activeGlobal,
+  highlights,
+  searchTerm,
+  activeSearch,
   onSelectSentence,
 }: {
   /** 1-based page number this paragraph belongs to. */
@@ -70,6 +132,9 @@ function PageParagraphs({
   /** Index of this page's first sentence in the whole-book sentence list. */
   offset: number;
   activeGlobal: number;
+  highlights: Highlight[];
+  searchTerm: string;
+  activeSearch: { page: number; sentence: number } | null;
   onSelectSentence: (page: number, sentence: number) => void;
 }) {
   const paragraphs = useMemo(() => buildParagraphs(text), [text]);
@@ -88,6 +153,17 @@ function PageParagraphs({
             cursor += 1;
             const globalIndex = offset + localIndex;
             const isActive = globalIndex === activeGlobal;
+            const savedHighlight = highlightForSentence(
+              highlights,
+              page,
+              sentence,
+            );
+            const savedMeta = savedHighlight
+              ? highlightColorMeta(savedHighlight.color)
+              : null;
+            const isActiveSearch =
+              activeSearch?.page === page &&
+              activeSearch.sentence === localIndex;
             return (
               <button
                 key={sentenceIndex}
@@ -95,15 +171,24 @@ function PageParagraphs({
                 data-page={page}
                 data-sentence={localIndex}
                 data-sentence-global={globalIndex}
+                data-highlight-color={savedHighlight?.color}
                 aria-current={isActive ? "true" : undefined}
-                onClick={() => onSelectSentence(page, localIndex)}
+                onClick={() => {
+                  if (window.getSelection()?.toString().trim()) return;
+                  onSelectSentence(page, localIndex);
+                }}
+                style={
+                  savedMeta && !isActive
+                    ? { backgroundColor: savedMeta.soft }
+                    : undefined
+                }
                 className={`mr-1 inline cursor-pointer rounded-sm text-left align-baseline transition hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
                   isActive
                     ? "bg-accent/30 box-decoration-clone text-white"
                     : "text-white/85"
-                }`}
+                } ${isActiveSearch ? "ring-2 ring-yellow-300/70" : ""}`}
               >
-                {sentence}
+                {renderMatchedText(sentence, searchTerm)}
               </button>
             );
           })}
@@ -143,6 +228,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [tocOpen, setTocOpen] = useState(false);
   const [pdfPageCount, setPdfPageCount] = useState(0);
   const [resumeReady, setResumeReady] = useState(false);
+  const [title, setTitle] = useState(book.title);
+  const [moreOpen, setMoreOpen] = useState(false);
+  const [highlights, setHighlights] = useState<Highlight[]>([]);
+  const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
+  const [annotationsLoading, setAnnotationsLoading] = useState(true);
+  const [annotationError, setAnnotationError] = useState<string | null>(null);
+  const [bookmarkBusy, setBookmarkBusy] = useState(false);
+  const [pendingSelection, setPendingSelection] =
+    useState<PendingSelection | null>(null);
+  const [searchQuery, setSearchQuery] = useState("");
+  const [activeMatchIndex, setActiveMatchIndex] = useState(0);
+  const [autoSkipOverrides, setAutoSkipOverrides] = useState<AutoSkipOverrides>(
+    () => ({ ...DEFAULT_AUTO_SKIP_OVERRIDES }),
+  );
 
   const pageSentenceLists = useMemo<PlaybackPageSentences[]>(
     () =>
@@ -162,6 +261,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
     return offsets;
   }, [pageSentenceLists]);
 
+  const playbackPageLists = useMemo(
+    () => applyAutoSkip(pageSentenceLists, autoSkipOverrides),
+    [pageSentenceLists, autoSkipOverrides],
+  );
+
+  const searchMatches = useMemo(
+    () => searchBook(book.pages, searchQuery),
+    [book.pages, searchQuery],
+  );
+  const activeMatch =
+    activeMatchIndex >= 0 && activeMatchIndex < searchMatches.length
+      ? searchMatches[activeMatchIndex]
+      : null;
+
   const providerActive = player.activeDocument?.id === book.id;
   const displayPage = providerActive ? player.currentPage : currentPage;
   const pageIndex = book.pages.findIndex((entry) => entry.page === displayPage);
@@ -172,6 +285,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     [pageText],
   );
   const offline = offlinePages.includes(displayPage);
+  const currentBookmark = bookmarkForPage(bookmarks, displayPage);
 
   const spokenSentence =
     providerActive && player.sentenceIndex >= 0 ? player.currentSentenceIndex : -1;
@@ -218,6 +332,43 @@ export function Reader({ book }: { book: DocumentDetail }) {
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
     if (savedAutoScroll !== null) setAutoScroll(savedAutoScroll !== "false");
   }, [refreshOffline]);
+
+  useEffect(() => {
+    setTitle(book.title);
+  }, [book.title]);
+
+  useEffect(() => {
+    setAutoSkipOverrides(readAutoSkipOverrides(book.id));
+  }, [book.id]);
+
+  const refreshAnnotations = useCallback(async () => {
+    setAnnotationsLoading(true);
+    setAnnotationError(null);
+    try {
+      const [nextHighlights, nextBookmarks] = await Promise.all([
+        listHighlights(book.id),
+        listBookmarks(book.id),
+      ]);
+      setHighlights(nextHighlights);
+      setBookmarks(nextBookmarks);
+    } catch (cause) {
+      setAnnotationError(errorMessage(cause));
+    } finally {
+      setAnnotationsLoading(false);
+    }
+  }, [book.id]);
+
+  useEffect(() => {
+    setHighlights([]);
+    setBookmarks([]);
+    void refreshAnnotations();
+  }, [refreshAnnotations]);
+
+  useEffect(() => {
+    if (activeMatchIndex >= searchMatches.length && searchMatches.length > 0) {
+      setActiveMatchIndex(0);
+    }
+  }, [activeMatchIndex, searchMatches.length]);
 
   // Merge server progress, the local sentence cache, and ?page=&sentence= links
   // after hydration so the first render matches the server HTML.
@@ -299,13 +450,17 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   const startBookPlayback = useCallback(
     async (startPage: number, startSentence: number, autoplay = true) => {
-      if (pageSentenceLists.every((entry) => entry.sentences.length === 0)) return;
+      if (
+        playbackPageLists.every((entry) => entry.sentences.every((s) => !s.trim()))
+      ) {
+        return;
+      }
 
       setCurrentPage(startPage);
       await player.playTrack(
         {
-          document: { id: book.id, title: book.title },
-          pages: pageSentenceLists,
+          document: { id: book.id, title },
+          pages: playbackPageLists,
           startPage,
           startSentence,
           voiceId: player.voiceId,
@@ -314,7 +469,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         { autoplay },
       );
     },
-    [autoVoiceFor, book.id, book.title, pageSentenceLists, player],
+    [autoVoiceFor, book.id, playbackPageLists, player, title],
   );
 
   const jumpToSentence = useCallback(
@@ -368,11 +523,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
       if (cached) {
         await player.playBlob(cached.blob, {
           meta: {
-            title: `${book.title} — Page ${displayPage}`,
-            docTitle: book.title,
+            title: `${title} — Page ${displayPage}`,
+            docTitle: title,
           },
           sentences,
-          document: { id: book.id, title: book.title },
+          document: { id: book.id, title },
           page: displayPage,
           startSentence: startSentenceFor(displayPage),
         });
@@ -390,7 +545,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setError(null);
     try {
       const blob = await synthesizeSpeech(pageText, voiceId);
-      await saveOfflineChapter(book.id, displayPage, blob, book.title);
+      await saveOfflineChapter(book.id, displayPage, blob, title);
       await refreshOffline();
     } catch (cause) {
       setError(errorMessage(cause));
@@ -404,7 +559,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
       await player.playText(data.narration, {
         voiceId,
         autoVoice: autoVoiceFor,
-        meta: { title: `Recap — ${book.title}`, docTitle: book.title },
+        meta: { title: `Recap — ${title}`, docTitle: title },
       });
     } catch (cause) {
       setError(errorMessage(cause));
@@ -436,6 +591,174 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   };
 
+  const goToLocation = (targetPage: number, sentenceIndex?: number) => {
+    goToPage(targetPage);
+    if (mode !== "clean") return;
+    window.setTimeout(() => {
+      const selector =
+        typeof sentenceIndex === "number"
+          ? `[data-page="${targetPage}"][data-sentence="${sentenceIndex}"]`
+          : `#page-${targetPage}`;
+      const element =
+        document.querySelector<HTMLElement>(selector) ??
+        document.getElementById(`page-${targetPage}`);
+      element?.scrollIntoView({ behavior: "smooth", block: "center" });
+    }, 80);
+  };
+
+  const toggleBookmark = async () => {
+    if (bookmarkBusy) return;
+    setBookmarkBusy(true);
+    setAnnotationError(null);
+    const pageNumber = displayPage;
+    try {
+      if (currentBookmark) {
+        await deleteBookmark(book.id, currentBookmark.id);
+        setBookmarks((current) =>
+          current.filter((bookmark) => bookmark.id !== currentBookmark.id),
+        );
+      } else {
+        const snippet = pageText.replace(/\s+/g, " ").trim().slice(0, 80);
+        const created = await createBookmark(book.id, {
+          page_number: pageNumber,
+          label: snippet || `Page ${pageNumber}`,
+        });
+        setBookmarks((current) =>
+          [
+            ...current.filter(
+              (bookmark) => bookmark.page_number !== pageNumber,
+            ),
+            created,
+          ].sort((left, right) => left.page_number - right.page_number),
+        );
+      }
+    } catch (cause) {
+      setAnnotationError(errorMessage(cause));
+    } finally {
+      setBookmarkBusy(false);
+    }
+  };
+
+  const saveHighlight = async (color: HighlightColor) => {
+    const selection = pendingSelection;
+    if (!selection) return;
+    setPendingSelection(null);
+    setAnnotationError(null);
+    try {
+      const created = await createHighlight(book.id, {
+        page_number: selection.page,
+        text: selection.text,
+        color,
+        offsets: selection.offsets ?? {},
+      });
+      setHighlights((current) => [...current, created]);
+      window.getSelection()?.removeAllRanges();
+    } catch (cause) {
+      setAnnotationError(errorMessage(cause));
+    }
+  };
+
+  const handleCleanSelection = () => {
+    if (mode !== "clean") return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed) return;
+    const text = selection.toString().replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const anchor = selection.anchorNode;
+    const anchorElement =
+      anchor?.nodeType === Node.TEXT_NODE
+        ? anchor.parentElement
+        : (anchor as Element | null);
+    const pageButton = anchorElement?.closest<HTMLElement>("[data-page]");
+    if (!pageButton) return;
+    const pageNumber = Number(pageButton.dataset.page);
+    if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
+    const range = selection.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    setPendingSelection({
+      page: pageNumber,
+      text,
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        bottom: rect.bottom,
+      },
+      offsets: { start: selection.anchorOffset, end: selection.focusOffset },
+    });
+  };
+
+  const handlePdfSelection = (text: string, rect: DOMRect) => {
+    setPendingSelection({
+      page: displayPage,
+      text,
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        bottom: rect.bottom,
+      },
+      offsets: {},
+    });
+  };
+
+  const removeHighlight = async (highlightId: string) => {
+    setAnnotationError(null);
+    try {
+      await deleteHighlight(book.id, highlightId);
+      setHighlights((current) =>
+        current.filter((highlight) => highlight.id !== highlightId),
+      );
+    } catch (cause) {
+      setAnnotationError(errorMessage(cause));
+    }
+  };
+
+  const removeBookmark = async (bookmarkId: string) => {
+    setAnnotationError(null);
+    try {
+      await deleteBookmark(book.id, bookmarkId);
+      setBookmarks((current) =>
+        current.filter((bookmark) => bookmark.id !== bookmarkId),
+      );
+    } catch (cause) {
+      setAnnotationError(errorMessage(cause));
+    }
+  };
+
+  const jumpToHighlight = (highlight: Highlight) => {
+    const match = findSentenceForText(
+      book.pages,
+      highlight.page_number,
+      highlight.text,
+    );
+    goToLocation(highlight.page_number, match?.sentence);
+    setMoreOpen(false);
+  };
+
+  const jumpToBookmark = (bookmark: Bookmark) => {
+    goToLocation(bookmark.page_number);
+    setMoreOpen(false);
+  };
+
+  const selectSearchMatch = (index: number) => {
+    const match = searchMatches[index];
+    if (!match) return;
+    setActiveMatchIndex(index);
+    goToLocation(match.page, match.sentence);
+  };
+
+  const changeSearchQuery = (query: string) => {
+    setSearchQuery(query);
+    setActiveMatchIndex(0);
+  };
+
+  const changeAutoSkipOverrides = (next: AutoSkipOverrides) => {
+    setAutoSkipOverrides(writeAutoSkipOverrides(book.id, next));
+  };
+
   return (
     <div className="min-h-screen bg-black pb-48">
       <header className="sticky top-0 z-30 border-b border-line bg-black/95 backdrop-blur">
@@ -444,12 +767,26 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <ChevronLeftIcon className="h-4 w-4" />
           </Link>
           <div className="min-w-0 flex-1 px-1">
-            <p className="truncate text-sm font-semibold">{book.title}</p>
+            <p className="truncate text-sm font-semibold">{title}</p>
             <p className="truncate text-[11px] text-white/40">
               {maxPage} pages ·{" "}
               {mode === "clean" ? "Clean Text View" : `Document View · Page ${displayPage}`}
             </p>
           </div>
+          <button
+            type="button"
+            className={`icon-button shrink-0 ${currentBookmark ? "text-accent" : ""}`}
+            aria-label={
+              currentBookmark
+                ? `Remove bookmark from page ${displayPage}`
+                : `Bookmark page ${displayPage}`
+            }
+            aria-pressed={Boolean(currentBookmark)}
+            disabled={bookmarkBusy}
+            onClick={() => void toggleBookmark()}
+          >
+            <BookmarkIcon filled={Boolean(currentBookmark)} className="h-4 w-4" />
+          </button>
           {toc.length > 0 && (
             <button
               type="button"
@@ -484,10 +821,23 @@ export function Reader({ book }: { book: DocumentDetail }) {
           >
             <SparklesIcon className="h-4 w-4" />
           </button>
+          <button
+            type="button"
+            className="icon-button shrink-0"
+            aria-label="More"
+            aria-haspopup="dialog"
+            onClick={() => setMoreOpen(true)}
+          >
+            <MoreIcon className="h-4 w-4" />
+          </button>
         </div>
       </header>
 
-      <main className="mx-auto max-w-3xl px-4">
+      <main
+        className="mx-auto max-w-3xl px-4"
+        onMouseUp={handleCleanSelection}
+        onTouchEnd={handleCleanSelection}
+      >
         {resumePage > 0 && (
           <section className="mt-5 overflow-hidden rounded-2xl border border-accent/40 bg-gradient-to-r from-accent/15 via-black to-black p-5">
             <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-accent">
@@ -562,6 +912,57 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </div>
         </div>
 
+        {searchQuery.trim() && (
+          <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/5 px-3 py-2 text-xs text-white/70">
+            <span className="min-w-0 truncate">
+              Search “{searchQuery.trim()}” ·{" "}
+              {searchMatches.length === 0
+                ? "No matches"
+                : `${activeMatchIndex + 1} of ${searchMatches.length}`}
+            </span>
+            <div className="flex shrink-0 items-center gap-1">
+              <button
+                type="button"
+                className="icon-button h-7 w-7"
+                aria-label="Previous search match"
+                disabled={searchMatches.length === 0}
+                onClick={() =>
+                  setActiveMatchIndex((index) =>
+                    searchMatches.length === 0
+                      ? 0
+                      : (index - 1 + searchMatches.length) % searchMatches.length,
+                  )
+                }
+              >
+                <ChevronLeftIcon className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                className="icon-button h-7 w-7"
+                aria-label="Next search match"
+                disabled={searchMatches.length === 0}
+                onClick={() =>
+                  setActiveMatchIndex((index) =>
+                    searchMatches.length === 0
+                      ? 0
+                      : (index + 1) % searchMatches.length,
+                  )
+                }
+              >
+                <ChevronRightIcon className="h-3.5 w-3.5" />
+              </button>
+              <button
+                type="button"
+                className="icon-button h-7 w-7"
+                aria-label="Clear search"
+                onClick={() => changeSearchQuery("")}
+              >
+                <XIcon className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {error && (
           <p className="mb-4 rounded-xl border border-line px-4 py-3 text-xs text-white/70">
             {error}
@@ -577,6 +978,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 text={entry.text}
                 offset={sentenceOffsets[index] ?? 0}
                 activeGlobal={globalSentence}
+                highlights={highlights}
+                searchTerm={searchQuery}
+                activeSearch={
+                  activeMatch
+                    ? { page: activeMatch.page, sentence: activeMatch.sentence }
+                    : null
+                }
                 onSelectSentence={jumpToSentence}
               />
             ))}
@@ -600,6 +1008,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
               activeSentence={activePdfSentence}
               autoScroll={autoScroll}
               onPageCount={setPdfPageCount}
+              highlights={highlights}
+              searchTerm={
+                activeMatch && activeMatch.page === displayPage
+                  ? searchQuery
+                  : null
+              }
+              onTextSelect={handlePdfSelection}
             />
           </article>
         ) : (
@@ -627,6 +1042,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   ] ?? 0
                 }
                 activeGlobal={globalSentence}
+                highlights={highlights}
+                searchTerm={searchQuery}
+                activeSearch={
+                  activeMatch
+                    ? { page: activeMatch.page, sentence: activeMatch.sentence }
+                    : null
+                }
                 onSelectSentence={jumpToSentence}
               />
             </div>
@@ -724,6 +1146,39 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
       <SpeedControl rate={player.rate} onChange={player.setRate} />
 
+      {pendingSelection && (
+        <SelectionToolbar
+          selection={pendingSelection}
+          onPick={(color) => void saveHighlight(color)}
+          onDismiss={() => setPendingSelection(null)}
+        />
+      )}
+
+      <ReaderMoreDrawer
+        open={moreOpen}
+        onClose={() => setMoreOpen(false)}
+        bookId={book.id}
+        title={title}
+        pages={book.pages}
+        currentPage={displayPage}
+        highlights={highlights}
+        bookmarks={bookmarks}
+        annotationsLoading={annotationsLoading}
+        annotationError={annotationError}
+        onJumpToHighlight={jumpToHighlight}
+        onDeleteHighlight={(highlightId) => void removeHighlight(highlightId)}
+        onJumpToBookmark={jumpToBookmark}
+        onDeleteBookmark={(bookmarkId) => void removeBookmark(bookmarkId)}
+        searchQuery={searchQuery}
+        onSearchQueryChange={changeSearchQuery}
+        searchMatches={searchMatches}
+        activeMatchIndex={activeMatchIndex}
+        onSelectMatch={selectSearchMatch}
+        autoSkipOverrides={autoSkipOverrides}
+        onAutoSkipChange={changeAutoSkipOverrides}
+        onTitleChange={setTitle}
+      />
+
       <TocDrawer
         open={tocOpen}
         entries={toc}
@@ -746,7 +1201,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
       <CompanionDrawer
         open={companionOpen}
         documentId={book.id}
-        title={book.title}
+        title={title}
         voiceId={voiceId}
         onClose={() => setCompanionOpen(false)}
       />

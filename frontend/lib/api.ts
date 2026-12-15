@@ -1,9 +1,12 @@
 import type {
   ArticleResponse,
+  Bookmark,
   ChatMessage,
   ChatReply,
   DocumentDetail,
   DocumentSummary,
+  Highlight,
+  HighlightColor,
   PageText,
   Progress,
   Recap,
@@ -13,6 +16,7 @@ import type {
   VoicePreset,
   VoiceProfile,
 } from "./types";
+import { isHighlightColor } from "./annotations";
 import { getRequestHeaders } from "./identity";
 
 const DEFAULT_API_URL = "http://localhost:8000";
@@ -476,6 +480,109 @@ export function claimDocuments(): Promise<{ claimed: number }> {
   return request<{ claimed: number }>("/api/documents/claim", {
     method: "POST",
   });
+}
+
+export function normalizeHighlight(value: unknown): Highlight | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const id = firstString(row.id);
+  if (!id) return null;
+  const rawColor = firstString(row.color);
+  return {
+    id,
+    document_id: firstString(row.document_id) ?? "",
+    page_number: Math.max(firstNumber(row.page_number) ?? 1, 1),
+    text: firstString(row.text) ?? "",
+    color: isHighlightColor(rawColor) ? rawColor : "yellow",
+    offsets: asRecord(row.offsets) ?? {},
+    created_at: firstString(row.created_at) ?? null,
+  };
+}
+
+export function normalizeBookmark(value: unknown): Bookmark | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const id = firstString(row.id);
+  if (!id) return null;
+  const page = Math.max(firstNumber(row.page_number) ?? 1, 1);
+  return {
+    id,
+    document_id: firstString(row.document_id) ?? "",
+    page_number: page,
+    label: firstString(row.label) ?? `Page ${page}`,
+    created_at: firstString(row.created_at) ?? null,
+  };
+}
+
+export function listHighlights(id: string): Promise<Highlight[]> {
+  return request<unknown[]>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/highlights`,
+  ).then((rows) =>
+    Array.isArray(rows)
+      ? rows
+          .map(normalizeHighlight)
+          .filter((row): row is Highlight => row !== null)
+      : [],
+  );
+}
+
+export function createHighlight(
+  id: string,
+  payload: {
+    page_number: number;
+    text: string;
+    color: HighlightColor;
+    offsets?: Record<string, unknown>;
+  },
+): Promise<Highlight> {
+  return request<unknown>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/highlights`,
+    jsonInit(payload, "POST"),
+  ).then((row) => {
+    const normalized = normalizeHighlight(row);
+    if (!normalized) throw new Error("The server returned an invalid highlight.");
+    return normalized;
+  });
+}
+
+export function deleteHighlight(id: string, highlightId: string): Promise<void> {
+  return request<void>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/highlights/${encodeURIComponent(highlightId)}`,
+    { method: "DELETE" },
+  );
+}
+
+export function listBookmarks(id: string): Promise<Bookmark[]> {
+  return request<unknown[]>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/bookmarks`,
+  ).then((rows) =>
+    Array.isArray(rows)
+      ? rows
+          .map(normalizeBookmark)
+          .filter((row): row is Bookmark => row !== null)
+      : [],
+  );
+}
+
+export function createBookmark(
+  id: string,
+  payload: { page_number: number; label?: string },
+): Promise<Bookmark> {
+  return request<unknown>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/bookmarks`,
+    jsonInit(payload, "POST"),
+  ).then((row) => {
+    const normalized = normalizeBookmark(row);
+    if (!normalized) throw new Error("The server returned an invalid bookmark.");
+    return normalized;
+  });
+}
+
+export function deleteBookmark(id: string, bookmarkId: string): Promise<void> {
+  return request<void>(
+    `/api/documents/${encodeURIComponent(requireDocumentId(id))}/bookmarks/${encodeURIComponent(bookmarkId)}`,
+    { method: "DELETE" },
+  );
 }
 
 export function getRecap(id: string): Promise<Recap> {

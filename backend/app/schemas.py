@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from datetime import datetime
+from typing import Any
 
 from pydantic import BaseModel, Field, field_validator
+
+HIGHLIGHT_COLORS = ("yellow", "blue", "green", "pink", "purple")
 
 
 class Page(BaseModel):
@@ -163,6 +166,62 @@ class DocumentDetail(DocumentSummary):
         default_factory=list,
         description="Embedded PDF outline entries with 1-based page numbers",
     )
+
+
+class HighlightCreate(BaseModel):
+    """Payload for saving a colored text highlight."""
+
+    page_number: int = Field(..., ge=1)
+    text: str = Field(..., min_length=1, max_length=10_000)
+    color: str = Field(default="yellow")
+    offsets: dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("text")
+    @classmethod
+    def _text_must_not_be_blank(cls, value: str) -> str:
+        clean = value.strip()
+        if not clean:
+            raise ValueError("highlight text must not be blank")
+        return clean
+
+    @field_validator("color")
+    @classmethod
+    def _color_must_be_supported(cls, value: str) -> str:
+        clean = value.strip().lower()
+        if clean not in HIGHLIGHT_COLORS:
+            raise ValueError(
+                f"color must be one of: {', '.join(HIGHLIGHT_COLORS)}"
+            )
+        return clean
+
+
+class HighlightOut(BaseModel):
+    """A saved text highlight belonging to a document."""
+
+    id: str
+    document_id: str
+    page_number: int = Field(..., ge=1)
+    text: str
+    color: str
+    offsets: dict[str, Any] = Field(default_factory=dict)
+    created_at: datetime | None = None
+
+
+class BookmarkCreate(BaseModel):
+    """Payload for bookmarking a page."""
+
+    page_number: int = Field(..., ge=1)
+    label: str = Field(default="", max_length=300)
+
+
+class BookmarkOut(BaseModel):
+    """A saved page bookmark belonging to a document."""
+
+    id: str
+    document_id: str
+    page_number: int = Field(..., ge=1)
+    label: str = ""
+    created_at: datetime | None = None
 
 
 class ChatMessage(BaseModel):

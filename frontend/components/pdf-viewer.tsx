@@ -7,6 +7,8 @@ import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 
 import { getRequestHeaders } from "@/lib/identity";
+import { highlightColorMeta } from "@/lib/annotations";
+import type { Highlight } from "@/lib/types";
 
 // The worker is bundled by Next so the reader renders real PDF pages without a
 // CDN (which would break offline/PWA use and strict CSP deployments).
@@ -53,9 +55,46 @@ interface PdfViewerProps {
   activeSentence: string | null;
   autoScroll: boolean;
   onPageCount?: (count: number) => void;
+  /** Saved highlights for the document; only this page's are rendered. */
+  highlights?: Highlight[];
+  /** Active in-book search term to highlight on the rendered page. */
+  searchTerm?: string | null;
+  /** Called when the reader selects text inside the PDF page. */
+  onTextSelect?: (text: string, rect: DOMRect) => void;
 }
 
 const DEFAULT_WIDTH = 680;
+
+interface PdfLayout {
+  haystack: string;
+  owners: number[];
+  boxes: HighlightRect[];
+}
+
+function matchRects(layout: PdfLayout | null, text: string | null | undefined): HighlightRect[] {
+  if (!layout || !text) return [];
+  const fullNeedle = text.replace(/\s+/g, " ").trim().toLowerCase();
+  if (!fullNeedle) return [];
+  const candidates = [fullNeedle];
+  const words = fullNeedle.split(" ");
+  if (words.length > 8) candidates.push(words.slice(0, 8).join(" "));
+  if (words.length > 4) candidates.push(words.slice(0, 4).join(" "));
+
+  for (const needle of candidates) {
+    if (!needle) continue;
+    const start = layout.haystack.indexOf(needle);
+    if (start < 0) continue;
+    const end = start + needle.length;
+    const matched = new Set<number>();
+    for (let offset = start; offset < end; offset += 1) {
+      matched.add(layout.owners[offset]);
+    }
+    return Array.from(matched)
+      .map((index) => layout.boxes[index])
+      .filter((box): box is HighlightRect => Boolean(box));
+  }
+  return [];
+}
 
 export function PdfViewer({
   url,
@@ -64,6 +103,9 @@ export function PdfViewer({
   activeSentence,
   autoScroll,
   onPageCount,
+  highlights = [],
+  searchTerm = null,
+  onTextSelect,
 }: PdfViewerProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const highlightRef = useRef<HTMLDivElement | null>(null);
@@ -158,8 +200,8 @@ export function PdfViewer({
     };
   }, [document, pageNumber]);
 
-  const rects = useMemo<HighlightRect[]>(() => {
-    if (!activeSentence || !pageSize || textItems.length === 0) return [];
+  const layout = useMemo<PdfLayout | null>(() => {
+    if (!pageSize || textItems.length === 0) return null;
 
     let normalized = "";
     const owners: number[] = [];
@@ -195,29 +237,29 @@ export function PdfViewer({
       }
     });
 
-    const haystack = normalized.toLowerCase();
-    const fullNeedle = activeSentence.replace(/\s+/g, " ").trim().toLowerCase();
-    if (!fullNeedle) return [];
+    return { haystack: normalized.toLowerCase(), owners, boxes };
+  }, [pageSize, textItems]);
 
-    const candidates = [fullNeedle];
-    const words = fullNeedle.split(" ");
-    if (words.length > 8) candidates.push(words.slice(0, 8).join(" "));
-    if (words.length > 4) candidates.push(words.slice(0, 4).join(" "));
+  const rects = useMemo(
+    () => matchRects(layout, activeSentence),
+    [activeSentence, layout],
+  );
 
-    for (const needle of candidates) {
-      const start = haystack.indexOf(needle);
-      if (start < 0) continue;
-      const end = start + needle.length;
-      const matched = new Set<number>();
-      for (let offset = start; offset < end; offset += 1) {
-        matched.add(owners[offset]);
+  const savedRects = useMemo(() => {
+    const result: Array<{ rect: HighlightRect; color: string; id: string }> = [];
+    for (const highlight of highlights) {
+      if (highlight.page_number !== pageNumber) continue;
+      for (const rect of matchRects(layout, highlight.text)) {
+        result.push({ rect, color: highlight.color, id: highlight.id });
       }
-      return Array.from(matched)
-        .map((index) => boxes[index])
-        .filter((box): box is HighlightRect => Boolean(box));
     }
-    return [];
-  }, [activeSentence, pageSize, textItems]);
+    return result;
+  }, [highlights, layout, pageNumber]);
+
+  const searchRects = useMemo(
+    () => matchRects(layout, searchTerm),
+    [layout, searchTerm],
+  );
 
   // Keep the spoken line centered on the rendered page.
   useEffect(() => {
@@ -242,6 +284,24 @@ export function PdfViewer({
   const pageWidth = Math.max(Math.min(containerWidth, 760) - 4, 280);
   const file = useMemo(() => (source ? { data: source } : null), [source]);
 
+  const handleMouseUp = () => {
+    if (!onTextSelect) return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed) return;
+    const text = selection.toString().replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const container = containerRef.current;
+    if (!container) return;
+    const anchor = selection.anchorNode;
+    const anchorElement =
+      anchor?.nodeType === Node.TEXT_NODE
+        ? anchor.parentElement
+        : (anchor as Element | null);
+    if (!anchorElement || !container.contains(anchorElement)) return;
+    const range = selection.getRangeAt(0);
+    onTextSelect(text, range.getBoundingClientRect());
+  };
+
   if (error) {
     return (
       <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
@@ -254,6 +314,8 @@ export function PdfViewer({
     <div
       ref={containerRef}
       data-pdf-page={pageNumber}
+      onMouseUp={handleMouseUp}
+      onTouchEnd={handleMouseUp}
       className="mx-auto w-full max-w-3xl"
     >
       {loading || !source ? (
@@ -278,7 +340,7 @@ export function PdfViewer({
             <Page
               pageNumber={pageNumber}
               width={pageWidth}
-              renderTextLayer={false}
+              renderTextLayer={true}
               renderAnnotationLayer={false}
               onLoadSuccess={(page) => {
                 const loaded = page as unknown as {
@@ -300,6 +362,38 @@ export function PdfViewer({
               }
             />
             <div ref={highlightRef} className="pointer-events-none absolute inset-0">
+              {savedRects.map((entry, index) => (
+                <span
+                  key={`${entry.id}-${index}`}
+                  data-pdf-saved-highlight={entry.id}
+                  className="absolute rounded-[2px] mix-blend-multiply"
+                  style={{
+                    left: `${entry.rect.left}%`,
+                    top: `${entry.rect.top}%`,
+                    width: `${entry.rect.width}%`,
+                    height: `${entry.rect.height}%`,
+                    minWidth: "0.4%",
+                    minHeight: "0.6%",
+                    backgroundColor: highlightColorMeta(entry.color).soft,
+                  }}
+                />
+              ))}
+              {searchRects.map((rect, index) => (
+                <span
+                  key={`search-${index}`}
+                  data-pdf-search-highlight={index === 0 ? "active" : undefined}
+                  className="absolute rounded-[2px] mix-blend-multiply"
+                  style={{
+                    left: `${rect.left}%`,
+                    top: `${rect.top}%`,
+                    width: `${rect.width}%`,
+                    height: `${rect.height}%`,
+                    minWidth: "0.4%",
+                    minHeight: "0.6%",
+                    backgroundColor: "rgba(250, 204, 21, 0.5)",
+                  }}
+                />
+              ))}
               {rects.map((rect, index) => (
                 <span
                   key={index}

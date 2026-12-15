@@ -14,6 +14,7 @@ from app.routers import documents as documents_router
 from app.services import memory
 from app.services.identity import Identity
 from app.services.memory import (
+    AnnotationNotFoundError,
     DocumentNotFoundError,
     MemoryError,
     MemoryService,
@@ -757,6 +758,99 @@ class TestReadingProgress:
 
 
 # ---------------------------------------------------------------------------
+# Highlights and bookmarks
+# ---------------------------------------------------------------------------
+class TestAnnotations:
+    def test_highlight_round_trip(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("First page.", "Second page."), title="Highlights"
+        )
+
+        created = service.add_highlight(
+            document_id,
+            page_number=2,
+            text="Second page.",
+            color="purple",
+            offsets={"start": 3, "end": 15},
+        )
+
+        assert created["color"] == "purple"
+        assert created["offsets"] == {"start": 3, "end": 15}
+        assert db.tables["document_highlights"][0]["page_number"] == 2
+
+        rows = service.list_highlights(document_id)
+        assert [row["text"] for row in rows] == ["Second page."]
+
+        service.delete_highlight(document_id, created["id"])
+        assert service.list_highlights(document_id) == []
+        with pytest.raises(AnnotationNotFoundError):
+            service.delete_highlight(document_id, created["id"])
+
+    def test_highlight_rejects_unsupported_color(
+        self, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Bad color")
+
+        with pytest.raises(MemoryError):
+            service.add_highlight(
+                document_id, page_number=1, text="Body.", color="orange"
+            )
+
+    def test_highlight_ownership_is_scoped_to_document_owner(
+        self, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Body."),
+            title="Private",
+            identity=Identity(guest_id=GUEST_A),
+        )
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="Body.",
+            color="yellow",
+            identity=Identity(guest_id=GUEST_A),
+        )
+
+        with pytest.raises(DocumentNotFoundError):
+            service.list_highlights(document_id, Identity(guest_id=GUEST_B))
+
+    def test_bookmark_is_idempotent_per_page(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("One.", "Two."), title="Bookmarks"
+        )
+
+        first = service.add_bookmark(document_id, page_number=2)
+        second = service.add_bookmark(document_id, page_number=2, label="Again")
+
+        assert first["id"] == second["id"]
+        assert first["label"] == "Page 2"
+        assert len(service.list_bookmarks(document_id)) == 1
+        assert db.tables["document_bookmarks"][0]["page_number"] == 2
+
+        service.delete_bookmark(document_id, first["id"])
+        assert service.list_bookmarks(document_id) == []
+
+    def test_deleting_document_removes_annotations(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Cleanup")
+        service.add_highlight(document_id, page_number=1, text="Body.")
+        service.add_bookmark(document_id, page_number=1)
+        assert db.tables["document_highlights"]
+        assert db.tables["document_bookmarks"]
+
+        service.delete_document(document_id)
+
+        assert db.tables["document_highlights"] == []
+        assert db.tables["document_bookmarks"] == []
+
+
+# ---------------------------------------------------------------------------
 # Chat history
 # ---------------------------------------------------------------------------
 class TestChatHistory:
@@ -1332,6 +1426,98 @@ class TestDocumentEndpoints:
         response = client.get(f"/api/documents/{uuid.uuid4()}/chats")
 
         assert response.status_code == 404
+
+    def test_highlights_endpoints_round_trip(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Page one.", "Page two."), title="Marked"
+        )
+
+        created = client.post(
+            f"/api/documents/{document_id}/highlights",
+            json={
+                "page_number": 2,
+                "text": "Second sentence.",
+                "color": "green",
+                "offsets": {"start": 4, "end": 20},
+            },
+        )
+        assert created.status_code == 201
+        body = created.json()
+        assert body["color"] == "green"
+        assert body["offsets"] == {"start": 4, "end": 20}
+
+        listed = client.get(f"/api/documents/{document_id}/highlights")
+        assert listed.status_code == 200
+        assert [row["id"] for row in listed.json()] == [body["id"]]
+
+        removed = client.delete(
+            f"/api/documents/{document_id}/highlights/{body['id']}"
+        )
+        assert removed.status_code == 200
+        assert removed.json() == {"deleted": True, "id": body["id"]}
+        assert client.get(f"/api/documents/{document_id}/highlights").json() == []
+
+    def test_highlights_endpoint_validates_color_and_document(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Marked")
+
+        bad_color = client.post(
+            f"/api/documents/{document_id}/highlights",
+            json={"page_number": 1, "text": "Body.", "color": "orange"},
+        )
+        assert bad_color.status_code == 422
+
+        missing = client.post(
+            f"/api/documents/{uuid.uuid4()}/highlights",
+            json={"page_number": 1, "text": "Body.", "color": "yellow"},
+        )
+        assert missing.status_code == 404
+
+        unknown_delete = client.delete(
+            f"/api/documents/{document_id}/highlights/{uuid.uuid4()}"
+        )
+        assert unknown_delete.status_code == 404
+
+    def test_bookmark_endpoints_toggle_page(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Page one.", "Page two."), title="Bookmarked"
+        )
+
+        created = client.post(
+            f"/api/documents/{document_id}/bookmarks",
+            json={"page_number": 2},
+        )
+        assert created.status_code == 201
+        bookmark = created.json()
+        assert bookmark["page_number"] == 2
+        assert bookmark["label"] == "Page 2"
+
+        again = client.post(
+            f"/api/documents/{document_id}/bookmarks",
+            json={"page_number": 2},
+        )
+        assert again.status_code == 201
+        assert again.json()["id"] == bookmark["id"]
+
+        listed = client.get(f"/api/documents/{document_id}/bookmarks")
+        assert listed.status_code == 200
+        assert len(listed.json()) == 1
+
+        removed = client.delete(
+            f"/api/documents/{document_id}/bookmarks/{bookmark['id']}"
+        )
+        assert removed.status_code == 200
+        assert client.get(f"/api/documents/{document_id}/bookmarks").json() == []
+
+        missing_document = client.get(
+            f"/api/documents/{uuid.uuid4()}/bookmarks"
+        )
+        assert missing_document.status_code == 404
 
     def test_upload_persists_when_memory_is_configured(
         self,

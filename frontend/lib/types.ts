@@ -127,3 +127,30 @@ export interface Passage {
   chunk_text: string;
   similarity: number;
 }
+
+export type HighlightColor = "yellow" | "blue" | "green" | "pink" | "purple";
+
+export interface Highlight {
+  id: string;
+  document_id: string;
+  page_number: number;
+  text: string;
+  color: HighlightColor;
+  offsets: Record<string, unknown>;
+  created_at: string | null;
+}
+
+export interface Bookmark {
+  id: string;
+  document_id: string;
+  page_number: number;
+  label: string;
+  created_at: string | null;
+}
+
+export interface AutoSkipOverrides {
+  skipPageNumbers: boolean;
+  skipRepeatedHeadersFooters: boolean;
+  skipFrontMatter: boolean;
+  frontMatterPages: number;
+}

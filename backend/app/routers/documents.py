@@ -12,12 +12,16 @@ from fastapi.responses import Response
 from app.config import get_settings
 from app.schemas import (
     ArticleResponse,
+    BookmarkCreate,
+    BookmarkOut,
     ChatMessage,
     ClaimResponse,
     DeleteResponse,
     DocumentDetail,
     DocumentSummary,
     DocumentUploadResponse,
+    HighlightCreate,
+    HighlightOut,
     Page,
     ProgressOut,
     ProgressUpdate,
@@ -30,6 +34,7 @@ from app.schemas import (
 from app.services import parser
 from app.services.identity import Identity, get_identity
 from app.services.memory import (
+    AnnotationNotFoundError,
     DocumentNotFoundError,
     MemoryError,
     MemoryService,
@@ -552,6 +557,143 @@ def patch_progress(
 ) -> ProgressOut:
     """PATCH alias so clients can send only the changed position fields."""
     return _save_progress(document_id, payload, service, identity)
+
+
+def _not_found(exc: Exception) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_404_NOT_FOUND,
+        detail=str(exc),
+    )
+
+
+@router.get(
+    "/{document_id}/highlights",
+    response_model=list[HighlightOut],
+    summary="List saved text highlights for a document",
+)
+def list_highlights(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> list[HighlightOut]:
+    try:
+        rows = service.list_highlights(document_id, identity)
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    return [HighlightOut.model_validate(row) for row in rows]
+
+
+@router.post(
+    "/{document_id}/highlights",
+    response_model=HighlightOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Save a colored text highlight",
+)
+def create_highlight(
+    document_id: str,
+    payload: HighlightCreate,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> HighlightOut:
+    try:
+        row = service.add_highlight(
+            document_id,
+            page_number=payload.page_number,
+            text=payload.text,
+            color=payload.color,
+            offsets=payload.offsets,
+            identity=identity,
+        )
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    except MemoryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return HighlightOut.model_validate(row)
+
+
+@router.delete(
+    "/{document_id}/highlights/{highlight_id}",
+    response_model=DeleteResponse,
+    summary="Delete a saved highlight",
+)
+def delete_highlight(
+    document_id: str,
+    highlight_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> DeleteResponse:
+    try:
+        service.delete_highlight(document_id, highlight_id, identity)
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    return DeleteResponse(deleted=True, id=highlight_id)
+
+
+@router.get(
+    "/{document_id}/bookmarks",
+    response_model=list[BookmarkOut],
+    summary="List bookmarked pages for a document",
+)
+def list_bookmarks(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> list[BookmarkOut]:
+    try:
+        rows = service.list_bookmarks(document_id, identity)
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    return [BookmarkOut.model_validate(row) for row in rows]
+
+
+@router.post(
+    "/{document_id}/bookmarks",
+    response_model=BookmarkOut,
+    status_code=status.HTTP_201_CREATED,
+    summary="Bookmark a page",
+)
+def create_bookmark(
+    document_id: str,
+    payload: BookmarkCreate,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> BookmarkOut:
+    try:
+        row = service.add_bookmark(
+            document_id,
+            page_number=payload.page_number,
+            label=payload.label,
+            identity=identity,
+        )
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    except MemoryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return BookmarkOut.model_validate(row)
+
+
+@router.delete(
+    "/{document_id}/bookmarks/{bookmark_id}",
+    response_model=DeleteResponse,
+    summary="Delete a page bookmark",
+)
+def delete_bookmark(
+    document_id: str,
+    bookmark_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> DeleteResponse:
+    try:
+        service.delete_bookmark(document_id, bookmark_id, identity)
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    return DeleteResponse(deleted=True, id=bookmark_id)
 
 
 @router.get(
