@@ -10,6 +10,7 @@ import { DocumentCard } from "@/components/document-card";
 import { BookIcon, PlusIcon } from "@/components/icons";
 import { InstallPrompt } from "@/components/install-prompt";
 import {
+  ApiError,
   deleteDocument,
   errorMessage,
   listDocuments,
@@ -110,12 +111,32 @@ export default function LibraryPage() {
           "This document is missing its storage id. Refresh the library and try again.",
         );
       }
-      await deleteDocument(documentId);
+
+      let alreadyGone = false;
+      try {
+        await deleteDocument(documentId);
+      } catch (cause) {
+        // A 404 means the row only existed in this browser's stale cache (for
+        // example after a server restart). That is still a successful cleanup,
+        // so drop it locally instead of surfacing an error.
+        if (cause instanceof ApiError && cause.status === 404) {
+          alreadyGone = true;
+        } else {
+          // Genuine server/network failures (500, 503, timeouts) keep the card
+          // and let the menu dialog show the exact ``detail`` message.
+          throw cause;
+        }
+      }
+
       removeCachedDocument(documentId);
       setDocuments((current) =>
         current.filter((document) => document.id !== documentId),
       );
-      setNotice("Document deleted.");
+      setNotice(
+        alreadyGone
+          ? "Removed a stale document from this device."
+          : "Document deleted.",
+      );
       setError(null);
       void refresh();
     },

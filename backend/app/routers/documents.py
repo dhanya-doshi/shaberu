@@ -348,7 +348,7 @@ def delete_document(
         ) from exc
     except MemoryError as exc:
         raise _memory_unavailable(exc) from exc
-    return DeleteResponse(deleted=True, document_id=clean_id)
+    return DeleteResponse(deleted=True, id=clean_id)
 
 
 def _ordered_pages(rows: list[dict[str, object]]) -> list[Page]:
