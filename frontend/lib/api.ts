@@ -8,6 +8,7 @@ import type {
   Progress,
   Recap,
   TextIngestResponse,
+  TocEntry,
   UploadResponse,
   VoicePreset,
   VoiceProfile,
@@ -212,6 +213,23 @@ function normalizeProgress(value: unknown): Progress | null {
   };
 }
 
+function normalizeToc(value: unknown): TocEntry[] {
+  if (!Array.isArray(value)) return [];
+  const entries: TocEntry[] = [];
+  value.forEach((entry) => {
+    const row = asRecord(entry);
+    if (!row) return;
+    const title = firstString(row.title);
+    if (!title) return;
+    entries.push({
+      title,
+      page: Math.max(firstNumber(row.page) ?? 1, 1),
+      level: Math.max(firstNumber(row.level) ?? 1, 1),
+    });
+  });
+  return entries;
+}
+
 export function normalizeDocumentDetail(
   payload: unknown,
   fallbackId: string,
@@ -234,6 +252,8 @@ export function normalizeDocumentDetail(
       firstString(nested.last_opened_at, root.last_opened_at) ?? null,
     pages,
     progress: normalizeProgress(root.progress ?? nested.progress),
+    pdf_url: firstString(root.pdf_url, nested.pdf_url) ?? null,
+    toc: normalizeToc(root.toc ?? nested.toc),
   };
 }
 

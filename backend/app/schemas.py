@@ -140,11 +140,27 @@ class ProgressUpdate(BaseModel):
     current_paragraph: int = Field(default=0, ge=0)
 
 
+class TocEntry(BaseModel):
+    """One chapter/bookmark from a PDF outline."""
+
+    title: str
+    page: int = Field(..., ge=1)
+    level: int = Field(default=1, ge=1)
+
+
 class DocumentDetail(DocumentSummary):
     """A stored document with page text and reading progress."""
 
     pages: list[Page] = Field(default_factory=list)
     progress: ProgressOut | None = None
+    pdf_url: str | None = Field(
+        default=None,
+        description="Retrieval URL for the original PDF (signed/public or API proxy)",
+    )
+    toc: list[TocEntry] = Field(
+        default_factory=list,
+        description="Embedded PDF outline entries with 1-based page numbers",
+    )
 
 
 class ChatMessage(BaseModel):

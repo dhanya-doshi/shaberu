@@ -12,6 +12,7 @@ network access or credentials.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import uuid
@@ -55,7 +56,21 @@ DOCUMENT_LIST_FALLBACK_COLUMNS = "id,title,source_type,total_pages,created_at"
 
 # Columns added by later migrations. Older Supabase projects may not have them;
 # inserts are retried without whichever column PostgREST rejects.
-OPTIONAL_DOCUMENT_COLUMNS = ("guest_id", "user_id", "word_count", "last_opened_at")
+OPTIONAL_DOCUMENT_COLUMNS = (
+    "guest_id",
+    "user_id",
+    "word_count",
+    "last_opened_at",
+    "toc",
+    "pdf_path",
+)
+
+# Storage bucket holding the original PDF bytes. The bucket is public-read in
+# ``supabase/schema.sql``; the service still hands the reader a short-lived
+# signed URL so the path is not guessable from the library listing.
+PDF_STORAGE_BUCKET = "documents"
+PDF_CONTENT_TYPE = "application/pdf"
+PDF_SIGNED_URL_TTL = 3600
 
 _COLUMN_ERROR_PATTERNS = (
     re.compile(
@@ -101,6 +116,38 @@ Embedder = Callable[[Sequence[str], str], list[list[float]]]
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def normalize_toc(value: Any) -> list[dict[str, Any]]:
+    """Coerce a stored/parsed outline into ``{title, page, level}`` dicts.
+
+    Rows can arrive as JSON strings from older Supabase projects or as already
+    decoded lists from the in-memory store; both are accepted.
+    """
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    entries: list[dict[str, Any]] = []
+    for row in value:
+        if not isinstance(row, dict):
+            continue
+        title = str(row.get("title") or "").strip()
+        if not title:
+            continue
+        try:
+            page = max(int(row.get("page")), 1)
+        except (TypeError, ValueError):
+            page = 1
+        try:
+            level = max(int(row.get("level") or 1), 1)
+        except (TypeError, ValueError):
+            level = 1
+        entries.append({"title": title, "page": page, "level": level})
+    return entries
 
 
 def chunk_text(
@@ -251,6 +298,9 @@ class MemoryService:
         self._local_pages: dict[str, list[dict[str, Any]]] = {}
         self._local_progress: dict[str, dict[str, Any]] = {}
         self._local_chats: dict[str, list[dict[str, Any]]] = {}
+        # Original PDF bytes for the API proxy. Kept even when Supabase Storage
+        # holds a copy so the reader works during a storage outage.
+        self._local_pdfs: dict[str, bytes] = {}
 
     def _use_memory_store(self) -> bool:
         """True when no Supabase client is configured or injected.
@@ -347,6 +397,8 @@ class MemoryService:
         source_url: str | None,
         identity: Identity | None,
         document_id: str | None = None,
+        toc: Sequence[dict[str, Any]] | None = None,
+        pdf_bytes: bytes | None = None,
     ) -> str:
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -371,6 +423,8 @@ class MemoryService:
             "created_at": now,
             "updated_at": now,
             "last_opened_at": None,
+            "toc": normalize_toc(toc),
+            "pdf_path": None,
             **self._owner_columns(identity),
         }
         self._local_pages[document_id] = [
@@ -381,6 +435,8 @@ class MemoryService:
             }
             for page in pages
         ]
+        if pdf_bytes:
+            self._local_pdfs[document_id] = bytes(pdf_bytes)
         return document_id
 
     def _list_local(self, identity: Identity | None) -> list[dict[str, Any]]:
@@ -422,10 +478,13 @@ class MemoryService:
         row = self._local_documents.get(document_id)
         if row is None or not self._owns(row, identity):
             return False
+        # The mirrored row is the last thing that remembers the storage object.
+        self._remove_pdf(row.get("pdf_path"))
         self._local_documents.pop(document_id, None)
         self._local_pages.pop(document_id, None)
         self._local_progress.pop(document_id, None)
         self._local_chats.pop(document_id, None)
+        self._local_pdfs.pop(document_id, None)
         return True
 
     def _search_local(
@@ -476,13 +535,20 @@ class MemoryService:
         title: str,
         source_url: str | None = None,
         identity: Identity | None = None,
+        toc: Sequence[dict[str, Any]] | None = None,
+        pdf_bytes: bytes | None = None,
     ) -> str:
         """Store a parsed document, its pages, and embedded chunks.
 
         Returns the new document id. Chunking and embedding happen automatically.
+        PDF uploads also persist the original bytes (in Supabase Storage and the
+        in-memory proxy store) plus the embedded outline as ``toc``.
         """
         if document.kind not in DOCUMENT_SOURCE_TYPES:
             raise MemoryError(f"Unsupported source type: {document.kind!r}.")
+
+        outline = normalize_toc(toc)
+        raw_pdf = bytes(pdf_bytes) if pdf_bytes else None
 
         # Mirror every create into the shared in-memory store first. Reads and
         # the library must work even when Supabase is slow, misconfigured or
@@ -495,9 +561,15 @@ class MemoryService:
             source_url=source_url,
             identity=identity,
             document_id=document_id,
+            toc=outline,
+            pdf_bytes=raw_pdf,
         )
         if self._use_memory_store():
             return local_id
+
+        pdf_path = self._upload_pdf(document_id, raw_pdf) if raw_pdf else None
+        if pdf_path:
+            self._local_documents[document_id]["pdf_path"] = pdf_path
 
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -525,6 +597,8 @@ class MemoryService:
                 "word_count": word_count,
                 "created_at": now,
                 "updated_at": now,
+                "toc": outline,
+                "pdf_path": pdf_path,
                 **self._owner_columns(identity),
             }
             self._insert_document_row(document_row)
@@ -606,6 +680,127 @@ class MemoryService:
             if not created:
                 raise MemoryError("Supabase did not return the created document.")
             return created[0]
+
+    # -- original PDF storage ----------------------------------------------
+    def _storage_bucket(self) -> Any:
+        """Return the Supabase Storage bucket handle for original PDFs."""
+        return self.client.storage.from_(PDF_STORAGE_BUCKET)
+
+    def _upload_pdf(self, document_id: str, data: bytes | None) -> str | None:
+        """Upload the original PDF bytes and return their object path.
+
+        Storage failures are logged and swallowed: the document is still
+        readable through the in-memory proxy, so a rejected upload must not
+        turn a successful parse into an HTTP 500.
+        """
+        if not data or self._use_memory_store():
+            return None
+        path = f"{document_id}/original.pdf"
+        try:
+            self._storage_bucket().upload(
+                path,
+                data,
+                {"content-type": PDF_CONTENT_TYPE, "upsert": "true"},
+            )
+        except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+            logger.warning(
+                "Could not upload the original PDF for %s to Supabase Storage: %s",
+                document_id,
+                exc,
+            )
+            return None
+        return path
+
+    def _remove_pdf(self, path: Any) -> None:
+        """Best-effort delete of a stored PDF object.
+
+        Deleting a document must not fail (or leave an orphaned object behind)
+        because Storage is transiently unavailable, so errors are logged only.
+        """
+        if not path or self._use_memory_store():
+            return
+        try:
+            self._storage_bucket().remove([str(path)])
+        except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+            logger.warning(
+                "Could not delete the original PDF at %s from Supabase Storage: %s",
+                path,
+                exc,
+            )
+
+    def pdf_url(
+        self,
+        document_id: str,
+        document: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Return a URL the reader can fetch the original PDF from.
+
+        Prefers a short-lived Supabase Storage signed URL. Falls back to the
+        API proxy (``/api/documents/{id}/pdf``) which serves the in-memory copy
+        or downloads the object with the service-role key.
+        """
+        row = document if document is not None else self._local_documents.get(document_id)
+        path = (row or {}).get("pdf_path") if row else None
+        if path and not self._use_memory_store():
+            try:
+                response = self._storage_bucket().create_signed_url(
+                    str(path), PDF_SIGNED_URL_TTL
+                )
+            except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+                logger.warning(
+                    "Could not sign the PDF URL for %s; using the API proxy: %s",
+                    document_id,
+                    exc,
+                )
+            else:
+                signed = None
+                if isinstance(response, dict):
+                    signed = response.get("signedURL") or response.get("signedUrl")
+                if signed:
+                    return str(signed)
+
+        if document_id in self._local_pdfs or path:
+            return f"/api/documents/{document_id}/pdf"
+        return None
+
+    def get_pdf(
+        self,
+        document_id: str,
+        identity: Identity | None = None,
+    ) -> bytes | None:
+        """Return the original PDF bytes for a document, if it has any."""
+        local_row = self._local_documents.get(document_id)
+        if local_row is not None and not self._owns(local_row, identity):
+            return None
+        cached = self._local_pdfs.get(document_id)
+        if cached:
+            return cached
+        if self._use_memory_store():
+            return None
+
+        try:
+            document = self._fetch_document(document_id, identity)
+        except MemoryError as exc:
+            logger.warning("Could not look up the PDF for %s: %s", document_id, exc)
+            return None
+        if document is None:
+            return None
+
+        path = str(document.get("pdf_path") or "")
+        if not path:
+            return None
+        try:
+            data = self._storage_bucket().download(path)
+        except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+            logger.warning(
+                "Could not download the original PDF for %s from storage: %s",
+                document_id,
+                exc,
+            )
+            return None
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
+        return None
 
     def update_progress(
         self,
@@ -935,6 +1130,13 @@ class MemoryService:
             # never worth failing a read.
             self._touch_document(document_id, identity)
 
+        if local is not None:
+            # Columns from newer migrations can be missing in Supabase while
+            # the mirrored local row still knows the outline / PDF path.
+            for key in ("toc", "pdf_path"):
+                if not document.get(key) and local["document"].get(key):
+                    document[key] = local["document"][key]
+
         return {"document": document, "pages": pages, "progress": progress}
 
     def _fetch_pages(self, document_id: str) -> list[dict[str, Any]]:
@@ -1088,6 +1290,8 @@ class MemoryService:
         try:
             query = self.client.table("documents").delete()
             self._run(query.eq("id", document_id), "delete document")
+            # The row is gone for good, so the stored bytes should go too.
+            self._remove_pdf(document.get("pdf_path"))
             self._delete_local(document_id, identity)
         except MemoryError as exc:
             logger.warning(

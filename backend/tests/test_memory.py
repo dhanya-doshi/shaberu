@@ -7,6 +7,7 @@ from datetime import UTC, datetime
 from types import SimpleNamespace
 from typing import Any
 
+import fitz
 import pytest
 from app.main import app
 from app.routers import documents as documents_router
@@ -202,6 +203,46 @@ class FakeRpcQuery:
         return FakeResponse(self.data)
 
 
+class FakeBucket:
+    """Minimal Supabase Storage bucket used by PDF upload/sign/download tests."""
+
+    def __init__(self, objects: dict[str, bytes], bucket: str) -> None:
+        self.objects = objects
+        self.bucket = bucket
+
+    def upload(
+        self, path: str, data: bytes, options: dict[str, Any] | None = None
+    ) -> dict[str, Any]:
+        self.objects[path] = bytes(data)
+        return {"path": path}
+
+    def create_signed_url(self, path: str, expires_in: int) -> dict[str, Any]:
+        return {
+            "signedURL": (
+                f"https://storage.test/{self.bucket}/{path}?token=test"
+                f"&expires={expires_in}"
+            )
+        }
+
+    def download(self, path: str) -> bytes:
+        if path not in self.objects:
+            raise RuntimeError(f"object {path} does not exist")
+        return self.objects[path]
+
+    def remove(self, paths: list[str]) -> dict[str, Any]:
+        for path in paths:
+            self.objects.pop(path, None)
+        return {"removed": list(paths)}
+
+
+class FakeStorage:
+    def __init__(self) -> None:
+        self.objects: dict[str, bytes] = {}
+
+    def from_(self, bucket: str) -> FakeBucket:
+        return FakeBucket(self.objects, bucket)
+
+
 class FakeSupabase:
     def __init__(self) -> None:
         self.tables: dict[str, list[dict[str, Any]]] = {}
@@ -214,6 +255,7 @@ class FakeSupabase:
         # Columns an older deployment never received (simulates unapplied
         # migrations such as guest_id/word_count/last_opened_at).
         self.missing_columns: set[str] = set()
+        self.storage = FakeStorage()
 
     def table(self, name: str) -> FakeTableQuery:
         return FakeTableQuery(self, name)
@@ -262,6 +304,23 @@ def make_document(*pages: str, kind: str = "pdf") -> ParsedDocument:
         kind=kind,
         pages=tuple(Page(number=index, text=text) for index, text in enumerate(pages, start=1)),
     )
+
+
+def build_pdf_with_outline() -> bytes:
+    """Create a two-page PDF with a nested outline for TOC tests."""
+    document = fitz.open()
+    try:
+        for index in range(2):
+            page = document.new_page()
+            page.insert_textbox(
+                fitz.Rect(72, 72, 523, 770),
+                f"Chapter {index + 1} body text.",
+                fontsize=11,
+            )
+        document.set_toc([[1, "Chapter One", 1], [2, "Details", 2]])
+        return document.tobytes()
+    finally:
+        document.close()
 
 
 # ---------------------------------------------------------------------------
@@ -364,6 +423,57 @@ class TestIngestDocument:
     def test_rejects_unknown_source_type(self, service: MemoryService) -> None:
         with pytest.raises(MemoryError):
             service.ingest_document(make_document("Body", kind="audio"), title="Audio")
+
+    def test_stores_pdf_outline_bytes_and_signed_url(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(
+            make_document("Chapter body."),
+            title="With outline",
+            toc=[
+                {"title": "Chapter One", "page": 1, "level": 1},
+                {"title": "Section", "page": 1, "level": 2},
+            ],
+            pdf_bytes=b"%PDF-1.7 original",
+        )
+
+        row = db.tables["documents"][0]
+        assert row["toc"] == [
+            {"title": "Chapter One", "page": 1, "level": 1},
+            {"title": "Section", "page": 1, "level": 2},
+        ]
+        assert row["pdf_path"] == f"{document_id}/original.pdf"
+        assert db.storage.objects[row["pdf_path"]] == b"%PDF-1.7 original"
+
+        assert service.get_pdf(document_id) == b"%PDF-1.7 original"
+        assert str(service.pdf_url(document_id, row)).startswith("https://storage.test/")
+
+        result = service.get_document(document_id)
+        assert result is not None
+        assert result["document"]["toc"][0]["title"] == "Chapter One"
+
+        service.delete_document(document_id)
+        assert row["pdf_path"] not in db.storage.objects
+        assert service.get_pdf(document_id) is None
+
+    def test_pdf_proxy_url_when_storage_is_not_configured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+
+        document_id = service.ingest_document(
+            make_document("Offline body."),
+            title="Offline PDF",
+            pdf_bytes=b"%PDF-1.7 offline",
+        )
+
+        assert service.pdf_url(document_id) == f"/api/documents/{document_id}/pdf"
+        assert service.get_pdf(document_id) == b"%PDF-1.7 offline"
 
 
 # ---------------------------------------------------------------------------
@@ -1277,6 +1387,116 @@ class TestDocumentEndpoints:
         page_text = "\n".join(page["text"] for page in detail.json()["pages"])
         assert "First." in page_text
         assert "Second." in page_text
+
+
+    def test_upload_pdf_stores_outline_and_streams_original(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A PDF upload persists its outline and is served back for rendering."""
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        pdf = build_pdf_with_outline()
+
+        created = client.post(
+            "/api/documents/upload",
+            files={"file": ("book.pdf", pdf, "application/pdf")},
+            headers={"X-Guest-Id": GUEST_A},
+        )
+
+        assert created.status_code == 201
+        document_id = created.json()["document_id"]
+        assert document_id
+
+        row = db.tables["documents"][0]
+        assert row["toc"] == [
+            {"title": "Chapter One", "page": 1, "level": 1},
+            {"title": "Details", "page": 2, "level": 2},
+        ]
+        assert db.storage.objects[row["pdf_path"]] == pdf
+
+        detail = client.get(f"/api/documents/{document_id}", headers={"X-Guest-Id": GUEST_A})
+        assert detail.status_code == 200
+        body = detail.json()
+        assert body["toc"] == row["toc"]
+        assert str(body["pdf_url"]).startswith("https://storage.test/")
+
+        streamed = client.get(
+            f"/api/documents/{document_id}/pdf", headers={"X-Guest-Id": GUEST_A}
+        )
+        assert streamed.status_code == 200
+        assert streamed.headers["content-type"] == "application/pdf"
+        assert streamed.content == pdf
+
+    def test_pdf_outline_survives_missing_toc_and_pdf_path_columns(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A database without 005 still returns the TOC and a usable PDF URL."""
+        db.missing_columns = {"toc", "pdf_path"}
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        headers = {"X-Guest-Id": GUEST_A}
+        pdf = build_pdf_with_outline()
+
+        created = client.post(
+            "/api/documents/upload",
+            files={"file": ("legacy.pdf", pdf, "application/pdf")},
+            headers=headers,
+        )
+
+        assert created.status_code == 201
+        document_id = created.json()["document_id"]
+        stored = db.tables["documents"][0]
+        assert "toc" not in stored
+        assert "pdf_path" not in stored
+
+        detail = client.get(f"/api/documents/{document_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["toc"][0]["title"] == "Chapter One"
+        assert str(detail.json()["pdf_url"]).startswith("https://storage.test/")
+
+        streamed = client.get(f"/api/documents/{document_id}/pdf", headers=headers)
+        assert streamed.status_code == 200
+        assert streamed.content == pdf
+
+    def test_pdf_stream_falls_back_to_in_memory_copy(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Without Supabase Storage the API still streams the uploaded PDF."""
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        client = TestClient(app)
+        headers = {"X-Guest-Id": GUEST_A}
+        pdf = build_pdf_with_outline()
+        try:
+            created = client.post(
+                "/api/documents/upload",
+                files={"file": ("offline.pdf", pdf, "application/pdf")},
+                headers=headers,
+            )
+            assert created.status_code == 201
+            document_id = created.json()["document_id"]
+
+            detail = client.get(f"/api/documents/{document_id}", headers=headers)
+            assert detail.json()["pdf_url"] == f"/api/documents/{document_id}/pdf"
+            assert detail.json()["toc"][0]["title"] == "Chapter One"
+
+            streamed = client.get(f"/api/documents/{document_id}/pdf", headers=headers)
+            assert streamed.status_code == 200
+            assert streamed.content == pdf
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
 
 
 class UnorderedMemory:

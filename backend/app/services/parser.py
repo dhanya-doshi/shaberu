@@ -144,6 +144,41 @@ def extract_pdf(data: bytes) -> ParsedDocument:
     return ParsedDocument(kind="pdf", pages=pages)
 
 
+def extract_pdf_toc(data: bytes) -> list[dict[str, object]]:
+    """Return the embedded outline/bookmarks as ``{title, page, level}`` rows.
+
+    PDFs without an outline (or with a malformed one) simply return an empty
+    list: the reader then falls back to its page navigation controls.
+    """
+    document = _open_pdf(data)
+    try:
+        raw_toc = document.get_toc(simple=True) or []
+    except Exception as exc:  # PyMuPDF has raised ValueError for corrupt outlines
+        raise ParserError("Could not read the PDF table of contents.") from exc
+    finally:
+        document.close()
+        gc.collect()
+
+    entries: list[dict[str, object]] = []
+    for row in raw_toc:
+        if len(row) < 3:
+            continue
+        level, title, page = row[0], row[1], row[2]
+        try:
+            page_number = max(int(page), 1)
+        except (TypeError, ValueError):
+            page_number = 1
+        try:
+            outline_level = max(int(level), 1)
+        except (TypeError, ValueError):
+            outline_level = 1
+        clean_title = str(title or "").strip() or f"Page {page_number}"
+        entries.append(
+            {"title": clean_title, "page": page_number, "level": outline_level}
+        )
+    return entries
+
+
 def extract_plain_text(data: bytes) -> ParsedDocument:
     """Extract clean text from an uploaded UTF-8 text file."""
     try:
