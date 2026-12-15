@@ -77,6 +77,12 @@ export function PdfViewer({
   const [textItems, setTextItems] = useState<PdfTextItem[]>([]);
   const [containerWidth, setContainerWidth] = useState(DEFAULT_WIDTH);
 
+  // Clear the previous page's highlight data as soon as the page turns so a
+  // stale highlight never flashes on the newly rendered page.
+  useEffect(() => {
+    setPageSize(null);
+  }, [pageNumber]);
+
   useEffect(() => {
     const element = containerRef.current;
     if (!element || typeof ResizeObserver === "undefined") return;
@@ -137,6 +143,7 @@ export function PdfViewer({
       setTextItems([]);
       return;
     }
+    setTextItems([]);
     document
       .getPage(pageNumber)
       .then((page) => page.getTextContent())
@@ -221,9 +228,15 @@ export function PdfViewer({
     active?.scrollIntoView({ behavior: "smooth", block: "center" });
   }, [rects, autoScroll]);
 
+  // Auto-page-turn: when playback advances to a new PDF page, render that page
+  // (the ``pageNumber`` prop drives react-pdf) and bring the viewport smoothly
+  // to it. The active-sentence effect above then centers the highlight.
   useEffect(() => {
     if (!autoScroll) return;
-    containerRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    const frame = window.requestAnimationFrame(() => {
+      containerRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return () => window.cancelAnimationFrame(frame);
   }, [pageNumber, autoScroll]);
 
   const pageWidth = Math.max(Math.min(containerWidth, 760) - 4, 280);
@@ -238,7 +251,11 @@ export function PdfViewer({
   }
 
   return (
-    <div ref={containerRef} className="mx-auto w-full max-w-3xl">
+    <div
+      ref={containerRef}
+      data-pdf-page={pageNumber}
+      className="mx-auto w-full max-w-3xl"
+    >
       {loading || !source ? (
         <div
           className="mx-auto flex items-center justify-center rounded-xl border border-line bg-white/[0.03]"

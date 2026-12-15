@@ -58,43 +58,58 @@ const PdfViewer = dynamic(
 );
 
 function PageParagraphs({
+  page,
   text,
   offset,
   activeGlobal,
+  onSelectSentence,
 }: {
+  /** 1-based page number this paragraph belongs to. */
+  page: number;
   text: string;
   /** Index of this page's first sentence in the whole-book sentence list. */
   offset: number;
   activeGlobal: number;
+  onSelectSentence: (page: number, sentence: number) => void;
 }) {
   const paragraphs = useMemo(() => buildParagraphs(text), [text]);
-  let cursor = offset;
+  let cursor = 0;
 
   return (
-    <div className="space-y-5">
+    <>
       {paragraphs.map((paragraph, paragraphIndex) => (
-        <p key={paragraphIndex} className="text-[15px] leading-8 text-white/85">
+        <p
+          key={paragraphIndex}
+          id={paragraphIndex === 0 ? `page-${page}` : undefined}
+          className="scroll-mt-24 text-[15px] leading-8 text-white/85"
+        >
           {paragraph.sentences.map((sentence, sentenceIndex) => {
-            const index = cursor;
+            const localIndex = cursor;
             cursor += 1;
-            const isActive = index === activeGlobal;
+            const globalIndex = offset + localIndex;
+            const isActive = globalIndex === activeGlobal;
             return (
-              <span
+              <button
                 key={sentenceIndex}
-                data-sentence-global={index}
-                className={
+                type="button"
+                data-page={page}
+                data-sentence={localIndex}
+                data-sentence-global={globalIndex}
+                aria-current={isActive ? "true" : undefined}
+                onClick={() => onSelectSentence(page, localIndex)}
+                className={`mr-1 inline cursor-pointer rounded-sm text-left align-baseline transition hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
                   isActive
-                    ? "rounded-sm bg-accent/30 box-decoration-clone text-white"
-                    : undefined
-                }
+                    ? "bg-accent/30 box-decoration-clone text-white"
+                    : "text-white/85"
+                }`}
               >
-                {sentence}{" "}
-              </span>
+                {sentence}
+              </button>
             );
           })}
         </p>
       ))}
-    </div>
+    </>
   );
 }
 
@@ -300,6 +315,17 @@ export function Reader({ book }: { book: DocumentDetail }) {
       );
     },
     [autoVoiceFor, book.id, book.title, pageSentenceLists, player],
+  );
+
+  const jumpToSentence = useCallback(
+    (targetPage: number, sentenceIndex: number) => {
+      setError(null);
+      setCurrentPage(targetPage);
+      void startBookPlayback(targetPage, sentenceIndex, true).catch((cause) => {
+        setError(errorMessage(cause));
+      });
+    },
+    [startBookPlayback],
   );
 
   const goToPage = (next: number) => {
@@ -543,31 +569,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
         )}
 
         {mode === "clean" ? (
-          <div>
+          <div className="space-y-5 pb-8 pt-2">
             {book.pages.map((entry, index) => (
-              <article
+              <PageParagraphs
                 key={entry.page}
-                id={`page-${entry.page}`}
-                className={`scroll-mt-24 border-b border-line/70 py-6 last:border-0 ${
-                  entry.page === displayPage ? "border-l-2 border-l-accent pl-4" : ""
-                }`}
-              >
-                <div className="mb-3 flex items-center justify-between">
-                  <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
-                    Page {entry.page}
-                  </span>
-                  {entry.page === displayPage && (
-                    <span className="text-[10px] uppercase tracking-[0.16em] text-accent">
-                      Listening here
-                    </span>
-                  )}
-                </div>
-                <PageParagraphs
-                  text={entry.text}
-                  offset={sentenceOffsets[index] ?? 0}
-                  activeGlobal={globalSentence}
-                />
-              </article>
+                page={entry.page}
+                text={entry.text}
+                offset={sentenceOffsets[index] ?? 0}
+                activeGlobal={globalSentence}
+                onSelectSentence={jumpToSentence}
+              />
             ))}
           </div>
         ) : pdfSource ? (
@@ -603,18 +614,22 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   : "Ready to play"}
               </span>
             </div>
-            <PageParagraphs
-              text={pageText}
-              offset={
-                sentenceOffsets[
-                  Math.max(
-                    book.pages.findIndex((entry) => entry.page === displayPage),
-                    0,
-                  )
-                ] ?? 0
-              }
-              activeGlobal={globalSentence}
-            />
+            <div className="space-y-5">
+              <PageParagraphs
+                page={page?.page ?? displayPage}
+                text={pageText}
+                offset={
+                  sentenceOffsets[
+                    Math.max(
+                      book.pages.findIndex((entry) => entry.page === displayPage),
+                      0,
+                    )
+                  ] ?? 0
+                }
+                activeGlobal={globalSentence}
+                onSelectSentence={jumpToSentence}
+              />
+            </div>
           </article>
         )}
       </main>

@@ -219,6 +219,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     (index: number, item: PlaybackQueueItem) => {
       indexRef.current = index;
       setSentenceIndex(index);
+      // The queue is flat across pages, so crossing a page boundary updates
+      // currentPage to N+1 and resets currentSentenceIndex to 0 automatically.
       setCurrentPage(item.page);
       setCurrentSentenceIndex(item.sentence);
       if (labelPrefixRef.current) {
