@@ -44,6 +44,7 @@ NON_PERSISTABLE_URL_PREFIXES = ("blob:", "data:", "javascript:")
 
 DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url", "docx"}
 CHAT_ROLES = {"system", "user", "assistant"}
+HIGHLIGHT_COLORS = {"yellow", "blue", "green", "pink", "purple"}
 
 # Columns needed by the library grid. Deliberately excludes page text and
 # embeddings so listing a large shelf stays a small metadata round-trip.
@@ -109,6 +110,10 @@ class MemoryError(RuntimeError):
 
 class DocumentNotFoundError(MemoryError):
     """Raised when a document id does not exist."""
+
+
+class AnnotationNotFoundError(MemoryError):
+    """Raised when a highlight or bookmark id does not exist."""
 
 
 Embedder = Callable[[Sequence[str], str], list[list[float]]]
@@ -298,6 +303,8 @@ class MemoryService:
         self._local_pages: dict[str, list[dict[str, Any]]] = {}
         self._local_progress: dict[str, dict[str, Any]] = {}
         self._local_chats: dict[str, list[dict[str, Any]]] = {}
+        self._local_highlights: dict[str, list[dict[str, Any]]] = {}
+        self._local_bookmarks: dict[str, list[dict[str, Any]]] = {}
         # Original PDF bytes for the API proxy. Kept even when Supabase Storage
         # holds a copy so the reader works during a storage outage.
         self._local_pdfs: dict[str, bytes] = {}
@@ -484,6 +491,8 @@ class MemoryService:
         self._local_pages.pop(document_id, None)
         self._local_progress.pop(document_id, None)
         self._local_chats.pop(document_id, None)
+        self._local_highlights.pop(document_id, None)
+        self._local_bookmarks.pop(document_id, None)
         self._local_pdfs.pop(document_id, None)
         return True
 
@@ -875,6 +884,340 @@ class MemoryService:
                     )
                     continue
                 raise
+
+    # -- highlights & bookmarks --------------------------------------------
+    def _local_highlights_for(
+        self, document_id: str
+    ) -> list[dict[str, Any]]:
+        rows = [dict(row) for row in self._local_highlights.get(document_id, [])]
+        rows.sort(key=lambda row: str(row.get("created_at") or ""))
+        return rows
+
+    def _local_bookmarks_for(
+        self, document_id: str
+    ) -> list[dict[str, Any]]:
+        rows = [dict(row) for row in self._local_bookmarks.get(document_id, [])]
+        rows.sort(
+            key=lambda row: (
+                int(row.get("page_number") or 0),
+                str(row.get("created_at") or ""),
+            )
+        )
+        return rows
+
+    def list_highlights(
+        self, document_id: str, identity: Identity | None = None
+    ) -> list[dict[str, Any]]:
+        """Return saved highlights for a document, oldest first."""
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            return self._local_highlights_for(document_id)
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            response = self._run(
+                self.client.table("document_highlights")
+                .select("*")
+                .eq("document_id", document_id)
+                .order("created_at"),
+                "list highlights",
+            )
+            return [dict(row) for row in (response.data or [])]
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase highlight read failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            return self._local_highlights_for(document_id)
+
+    def add_highlight(
+        self,
+        document_id: str,
+        *,
+        page_number: int,
+        text: str,
+        color: str = "yellow",
+        offsets: dict[str, Any] | None = None,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """Save a colored highlight anchored to a page."""
+        clean_text = (text or "").strip()
+        if not clean_text:
+            raise MemoryError("Highlight text is required.")
+        clean_color = (color or "").strip().lower()
+        if clean_color not in HIGHLIGHT_COLORS:
+            raise MemoryError(f"Unsupported highlight color: {color!r}.")
+        clean_offsets = dict(offsets) if isinstance(offsets, dict) else {}
+        row = {
+            "id": str(uuid.uuid4()),
+            "document_id": document_id,
+            "page_number": max(int(page_number), 1),
+            "text": clean_text,
+            "color": clean_color,
+            "offsets": clean_offsets,
+            "created_at": _now_iso(),
+        }
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            self._local_highlights.setdefault(document_id, []).append(row)
+            return dict(row)
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            created = self._insert("document_highlights", [row])
+            self._local_highlights.setdefault(document_id, []).append(dict(row))
+            return created[0] if created else dict(row)
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase highlight write failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            self._local_highlights.setdefault(document_id, []).append(row)
+            return dict(row)
+
+    def delete_highlight(
+        self,
+        document_id: str,
+        highlight_id: str,
+        identity: Identity | None = None,
+    ) -> None:
+        """Remove a highlight, scoped to its document."""
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            rows = self._local_highlights.get(document_id, [])
+            remaining = [row for row in rows if row.get("id") != highlight_id]
+            if len(remaining) == len(rows):
+                raise AnnotationNotFoundError(
+                    f"Highlight {highlight_id} was not found."
+                )
+            self._local_highlights[document_id] = remaining
+            return
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            rows = self._local_highlights.get(document_id, [])
+            local_match = any(row.get("id") == highlight_id for row in rows)
+            if not local_match:
+                existing_response = self._run(
+                    self.client.table("document_highlights")
+                    .select("id")
+                    .eq("document_id", document_id)
+                    .eq("id", highlight_id)
+                    .limit(1),
+                    "find highlight",
+                )
+                if not (existing_response.data or []):
+                    raise AnnotationNotFoundError(
+                        f"Highlight {highlight_id} was not found."
+                    )
+            self._run(
+                self.client.table("document_highlights")
+                .delete()
+                .eq("document_id", document_id)
+                .eq("id", highlight_id),
+                "delete highlight",
+            )
+            self._local_highlights[document_id] = [
+                row for row in rows if row.get("id") != highlight_id
+            ]
+        except (DocumentNotFoundError, AnnotationNotFoundError):
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase highlight delete failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            rows = self._local_highlights.get(document_id, [])
+            remaining = [row for row in rows if row.get("id") != highlight_id]
+            if len(remaining) == len(rows):
+                raise AnnotationNotFoundError(
+                    f"Highlight {highlight_id} was not found."
+                ) from exc
+            self._local_highlights[document_id] = remaining
+
+    def list_bookmarks(
+        self, document_id: str, identity: Identity | None = None
+    ) -> list[dict[str, Any]]:
+        """Return bookmarked pages for a document in page order."""
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            return self._local_bookmarks_for(document_id)
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            response = self._run(
+                self.client.table("document_bookmarks")
+                .select("*")
+                .eq("document_id", document_id)
+                .order("page_number"),
+                "list bookmarks",
+            )
+            return [dict(row) for row in (response.data or [])]
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase bookmark read failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            return self._local_bookmarks_for(document_id)
+
+    def add_bookmark(
+        self,
+        document_id: str,
+        *,
+        page_number: int,
+        label: str = "",
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """Bookmark a page. Bookmarking the same page twice is idempotent."""
+        clean_page = max(int(page_number), 1)
+        clean_label = (label or "").strip() or f"Page {clean_page}"
+        row = {
+            "id": str(uuid.uuid4()),
+            "document_id": document_id,
+            "page_number": clean_page,
+            "label": clean_label,
+            "created_at": _now_iso(),
+        }
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            rows = self._local_bookmarks.setdefault(document_id, [])
+            existing = next(
+                (item for item in rows if item.get("page_number") == clean_page),
+                None,
+            )
+            if existing is not None:
+                return dict(existing)
+            rows.append(row)
+            return dict(row)
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            existing_response = self._run(
+                self.client.table("document_bookmarks")
+                .select("*")
+                .eq("document_id", document_id)
+                .eq("page_number", clean_page)
+                .limit(1),
+                "find bookmark",
+            )
+            existing_rows = existing_response.data or []
+            if existing_rows:
+                return dict(existing_rows[0])
+            created = self._insert("document_bookmarks", [row])
+            self._local_bookmarks.setdefault(document_id, []).append(dict(row))
+            return created[0] if created else dict(row)
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase bookmark write failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            rows = self._local_bookmarks.setdefault(document_id, [])
+            existing = next(
+                (item for item in rows if item.get("page_number") == clean_page),
+                None,
+            )
+            if existing is not None:
+                return dict(existing)
+            rows.append(row)
+            return dict(row)
+
+    def delete_bookmark(
+        self,
+        document_id: str,
+        bookmark_id: str,
+        identity: Identity | None = None,
+    ) -> None:
+        """Remove a page bookmark, scoped to its document."""
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            rows = self._local_bookmarks.get(document_id, [])
+            remaining = [row for row in rows if row.get("id") != bookmark_id]
+            if len(remaining) == len(rows):
+                raise AnnotationNotFoundError(
+                    f"Bookmark {bookmark_id} was not found."
+                )
+            self._local_bookmarks[document_id] = remaining
+            return
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            rows = self._local_bookmarks.get(document_id, [])
+            local_match = any(row.get("id") == bookmark_id for row in rows)
+            if not local_match:
+                existing_response = self._run(
+                    self.client.table("document_bookmarks")
+                    .select("id")
+                    .eq("document_id", document_id)
+                    .eq("id", bookmark_id)
+                    .limit(1),
+                    "find bookmark by id",
+                )
+                if not (existing_response.data or []):
+                    raise AnnotationNotFoundError(
+                        f"Bookmark {bookmark_id} was not found."
+                    )
+            self._run(
+                self.client.table("document_bookmarks")
+                .delete()
+                .eq("document_id", document_id)
+                .eq("id", bookmark_id),
+                "delete bookmark",
+            )
+            self._local_bookmarks[document_id] = [
+                row for row in rows if row.get("id") != bookmark_id
+            ]
+        except (DocumentNotFoundError, AnnotationNotFoundError):
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase bookmark delete failed; using the in-memory store: %s", exc
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            rows = self._local_bookmarks.get(document_id, [])
+            remaining = [row for row in rows if row.get("id") != bookmark_id]
+            if len(remaining) == len(rows):
+                raise AnnotationNotFoundError(
+                    f"Bookmark {bookmark_id} was not found."
+                ) from exc
+            self._local_bookmarks[document_id] = remaining
 
     def add_chat_message(
         self,
@@ -1294,6 +1637,8 @@ class MemoryService:
             "document_chunks",
             "chat_messages",
             "reading_progress",
+            "document_highlights",
+            "document_bookmarks",
             "document_pages",
         ):
             try:
