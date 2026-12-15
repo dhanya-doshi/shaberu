@@ -261,6 +261,19 @@ export function PdfViewer({
     [layout, searchTerm],
   );
 
+  // Bring the matched search passage into view once the page's text layout is
+  // ready and the highlight rectangles exist.
+  useEffect(() => {
+    if (searchRects.length === 0) return;
+    const frame = window.requestAnimationFrame(() => {
+      const target = containerRef.current?.querySelector<HTMLElement>(
+        '[data-pdf-search-highlight="active"]',
+      );
+      target?.scrollIntoView({ behavior: "smooth", block: "center" });
+    });
+    return () => window.cancelAnimationFrame(frame);
+  }, [searchRects]);
+
   // Keep the spoken line centered on the rendered page.
   useEffect(() => {
     if (!autoScroll || rects.length === 0) return;

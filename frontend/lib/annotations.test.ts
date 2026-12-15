@@ -4,15 +4,28 @@ import {
   applyAutoSkip,
   autoSkipStorageKey,
   bookmarkForPage,
+  bookmarksStorageKey,
+  buildSentenceSegments,
+  createLocalAnnotationId,
   DEFAULT_AUTO_SKIP_OVERRIDES,
+  escapeRegExp,
   filterHighlights,
   findMatchRanges,
   findSentenceForText,
   highlightForSentence,
+  highlightsForSentence,
+  highlightsStorageKey,
+  isLocalAnnotationId,
   normalizeAutoSkipOverrides,
+  normalizeBookPages,
+  pageTextOf,
   readAutoSkipOverrides,
+  readLocalBookmarks,
+  readLocalHighlights,
   searchBook,
   writeAutoSkipOverrides,
+  writeLocalBookmarks,
+  writeLocalHighlights,
 } from "./annotations";
 import type { StringStorage } from "./playback";
 import type { Bookmark, Highlight, PageText } from "./types";
@@ -89,6 +102,40 @@ describe("searchBook", () => {
   it("returns no matches for a blank query", () => {
     expect(searchBook(PAGES, "   ")).toEqual([]);
   });
+
+  it("treats regex punctuation as literal text without throwing", () => {
+    const query = "C++ (beta) [v1] * ^ $ \\ |";
+    const matches = searchBook(
+      [
+        {
+          page: 1,
+          text: `Use ${query} here and ${query} again.`,
+        },
+      ],
+      query,
+    );
+
+    expect(matches).toHaveLength(1);
+    expect(matches[0].occurrences).toBe(2);
+    expect(escapeRegExp("a.b*c")).toBe("a\\.b\\*c");
+  });
+
+  it("guards null page text and legacy content fields", () => {
+    const legacyPages = [
+      { page: 1, text: null, content: "Legacy whale text." },
+      { page: 2, text: undefined },
+      null,
+    ] as unknown as PageText[];
+
+    const pages = normalizeBookPages(legacyPages);
+
+    expect(pages).toEqual([
+      { page: 1, text: "Legacy whale text." },
+      { page: 2, text: "" },
+    ]);
+    expect(pageTextOf(null)).toBe("");
+    expect(searchBook(legacyPages, "whale")).toHaveLength(1);
+  });
 });
 
 describe("findMatchRanges", () => {
@@ -98,6 +145,13 @@ describe("findMatchRanges", () => {
       { start: 15, end: 20 },
     ]);
     expect(findMatchRanges("text", "")).toEqual([]);
+  });
+
+  it("handles regex characters in the query literally", () => {
+    expect(findMatchRanges("Price: $5.00 (USD)", "$5.00 (USD)")).toEqual([
+      { start: 7, end: 18 },
+    ]);
+    expect(findMatchRanges("a+b", "a+b")).toEqual([{ start: 0, end: 3 }]);
   });
 });
 
@@ -143,6 +197,65 @@ describe("highlight and bookmark helpers", () => {
     const rows = [bookmark({ id: "a", page_number: 1 }), bookmark()];
     expect(bookmarkForPage(rows, 2)?.id).toBe("b1");
     expect(bookmarkForPage(rows, 9)).toBeNull();
+  });
+
+  it("returns every highlight overlapping a sentence", () => {
+    const rows = [
+      highlight({ id: "a", page_number: 1, text: "whale", color: "blue" }),
+      highlight({ id: "b", page_number: 1, text: "swims", color: "pink" }),
+      highlight({ id: "c", page_number: 2, text: "whale", color: "green" }),
+    ];
+    expect(
+      highlightsForSentence(rows, 1, "The whale swims.").map((row) => row.id),
+    ).toEqual(["a", "b"]);
+  });
+
+  it("splits sentence text into colored and search-matched segments", () => {
+    const rows = [
+      highlight({
+        id: "a",
+        page_number: 1,
+        text: "whale",
+        color: "blue",
+        offsets: { start: 4, end: 9, sentence: 0 },
+      }),
+    ];
+    const segments = buildSentenceSegments(
+      "The whale swims.",
+      "swims",
+      rows,
+      0,
+    );
+
+    expect(segments.map((segment) => segment.text).join("")).toBe(
+      "The whale swims.",
+    );
+    const colored = segments.find((segment) => segment.color === "blue");
+    expect(colored?.text).toBe("whale");
+    expect(colored?.highlightId).toBe("a");
+    const matched = segments.find((segment) => segment.match);
+    expect(matched?.text).toBe("swims");
+  });
+
+  it("persists local highlight and bookmark fallbacks", () => {
+    const storage = new MemoryStorage();
+    const localHighlight = highlight({
+      id: createLocalAnnotationId("highlight"),
+      color: "purple",
+    });
+    const localBookmark = bookmark({
+      id: createLocalAnnotationId("bookmark"),
+    });
+
+    writeLocalHighlights("doc-1", [localHighlight], storage);
+    writeLocalBookmarks("doc-1", [localBookmark], storage);
+
+    expect(isLocalAnnotationId(localHighlight.id)).toBe(true);
+    expect(isLocalAnnotationId("server-id")).toBe(false);
+    expect(highlightsStorageKey("doc-1")).toBe("shaberu.highlights.doc-1");
+    expect(bookmarksStorageKey("doc-1")).toBe("shaberu.bookmarks.doc-1");
+    expect(readLocalHighlights("doc-1", storage)).toEqual([localHighlight]);
+    expect(readLocalBookmarks("doc-1", storage)).toEqual([localBookmark]);
   });
 });
 

@@ -3,6 +3,8 @@ export type SourceType = "pdf" | "txt" | "url" | "docx";
 export interface PageText {
   page: number;
   text: string;
+  /** Legacy/alternate API field normalised into ``text`` on read. */
+  content?: string | null;
 }
 
 export interface TocEntry {

@@ -1,7 +1,7 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useMemo, useState } from "react";
+import { Component, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 import {
@@ -85,6 +85,32 @@ function SectionHeading({
       )}
     </div>
   );
+}
+
+class SearchPanelBoundary extends Component<
+  { children: ReactNode },
+  { failed: boolean }
+> {
+  state = { failed: false };
+
+  static getDerivedStateFromError(): { failed: boolean } {
+    return { failed: true };
+  }
+
+  componentDidCatch(error: unknown): void {
+    console.error("[shaberu] In-book search panel failed to render", error);
+  }
+
+  render(): ReactNode {
+    if (this.state.failed) {
+      return (
+        <p className="rounded-xl border border-line px-3 py-4 text-center text-xs text-white/50">
+          Search hit an error. Edit the query to try again.
+        </p>
+      );
+    }
+    return this.props.children;
+  }
 }
 
 export function ReaderMoreDrawer({
@@ -225,12 +251,13 @@ export function ReaderMoreDrawer({
 
         <div className="flex-1 space-y-7 overflow-y-auto px-4 py-5">
           {/* In-book search */}
-          <section aria-label="Search in book">
-            <SectionHeading
-              icon={<SearchIcon className="h-3.5 w-3.5" />}
-              title="Search in book"
-              count={pages.length > 0 ? `${pages.length} pages` : undefined}
-            />
+          <SearchPanelBoundary key={searchQuery}>
+            <section aria-label="Search in book">
+              <SectionHeading
+                icon={<SearchIcon className="h-3.5 w-3.5" />}
+                title="Search in book"
+                count={pages.length > 0 ? `${pages.length} pages` : undefined}
+              />
             <div className="relative">
               <SearchIcon className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-white/35" />
               <input
@@ -298,7 +325,8 @@ export function ReaderMoreDrawer({
                 )}
               </div>
             )}
-          </section>
+            </section>
+          </SearchPanelBoundary>
 
           {/* Highlights */}
           <section aria-label="Highlights">
@@ -310,6 +338,7 @@ export function ReaderMoreDrawer({
             <div className="mb-3 flex flex-wrap gap-1.5">
               <button
                 type="button"
+                aria-pressed={colorFilter === "all"}
                 onClick={() => setColorFilter("all")}
                 className={`rounded-full border px-2.5 py-1 text-[11px] transition ${
                   colorFilter === "all"
@@ -326,6 +355,8 @@ export function ReaderMoreDrawer({
                   <button
                     key={color}
                     type="button"
+                    aria-pressed={active}
+                    data-highlight-filter={color}
                     onClick={() => setColorFilter(color)}
                     className={`inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] transition ${
                       active

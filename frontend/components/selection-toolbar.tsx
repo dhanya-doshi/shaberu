@@ -58,6 +58,8 @@ export function SelectionToolbar({
               type="button"
               title={`${meta.label} highlight`}
               aria-label={`${meta.label} highlight`}
+              data-highlight-swatch={color}
+              onMouseDown={(event) => event.preventDefault()}
               onClick={() => onPick(color)}
               className="h-6 w-6 rounded-full border border-white/30 transition hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
               style={{ backgroundColor: meta.hex }}
@@ -67,6 +69,7 @@ export function SelectionToolbar({
         <button
           type="button"
           aria-label="Dismiss highlight picker"
+          onMouseDown={(event) => event.preventDefault()}
           onClick={onDismiss}
           className="ml-0.5 text-[11px] text-white/40 transition hover:text-white"
         >

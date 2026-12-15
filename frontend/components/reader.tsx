@@ -2,8 +2,7 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { useCallback, useEffect, useMemo, useState } from "react";
-import type { ReactNode } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CompanionDrawer } from "@/components/companion-drawer";
 import {
@@ -49,12 +48,14 @@ import {
 } from "@/lib/api";
 import {
   applyAutoSkip,
+  buildSentenceSegments,
   DEFAULT_AUTO_SKIP_OVERRIDES,
   bookmarkForPage,
-  findMatchRanges,
   findSentenceForText,
   highlightColorMeta,
-  highlightForSentence,
+  highlightsForSentence,
+  isLocalAnnotationId,
+  normalizeBookPages,
   readAutoSkipOverrides,
   searchBook,
   writeAutoSkipOverrides,
@@ -93,29 +94,6 @@ const PdfViewer = dynamic(
   },
 );
 
-function renderMatchedText(text: string, query: string): ReactNode {
-  const ranges = findMatchRanges(text, query);
-  if (ranges.length === 0) return text;
-  const parts: ReactNode[] = [];
-  let cursor = 0;
-  ranges.forEach((range, index) => {
-    if (range.start > cursor) {
-      parts.push(text.slice(cursor, range.start));
-    }
-    parts.push(
-      <mark
-        key={`match-${index}-${range.start}`}
-        className="rounded-sm bg-yellow-300/40 text-white"
-      >
-        {text.slice(range.start, range.end)}
-      </mark>,
-    );
-    cursor = range.end;
-  });
-  if (cursor < text.length) parts.push(text.slice(cursor));
-  return parts;
-}
-
 function PageParagraphs({
   page,
   text,
@@ -137,15 +115,20 @@ function PageParagraphs({
   activeSearch: { page: number; sentence: number } | null;
   onSelectSentence: (page: number, sentence: number) => void;
 }) {
-  const paragraphs = useMemo(() => buildParagraphs(text), [text]);
+  const paragraphs = useMemo(() => {
+    try {
+      return buildParagraphs(String(text ?? ""));
+    } catch {
+      return [];
+    }
+  }, [text]);
   let cursor = 0;
 
   return (
-    <>
+    <div className="space-y-5">
       {paragraphs.map((paragraph, paragraphIndex) => (
         <p
           key={paragraphIndex}
-          id={paragraphIndex === 0 ? `page-${page}` : undefined}
           className="scroll-mt-24 text-[15px] leading-8 text-white/85"
         >
           {paragraph.sentences.map((sentence, sentenceIndex) => {
@@ -153,14 +136,18 @@ function PageParagraphs({
             cursor += 1;
             const globalIndex = offset + localIndex;
             const isActive = globalIndex === activeGlobal;
-            const savedHighlight = highlightForSentence(
+            const sentenceHighlights = highlightsForSentence(
               highlights,
               page,
               sentence,
             );
-            const savedMeta = savedHighlight
-              ? highlightColorMeta(savedHighlight.color)
-              : null;
+            const primaryColor = sentenceHighlights[0]?.color;
+            const segments = buildSentenceSegments(
+              sentence,
+              searchTerm,
+              sentenceHighlights,
+              localIndex,
+            );
             const isActiveSearch =
               activeSearch?.page === page &&
               activeSearch.sentence === localIndex;
@@ -171,36 +158,52 @@ function PageParagraphs({
                 data-page={page}
                 data-sentence={localIndex}
                 data-sentence-global={globalIndex}
-                data-highlight-color={savedHighlight?.color}
+                data-highlight-color={primaryColor}
                 aria-current={isActive ? "true" : undefined}
                 onClick={() => {
                   if (window.getSelection()?.toString().trim()) return;
                   onSelectSentence(page, localIndex);
                 }}
-                style={
-                  savedMeta && !isActive
-                    ? { backgroundColor: savedMeta.soft }
-                    : undefined
-                }
                 className={`mr-1 inline cursor-pointer rounded-sm text-left align-baseline transition hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
                   isActive
                     ? "bg-accent/30 box-decoration-clone text-white"
                     : "text-white/85"
                 } ${isActiveSearch ? "ring-2 ring-yellow-300/70" : ""}`}
               >
-                {renderMatchedText(sentence, searchTerm)}
+                {segments.map((segment, segmentIndex) => {
+                  if (!segment.color && !segment.match) {
+                    return <span key={segmentIndex}>{segment.text}</span>;
+                  }
+                  const backgroundColor = segment.color
+                    ? highlightColorMeta(segment.color).soft
+                    : "rgba(250, 204, 21, 0.38)";
+                  return (
+                    <mark
+                      key={`${segmentIndex}-${segment.text}`}
+                      data-highlight-color={segment.color ?? undefined}
+                      data-search-match={segment.match ? "true" : undefined}
+                      style={{ backgroundColor, color: "inherit" }}
+                      className={`rounded-[2px] ${
+                        segment.match ? "ring-1 ring-yellow-300/80" : ""
+                      }`}
+                    >
+                      {segment.text}
+                    </mark>
+                  );
+                })}
               </button>
             );
           })}
         </p>
       ))}
-    </>
+    </div>
   );
 }
 
 export function Reader({ book }: { book: DocumentDetail }) {
   const player = usePlayback();
-  const totalPages = book.pages.length;
+  const pages = useMemo(() => normalizeBookPages(book.pages), [book.pages]);
+  const totalPages = pages.length;
   const progressPage = book.progress?.current_page ?? 0;
   const progressSentence = Math.max(book.progress?.sentence_index ?? 0, 0);
   // Server render only knows the API progress; localStorage and the
@@ -242,14 +245,105 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [autoSkipOverrides, setAutoSkipOverrides] = useState<AutoSkipOverrides>(
     () => ({ ...DEFAULT_AUTO_SKIP_OVERRIDES }),
   );
+  const [toast, setToast] = useState<{
+    message: string;
+    tone: "success" | "error";
+  } | null>(null);
+  const toastTimerRef = useRef<number | null>(null);
+  const selectionTimerRef = useRef<number | null>(null);
+
+  const showToast = useCallback(
+    (message: string, tone: "success" | "error" = "success") => {
+      if (typeof window === "undefined") return;
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      setToast({ message, tone });
+      toastTimerRef.current = window.setTimeout(() => {
+        setToast(null);
+        toastTimerRef.current = null;
+      }, 2800);
+    },
+    [],
+  );
+
+  useEffect(
+    () => () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const captureCleanSelection = useCallback(() => {
+    if (mode !== "clean") return;
+    if (typeof window === "undefined") return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed) {
+      setPendingSelection(null);
+      return;
+    }
+    const rawSelected = selection.toString();
+    const text = rawSelected.replace(/\s+/g, " ").trim();
+    if (!text) {
+      setPendingSelection(null);
+      return;
+    }
+    const anchor = selection.anchorNode;
+    const anchorElement =
+      anchor?.nodeType === Node.TEXT_NODE
+        ? anchor.parentElement
+        : (anchor as Element | null);
+    const pageButton = anchorElement?.closest<HTMLElement>("[data-page]");
+    if (!pageButton) return;
+    const pageNumber = Number(pageButton.dataset.page);
+    if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
+
+    const sentenceElement = anchorElement?.closest<HTMLElement>("[data-sentence]");
+    const sentenceNumber = Number(sentenceElement?.dataset.sentence);
+    const range = selection.getRangeAt(0);
+    const rect = range.getBoundingClientRect();
+    let start = selection.anchorOffset;
+    let end = selection.focusOffset;
+    if (sentenceElement && Number.isFinite(sentenceNumber)) {
+      try {
+        const preRange = document.createRange();
+        preRange.selectNodeContents(sentenceElement);
+        preRange.setEnd(range.startContainer, range.startOffset);
+        const leading = rawSelected.length - rawSelected.trimStart().length;
+        start = preRange.toString().length + leading;
+        end = start + text.length;
+      } catch {
+        // Keep the browser's anchor/focus offsets if range arithmetic fails.
+      }
+    }
+    const offsets: Record<string, unknown> = { start, end };
+    if (Number.isFinite(sentenceNumber)) offsets.sentence = sentenceNumber;
+    setPendingSelection({
+      page: pageNumber,
+      text,
+      rect: {
+        left: rect.left,
+        top: rect.top,
+        width: rect.width,
+        height: rect.height,
+        bottom: rect.bottom,
+      },
+      offsets,
+    });
+  }, [mode]);
 
   const pageSentenceLists = useMemo<PlaybackPageSentences[]>(
     () =>
-      book.pages.map((entry) => ({
+      pages.map((entry) => ({
         page: entry.page,
         sentences: flattenParagraphs(buildParagraphs(entry.text)),
       })),
-    [book.pages],
+    [pages],
   );
   const sentenceOffsets = useMemo(() => {
     const offsets: number[] = [];
@@ -266,10 +360,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
     [pageSentenceLists, autoSkipOverrides],
   );
 
-  const searchMatches = useMemo(
-    () => searchBook(book.pages, searchQuery),
-    [book.pages, searchQuery],
-  );
+  const searchMatches = useMemo(() => {
+    try {
+      return searchBook(pages, searchQuery);
+    } catch (cause) {
+      console.error("[shaberu] In-book search failed", cause);
+      return [];
+    }
+  }, [pages, searchQuery]);
   const activeMatch =
     activeMatchIndex >= 0 && activeMatchIndex < searchMatches.length
       ? searchMatches[activeMatchIndex]
@@ -277,13 +375,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   const providerActive = player.activeDocument?.id === book.id;
   const displayPage = providerActive ? player.currentPage : currentPage;
-  const pageIndex = book.pages.findIndex((entry) => entry.page === displayPage);
-  const page = book.pages[pageIndex] ?? book.pages[0];
-  const pageText = page?.text ?? "";
-  const sentences = useMemo(
-    () => flattenParagraphs(buildParagraphs(pageText)),
-    [pageText],
-  );
+  const pageIndex = pages.findIndex((entry) => entry.page === displayPage);
+  const page = pages[pageIndex] ?? pages[0];
+  const pageText = String(page?.text ?? "");
+  const sentences = useMemo(() => {
+    try {
+      return flattenParagraphs(buildParagraphs(pageText));
+    } catch {
+      return [];
+    }
+  }, [pageText]);
   const offline = offlinePages.includes(displayPage);
   const currentBookmark = bookmarkForPage(bookmarks, displayPage);
 
@@ -340,6 +441,30 @@ export function Reader({ book }: { book: DocumentDetail }) {
   useEffect(() => {
     setAutoSkipOverrides(readAutoSkipOverrides(book.id));
   }, [book.id]);
+
+  useEffect(() => {
+    if (mode !== "clean") {
+      setPendingSelection(null);
+      return;
+    }
+    const handleSelectionChange = () => {
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+      }
+      selectionTimerRef.current = window.setTimeout(() => {
+        selectionTimerRef.current = null;
+        captureCleanSelection();
+      }, 0);
+    };
+    document.addEventListener("selectionchange", handleSelectionChange);
+    return () => {
+      document.removeEventListener("selectionchange", handleSelectionChange);
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+        selectionTimerRef.current = null;
+      }
+    };
+  }, [captureCleanSelection, mode]);
 
   const refreshAnnotations = useCallback(async () => {
     setAnnotationsLoading(true);
@@ -593,17 +718,36 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   const goToLocation = (targetPage: number, sentenceIndex?: number) => {
     goToPage(targetPage);
-    if (mode !== "clean") return;
-    window.setTimeout(() => {
-      const selector =
-        typeof sentenceIndex === "number"
-          ? `[data-page="${targetPage}"][data-sentence="${sentenceIndex}"]`
-          : `#page-${targetPage}`;
-      const element =
-        document.querySelector<HTMLElement>(selector) ??
-        document.getElementById(`page-${targetPage}`);
-      element?.scrollIntoView({ behavior: "smooth", block: "center" });
-    }, 80);
+    const prefersPdf = mode === "page" && Boolean(pdfSource);
+    let attempts = 0;
+    const scrollToTarget = () => {
+      let element: HTMLElement | null = null;
+      if (prefersPdf) {
+        element = document.querySelector<HTMLElement>(
+          `[data-pdf-page="${targetPage}"]`,
+        );
+      } else {
+        const selector =
+          typeof sentenceIndex === "number"
+            ? `[data-page="${targetPage}"][data-sentence="${sentenceIndex}"]`
+            : `#page-${targetPage}`;
+        element =
+          document.querySelector<HTMLElement>(selector) ??
+          document.getElementById(`page-${targetPage}`);
+      }
+      if (element) {
+        element.scrollIntoView({
+          behavior: "smooth",
+          block: prefersPdf ? "start" : "center",
+        });
+        return;
+      }
+      if (attempts < 24) {
+        attempts += 1;
+        window.setTimeout(scrollToTarget, 60);
+      }
+    };
+    window.setTimeout(scrollToTarget, 80);
   };
 
   const toggleBookmark = async () => {
@@ -617,6 +761,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         setBookmarks((current) =>
           current.filter((bookmark) => bookmark.id !== currentBookmark.id),
         );
+        showToast(`Removed bookmark from page ${pageNumber}`);
       } else {
         const snippet = pageText.replace(/\s+/g, " ").trim().slice(0, 80);
         const created = await createBookmark(book.id, {
@@ -631,9 +776,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
             created,
           ].sort((left, right) => left.page_number - right.page_number),
         );
+        showToast(
+          isLocalAnnotationId(created.id)
+            ? `Bookmarked page ${pageNumber} on this device`
+            : `Bookmarked page ${pageNumber}`,
+        );
       }
     } catch (cause) {
-      setAnnotationError(errorMessage(cause));
+      const message = errorMessage(cause);
+      setAnnotationError(message);
+      showToast(message, "error");
     } finally {
       setBookmarkBusy(false);
     }
@@ -653,40 +805,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
       });
       setHighlights((current) => [...current, created]);
       window.getSelection()?.removeAllRanges();
+      showToast(
+        isLocalAnnotationId(created.id)
+          ? "Highlight saved on this device"
+          : "Highlight saved",
+      );
     } catch (cause) {
-      setAnnotationError(errorMessage(cause));
+      const message = errorMessage(cause);
+      setAnnotationError(message);
+      showToast(message, "error");
     }
-  };
-
-  const handleCleanSelection = () => {
-    if (mode !== "clean") return;
-    const selection = window.getSelection();
-    if (!selection || selection.isCollapsed) return;
-    const text = selection.toString().replace(/\s+/g, " ").trim();
-    if (!text) return;
-    const anchor = selection.anchorNode;
-    const anchorElement =
-      anchor?.nodeType === Node.TEXT_NODE
-        ? anchor.parentElement
-        : (anchor as Element | null);
-    const pageButton = anchorElement?.closest<HTMLElement>("[data-page]");
-    if (!pageButton) return;
-    const pageNumber = Number(pageButton.dataset.page);
-    if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
-    const range = selection.getRangeAt(0);
-    const rect = range.getBoundingClientRect();
-    setPendingSelection({
-      page: pageNumber,
-      text,
-      rect: {
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height,
-        bottom: rect.bottom,
-      },
-      offsets: { start: selection.anchorOffset, end: selection.focusOffset },
-    });
   };
 
   const handlePdfSelection = (text: string, rect: DOMRect) => {
@@ -711,26 +839,37 @@ export function Reader({ book }: { book: DocumentDetail }) {
       setHighlights((current) =>
         current.filter((highlight) => highlight.id !== highlightId),
       );
+      showToast("Highlight removed");
     } catch (cause) {
-      setAnnotationError(errorMessage(cause));
+      const message = errorMessage(cause);
+      setAnnotationError(message);
+      showToast(message, "error");
     }
   };
 
   const removeBookmark = async (bookmarkId: string) => {
+    const target = bookmarks.find((bookmark) => bookmark.id === bookmarkId);
     setAnnotationError(null);
     try {
       await deleteBookmark(book.id, bookmarkId);
       setBookmarks((current) =>
         current.filter((bookmark) => bookmark.id !== bookmarkId),
       );
+      showToast(
+        target
+          ? `Removed bookmark from page ${target.page_number}`
+          : "Removed bookmark",
+      );
     } catch (cause) {
-      setAnnotationError(errorMessage(cause));
+      const message = errorMessage(cause);
+      setAnnotationError(message);
+      showToast(message, "error");
     }
   };
 
   const jumpToHighlight = (highlight: Highlight) => {
     const match = findSentenceForText(
-      book.pages,
+      pages,
       highlight.page_number,
       highlight.text,
     );
@@ -748,6 +887,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
     if (!match) return;
     setActiveMatchIndex(index);
     goToLocation(match.page, match.sentence);
+  };
+
+  const stepSearchMatch = (delta: number) => {
+    if (searchMatches.length === 0) return;
+    const next =
+      (activeMatchIndex + delta + searchMatches.length) % searchMatches.length;
+    selectSearchMatch(next);
   };
 
   const changeSearchQuery = (query: string) => {
@@ -835,8 +981,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
       <main
         className="mx-auto max-w-3xl px-4"
-        onMouseUp={handleCleanSelection}
-        onTouchEnd={handleCleanSelection}
+        onMouseUp={captureCleanSelection}
+        onTouchEnd={captureCleanSelection}
       >
         {resumePage > 0 && (
           <section className="mt-5 overflow-hidden rounded-2xl border border-accent/40 bg-gradient-to-r from-accent/15 via-black to-black p-5">
@@ -926,13 +1072,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 className="icon-button h-7 w-7"
                 aria-label="Previous search match"
                 disabled={searchMatches.length === 0}
-                onClick={() =>
-                  setActiveMatchIndex((index) =>
-                    searchMatches.length === 0
-                      ? 0
-                      : (index - 1 + searchMatches.length) % searchMatches.length,
-                  )
-                }
+                onClick={() => stepSearchMatch(-1)}
               >
                 <ChevronLeftIcon className="h-3.5 w-3.5" />
               </button>
@@ -941,13 +1081,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 className="icon-button h-7 w-7"
                 aria-label="Next search match"
                 disabled={searchMatches.length === 0}
-                onClick={() =>
-                  setActiveMatchIndex((index) =>
-                    searchMatches.length === 0
-                      ? 0
-                      : (index + 1) % searchMatches.length,
-                  )
-                }
+                onClick={() => stepSearchMatch(1)}
               >
                 <ChevronRightIcon className="h-3.5 w-3.5" />
               </button>
@@ -971,22 +1105,27 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
         {mode === "clean" ? (
           <div className="space-y-5 pb-8 pt-2">
-            {book.pages.map((entry, index) => (
-              <PageParagraphs
+            {pages.map((entry, index) => (
+              <div
                 key={entry.page}
-                page={entry.page}
-                text={entry.text}
-                offset={sentenceOffsets[index] ?? 0}
-                activeGlobal={globalSentence}
-                highlights={highlights}
-                searchTerm={searchQuery}
-                activeSearch={
-                  activeMatch
-                    ? { page: activeMatch.page, sentence: activeMatch.sentence }
-                    : null
-                }
-                onSelectSentence={jumpToSentence}
-              />
+                id={`page-${entry.page}`}
+                data-page-container={entry.page}
+              >
+                <PageParagraphs
+                  page={entry.page}
+                  text={entry.text}
+                  offset={sentenceOffsets[index] ?? 0}
+                  activeGlobal={globalSentence}
+                  highlights={highlights}
+                  searchTerm={searchQuery}
+                  activeSearch={
+                    activeMatch
+                      ? { page: activeMatch.page, sentence: activeMatch.sentence }
+                      : null
+                  }
+                  onSelectSentence={jumpToSentence}
+                />
+              </div>
             ))}
           </div>
         ) : pdfSource ? (
@@ -1036,7 +1175,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 offset={
                   sentenceOffsets[
                     Math.max(
-                      book.pages.findIndex((entry) => entry.page === displayPage),
+                      pages.findIndex((entry) => entry.page === displayPage),
                       0,
                     )
                   ] ?? 0
@@ -1144,6 +1283,24 @@ export function Reader({ book }: { book: DocumentDetail }) {
         </div>
       </div>
 
+      {toast && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="pointer-events-none fixed inset-x-0 bottom-32 z-[70] flex justify-center px-4"
+        >
+          <div
+            className={`animate-fade-in rounded-full border px-4 py-2 text-xs shadow-2xl backdrop-blur ${
+              toast.tone === "error"
+                ? "border-red-400/40 bg-red-950/90 text-red-100"
+                : "border-accent/40 bg-black/95 text-white"
+            }`}
+          >
+            {toast.message}
+          </div>
+        </div>
+      )}
+
       <SpeedControl rate={player.rate} onChange={player.setRate} />
 
       {pendingSelection && (
@@ -1159,7 +1316,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onClose={() => setMoreOpen(false)}
         bookId={book.id}
         title={title}
-        pages={book.pages}
+        pages={pages}
         currentPage={displayPage}
         highlights={highlights}
         bookmarks={bookmarks}
