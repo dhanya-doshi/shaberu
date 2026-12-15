@@ -130,6 +130,17 @@ export function updateCachedDocument(
   );
 }
 
+/** Insert or replace one cached row right after a successful create. */
+export function upsertCachedDocument(document: DocumentSummary): void {
+  const id = (document.id || document.document_id || "").trim();
+  if (!id) return;
+  const documents = readLibraryCache() ?? [];
+  writeLibraryCache([
+    { ...document, id },
+    ...documents.filter((cached) => cached.id !== id),
+  ]);
+}
+
 /** Remove one cached row after a delete so it never flashes back. */
 export function removeCachedDocument(id: string): void {
   const documents = readLibraryCache();

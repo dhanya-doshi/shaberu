@@ -20,6 +20,7 @@ import {
   readLibraryCache,
   removeCachedDocument,
   updateCachedDocument,
+  upsertCachedDocument,
   writeLibraryCache,
 } from "@/lib/library-cache";
 import type { DocumentSummary } from "@/lib/types";
@@ -73,7 +74,17 @@ export default function LibraryPage() {
   }, [refresh]);
 
   const handleAdded = useCallback(
-    (message: string) => {
+    (message: string, document?: DocumentSummary) => {
+      // Paint the created row immediately instead of waiting for the refetch,
+      // and persist it so a refresh/new tab cannot lose it. The background
+      // list still reconciles ids and metadata.
+      if (document?.id) {
+        setDocuments((current) => [
+          document,
+          ...current.filter((existing) => existing.id !== document.id),
+        ]);
+        upsertCachedDocument(document);
+      }
       setNotice(message);
       setError(null);
       void refresh();

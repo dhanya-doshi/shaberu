@@ -82,9 +82,14 @@ export function setAuthUserId(userId: string | null): void {
 }
 
 /** Headers attached to every API request. */
-export function getIdentityHeaders(): Record<string, string> {
+export function getRequestHeaders(): Record<string, string> {
   const headers: Record<string, string> = { "X-Guest-Id": ensureGuestId() };
   const userId = getAuthUserId();
-  if (userId) headers["X-User-Id"] = userId;
+  if (userId) {
+    // Send the same identity twice so older backends (X-User-Id) and any
+    // bearer-token middleware (Authorization) agree on who is calling.
+    headers["X-User-Id"] = userId;
+    headers["Authorization"] = `Bearer ${userId}`;
+  }
   return headers;
 }

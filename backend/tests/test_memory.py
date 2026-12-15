@@ -46,6 +46,7 @@ class FakeTableQuery:
         self.rows: list[dict[str, Any]] = []
         self.on_conflict: str | None = None
         self.columns: list[str] = []
+        self.null_filters: list[str] = []
 
     def _assign(self, operation: str, rows: Any) -> FakeTableQuery:
         self.operation = operation
@@ -77,6 +78,12 @@ class FakeTableQuery:
         self.filters.append((column, value))
         return self
 
+    def is_(self, column: str, value: str) -> FakeTableQuery:
+        # PostgREST's ``IS NULL`` filter; only null is used by the service.
+        if value.lower() == "null":
+            self.null_filters.append(column)
+        return self
+
     def order(self, column: str, desc: bool = False) -> FakeTableQuery:
         self.orders.append((column, desc))
         return self
@@ -93,6 +100,24 @@ class FakeTableQuery:
 
     def execute(self) -> FakeResponse:
         stored = self.db.tables.setdefault(self.table, [])
+
+        if self.db.missing_columns and self.table == "documents":
+            if self.operation in {"insert", "upsert", "update"} and self.rows:
+                offending = self.db.missing_columns.intersection(self.rows[0])
+                if offending:
+                    column = min(offending)
+                    raise RuntimeError(f"column documents.{column} does not exist")
+            elif self.operation == "select":
+                joined = ",".join(self.columns)
+                offending = sorted(
+                    column
+                    for column in self.db.missing_columns
+                    if column in joined
+                )
+                if offending:
+                    raise RuntimeError(
+                        f"column documents.{offending[0]} does not exist"
+                    )
 
         if (
             self.operation == "update"
@@ -160,6 +185,7 @@ class FakeTableQuery:
             row
             for row in stored
             if all(row.get(column) == value for column, value in self.filters)
+            and all(row.get(column) is None for column in self.null_filters)
         ]
         for column, desc in reversed(self.orders):
             matches.sort(key=lambda row: row.get(column), reverse=desc)
@@ -185,6 +211,9 @@ class FakeSupabase:
         self.fail_lightweight_columns = False
         self.fail_touch_column = False
         self.fail_pages_table = False
+        # Columns an older deployment never received (simulates unapplied
+        # migrations such as guest_id/word_count/last_opened_at).
+        self.missing_columns: set[str] = set()
 
     def table(self, name: str) -> FakeTableQuery:
         return FakeTableQuery(self, name)
@@ -395,6 +424,25 @@ class TestReadDocuments:
 
         assert db.select_calls[-1] == ("documents", ["id"])
 
+    def test_storage_status_reports_supabase_when_select_succeeds(
+        self, service: MemoryService
+    ) -> None:
+        assert service.storage_status() == ("supabase", None)
+
+    def test_storage_status_reports_memory_when_unconfigured(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+
+        mode, error = MemoryService().storage_status()
+
+        assert mode == "memory"
+        assert error == "SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be configured."
+
     def test_list_documents_falls_back_when_new_columns_are_missing(
         self, service: MemoryService, db: FakeSupabase
     ) -> None:
@@ -451,8 +499,10 @@ class TestOwnershipAndCrud:
         theirs = service.list_documents(Identity(guest_id=GUEST_B))
         all_rows = service.list_documents()
 
-        assert [row["title"] for row in mine] == ["A"]
-        assert [row["title"] for row in theirs] == ["B"]
+        # Legacy rows with neither owner are shared so an old library never
+        # disappears; each guest additionally sees only their own new rows.
+        assert sorted(row["title"] for row in mine) == ["A", "Legacy"]
+        assert sorted(row["title"] for row in theirs) == ["B", "Legacy"]
         assert len(all_rows) == 3
 
     def test_get_document_is_scoped(self, service: MemoryService) -> None:
@@ -1071,17 +1121,17 @@ class TestDocumentEndpoints:
         assert body["word_count"] == 0
         assert body["total_pages"] == 0
 
-    def test_detail_endpoint_returns_empty_pages_when_table_is_missing(
+    def test_detail_endpoint_falls_back_to_local_pages_when_table_is_missing(
         self, client: TestClient, service: MemoryService, db: FakeSupabase
     ) -> None:
-        """A missing ``document_pages`` table degrades to an empty page list."""
+        """A missing ``document_pages`` table still serves the mirrored pages."""
         document_id = service.ingest_document(make_document("Body."), title="No pages table")
         db.fail_pages_table = True
 
         response = client.get(f"/api/documents/{document_id}")
 
         assert response.status_code == 200
-        assert response.json()["pages"] == []
+        assert [page["text"] for page in response.json()["pages"]] == ["Body."]
 
     def test_progress_endpoint_updates_document(self, client: TestClient, service: MemoryService) -> None:
         document_id = service.ingest_document(make_document("Body."), title="Progress")
@@ -1154,6 +1204,79 @@ class TestDocumentEndpoints:
         assert body["document_id"] == db.tables["documents"][0]["id"]
         assert db.tables["documents"][0]["guest_id"] == GUEST_A
         assert db.tables["document_chunks"]
+
+    def test_create_list_open_end_to_end_in_memory_mode(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """POST -> list -> open must work with no Supabase configured."""
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        headers = {"X-Guest-Id": GUEST_A}
+        client = TestClient(app)
+        try:
+            created = client.post(
+                "/api/documents/text",
+                json={"title": "Offline flow", "text": "Alpha.\n\nBeta."},
+                headers=headers,
+            )
+            assert created.status_code == 201
+            document_id = created.json()["document_id"]
+            assert document_id
+
+            listed = client.get("/api/documents", headers=headers)
+            assert listed.status_code == 200
+            assert document_id in [row["id"] for row in listed.json()]
+
+            detail = client.get(f"/api/documents/{document_id}", headers=headers)
+            assert detail.status_code == 200
+            assert detail.json()["title"] == "Offline flow"
+            assert detail.json()["pages"][0]["text"].startswith("Alpha.")
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+
+    def test_create_list_open_end_to_end_with_partial_supabase_columns(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        """A project missing optional columns persists, lists and opens a doc."""
+        # Simulate an older database where 003/004 never ran.
+        db.missing_columns = {"guest_id", "word_count", "last_opened_at"}
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        headers = {"X-Guest-Id": GUEST_A}
+
+        created = client.post(
+            "/api/documents/text",
+            json={"title": "Partial schema", "text": "First.\n\nSecond."},
+            headers=headers,
+        )
+
+        assert created.status_code == 201
+        document_id = created.json()["document_id"]
+        assert document_id
+        assert len(db.tables["documents"]) == 1
+        stored = db.tables["documents"][0]
+        assert "guest_id" not in stored
+        assert "word_count" not in stored
+
+        listed = client.get("/api/documents", headers=headers)
+        assert listed.status_code == 200
+        assert document_id in [row["id"] for row in listed.json()]
+
+        detail = client.get(f"/api/documents/{document_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["title"] == "Partial schema"
+        page_text = "\n".join(page["text"] for page in detail.json()["pages"])
+        assert "First." in page_text
+        assert "Second." in page_text
 
 
 class UnorderedMemory:

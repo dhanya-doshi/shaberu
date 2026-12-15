@@ -9,13 +9,18 @@ import {
   ingestUrl,
   uploadDocument,
 } from "@/lib/api";
+import type { DocumentSummary } from "@/lib/types";
 
 type Mode = "pdf" | "document" | "url" | "paste";
 
 interface AddContentModalProps {
   open: boolean;
   onClose: () => void;
-  onAdded: (message: string) => void;
+  onAdded: (message: string, document?: DocumentSummary) => void;
+}
+
+function countWords(text: string): number {
+  return text.split(/\s+/).filter(Boolean).length;
 }
 
 const MODES: Array<{
@@ -55,8 +60,8 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
 
   if (!open) return null;
 
-  const finish = (message: string) => {
-    onAdded(message);
+  const finish = (message: string, document?: DocumentSummary) => {
+    onAdded(message, document);
     setUrl("");
     setTitle("");
     setText("");
@@ -75,7 +80,23 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
         );
         return;
       }
-      finish(`Added “${result.filename}” — ${result.page_count} page(s).`);
+      finish(
+        `Added “${result.filename}” — ${result.page_count} page(s).`,
+        result.document_id
+          ? {
+              id: result.document_id,
+              document_id: result.document_id,
+              title: result.filename,
+              source_type: result.kind,
+              source_url: null,
+              total_pages: result.page_count,
+              word_count: countWords(result.text),
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              last_opened_at: null,
+            }
+          : undefined,
+      );
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -97,7 +118,23 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
         setError("Article extracted, but persistent storage is not configured on the server.");
         return;
       }
-      finish(`Added “${article.title || "Article"}”.`);
+      finish(
+        `Added “${article.title || "Article"}”.`,
+        article.document_id
+          ? {
+              id: article.document_id,
+              document_id: article.document_id,
+              title: article.title || "Untitled article",
+              source_type: "url",
+              source_url: article.url || null,
+              total_pages: 1,
+              word_count: countWords(article.text),
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              last_opened_at: null,
+            }
+          : undefined,
+      );
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
@@ -116,7 +153,23 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
         setError("Text parsed, but persistent storage is not configured on the server.");
         return;
       }
-      finish(`Added “${result.title}” — ${result.word_count.toLocaleString()} words.`);
+      finish(
+        `Added “${result.title}” — ${result.word_count.toLocaleString()} words.`,
+        result.document_id
+          ? {
+              id: result.document_id,
+              document_id: result.document_id,
+              title: result.title,
+              source_type: "txt",
+              source_url: null,
+              total_pages: 1,
+              word_count: result.word_count,
+              created_at: new Date().toISOString(),
+              updated_at: new Date().toISOString(),
+              last_opened_at: null,
+            }
+          : undefined,
+      );
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
