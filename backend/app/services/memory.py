@@ -808,9 +808,11 @@ class MemoryService:
         *,
         current_page: int,
         current_paragraph: int = 0,
+        sentence_index: int = 0,
         identity: Identity | None = None,
     ) -> dict[str, Any]:
         """Create or update reading progress for a document."""
+        sentence_index = max(int(sentence_index), 0)
         if self._use_memory_store():
             if self._get_local(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
@@ -818,6 +820,7 @@ class MemoryService:
                 "document_id": document_id,
                 "current_page": current_page,
                 "current_paragraph": current_paragraph,
+                "sentence_index": sentence_index,
                 "updated_at": _now_iso(),
             }
             self._local_progress[document_id] = row
@@ -827,17 +830,13 @@ class MemoryService:
             "document_id": document_id,
             "current_page": current_page,
             "current_paragraph": current_paragraph,
+            "sentence_index": sentence_index,
             "updated_at": _now_iso(),
         }
         try:
             if self._fetch_document(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
-            response = self._run(
-                self.client.table("reading_progress").upsert(
-                    row, on_conflict="document_id"
-                ),
-                "upsert reading progress",
-            )
+            response = self._upsert_progress(row)
             data = response.data or []
             self._local_progress[document_id] = row
             return data[0] if data else row
@@ -853,6 +852,29 @@ class MemoryService:
                 ) from exc
             self._local_progress[document_id] = row
             return dict(row)
+
+    def _upsert_progress(self, row: dict[str, Any]) -> Any:
+        """Upsert progress, dropping columns older deployments never received."""
+        candidate = dict(row)
+        while True:
+            try:
+                return self._run(
+                    self.client.table("reading_progress").upsert(
+                        candidate, on_conflict="document_id"
+                    ),
+                    "upsert reading progress",
+                )
+            except MemoryError as exc:
+                missing = _missing_column_name(exc)
+                if missing and missing in candidate and missing != "document_id":
+                    candidate.pop(missing, None)
+                    logger.warning(
+                        "Supabase reading_progress has no %r column; retrying "
+                        "the upsert without it",
+                        missing,
+                    )
+                    continue
+                raise
 
     def add_chat_message(
         self,

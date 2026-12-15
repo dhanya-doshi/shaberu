@@ -209,6 +209,7 @@ function normalizeProgress(value: unknown): Progress | null {
     document_id: firstString(row.document_id) ?? "",
     current_page: firstNumber(row.current_page) ?? 1,
     current_paragraph: firstNumber(row.current_paragraph) ?? 0,
+    sentence_index: Math.max(firstNumber(row.sentence_index) ?? 0, 0),
     updated_at: firstString(row.updated_at) ?? null,
   };
 }
@@ -403,9 +404,17 @@ export function updateProgress(
   id: string,
   currentPage: number,
   currentParagraph = 0,
+  sentenceIndex = 0,
 ): Promise<unknown> {
   return request(`/api/documents/${encodeURIComponent(id)}/progress`, {
-    ...jsonInit({ current_page: currentPage, current_paragraph: currentParagraph }, "PUT"),
+    ...jsonInit(
+      {
+        current_page: currentPage,
+        current_paragraph: currentParagraph,
+        sentence_index: Math.max(Math.trunc(sentenceIndex) || 0, 0),
+      },
+      "PUT",
+    ),
   });
 }
 
