@@ -798,6 +798,93 @@ class TestDocumentEndpoints:
         finally:
             app.dependency_overrides.pop(memory.get_memory_service, None)
 
+    def test_all_crud_endpoints_work_in_memory_fallback(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """POST, GET, PATCH and DELETE all succeed without Supabase.
+
+        The unified storage layer must never answer 503 just because Supabase is
+        unconfigured or unreachable; every CRUD path falls back to the shared
+        in-memory store instead.
+        """
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        memory.get_memory_service.cache_clear()
+        service = memory.get_memory_service()
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        headers = {"X-Guest-Id": GUEST_A}
+        client = TestClient(app)
+        try:
+            created = client.post(
+                "/api/documents/text",
+                json={"title": "Fallback note", "text": "Hello.\n\nSecond paragraph."},
+                headers=headers,
+            )
+            assert created.status_code == 201
+            body = created.json()
+            assert body["persisted"] is True
+            document_id = body["document_id"]
+            assert document_id
+
+            listed = client.get("/api/documents", headers=headers)
+            assert listed.status_code == 200
+            assert [row["id"] for row in listed.json()] == [document_id]
+
+            detail = client.get(f"/api/documents/{document_id}", headers=headers)
+            assert detail.status_code == 200
+            assert detail.json()["title"] == "Fallback note"
+            assert detail.json()["pages"][0]["text"].startswith("Hello.")
+
+            renamed = client.patch(
+                f"/api/documents/{document_id}",
+                json={"title": "Renamed offline"},
+                headers=headers,
+            )
+            assert renamed.status_code == 200
+            assert renamed.json()["title"] == "Renamed offline"
+
+            slash_renamed = client.patch(
+                f"/api/documents/{document_id}/",
+                json={"title": "Renamed with slash"},
+                headers=headers,
+            )
+            assert slash_renamed.status_code == 200
+            assert slash_renamed.json()["title"] == "Renamed with slash"
+
+            progress = client.put(
+                f"/api/documents/{document_id}/progress",
+                json={"current_page": 1},
+                headers=headers,
+            )
+            assert progress.status_code == 200
+
+            service.add_chat_message(
+                document_id,
+                role="user",
+                content="What is this?",
+                identity=Identity(guest_id=GUEST_A),
+            )
+            chats = client.get(f"/api/documents/{document_id}/chats", headers=headers)
+            assert chats.status_code == 200
+            assert chats.json()[0]["content"] == "What is this?"
+
+            deleted = client.delete(
+                f"/api/documents/{document_id}", headers=headers
+            )
+            assert deleted.status_code == 200
+            assert deleted.json() == {"deleted": True, "id": document_id}
+
+            assert (
+                client.get(f"/api/documents/{document_id}", headers=headers).status_code
+                == 404
+            )
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
+            memory.get_memory_service.cache_clear()
+
     def test_rename_validates_title(
         self, client: TestClient, service: MemoryService
     ) -> None:
@@ -831,8 +918,16 @@ class TestDocumentEndpoints:
         assert listed.json()[0]["title"] == "Guest work"
 
     def test_text_endpoint_creates_document(
-        self, client: TestClient
+        self, client: TestClient, monkeypatch: pytest.MonkeyPatch
     ) -> None:
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        monkeypatch.setattr(
+            documents_router, "get_memory_service", lambda: MemoryService()
+        )
         response = client.post(
             "/api/documents/text",
             json={"title": "Pasted note", "text": "Hello world.\n\nSecond paragraph."},
@@ -843,8 +938,10 @@ class TestDocumentEndpoints:
         assert body["title"] == "Pasted note"
         assert body["word_count"] == 4
         assert body["char_count"] > 0
-        assert body["document_id"] is None
-        assert body["persisted"] is False
+        # Without a configured Supabase client the unified storage layer keeps
+        # the document in its in-memory store, so creation still succeeds.
+        assert body["document_id"]
+        assert body["persisted"] is True
 
     def test_text_endpoint_rejects_blank_text(self, client: TestClient) -> None:
         response = client.post(

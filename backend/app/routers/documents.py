@@ -49,11 +49,6 @@ MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
 IdentityDep = Annotated[Identity, Depends(get_identity)]
 
 
-def _persistence_enabled() -> bool:
-    settings = get_settings()
-    return bool(settings.supabase_url and settings.supabase_key)
-
-
 def _persist_document(
     document: ParsedDocument,
     *,
@@ -61,9 +56,11 @@ def _persist_document(
     source_url: str | None = None,
     identity: Identity | None = None,
 ) -> str | None:
-    """Best-effort persistence: parsing still succeeds if memory is offline."""
-    if not _persistence_enabled():
-        return None
+    """Persist through the unified layer: Supabase first, in-memory fallback.
+
+    Parsing still succeeds if the storage layer rejects the document, so a
+    malformed row never turns an upload into a server error.
+    """
     try:
         return get_memory_service().ingest_document(
             document,
@@ -74,14 +71,6 @@ def _persist_document(
     except MemoryError as exc:
         logger.warning("Document persistence failed: %s", exc)
         return None
-
-
-def _memory_unavailable(exc: MemoryError) -> HTTPException:
-    logger.warning("Memory operation failed: %s", exc)
-    return HTTPException(
-        status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-        detail="The document memory service is unavailable.",
-    )
 
 
 @router.post(
@@ -203,10 +192,7 @@ def ingest_url(payload: UrlRequest, identity: IdentityDep) -> ArticleResponse:
     summary="List stored documents",
 )
 def list_documents(service: MemoryDep, identity: IdentityDep) -> list[DocumentSummary]:
-    try:
-        documents = service.list_documents(identity)
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
+    documents = service.list_documents(identity)
     return [DocumentSummary.model_validate(row) for row in documents]
 
 
@@ -218,13 +204,10 @@ def list_documents(service: MemoryDep, identity: IdentityDep) -> list[DocumentSu
 def claim_documents(service: MemoryDep, identity: IdentityDep) -> ClaimResponse:
     if not identity.user_id or not identity.guest_id:
         return ClaimResponse(claimed=0)
-    try:
-        claimed = service.claim_guest_documents(
-            guest_id=identity.guest_id,
-            user_id=identity.user_id,
-        )
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
+    claimed = service.claim_guest_documents(
+        guest_id=identity.guest_id,
+        user_id=identity.user_id,
+    )
     return ClaimResponse(claimed=claimed)
 
 
@@ -238,10 +221,7 @@ def get_document(
     service: MemoryDep,
     identity: IdentityDep,
 ) -> DocumentDetail:
-    try:
-        result = service.get_document(document_id, identity, touch=True)
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
+    result = service.get_document(document_id, identity, touch=True)
 
     if result is None:
         raise HTTPException(
@@ -271,6 +251,11 @@ def get_document(
     response_model=DocumentSummary,
     summary="Rename a document",
 )
+@router.patch(
+    "/{document_id}/",
+    response_model=DocumentSummary,
+    include_in_schema=False,
+)
 def rename_document(
     document_id: str,
     payload: RenameRequest,
@@ -284,8 +269,6 @@ def rename_document(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
     return DocumentSummary.model_validate(document)
 
 
@@ -346,8 +329,6 @@ def delete_document(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
     return DeleteResponse(deleted=True, id=clean_id)
 
 
@@ -397,8 +378,6 @@ def update_progress(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
 
     return ProgressOut.model_validate(progress)
 
@@ -420,7 +399,5 @@ def list_chats(
             status_code=status.HTTP_404_NOT_FOUND,
             detail=str(exc),
         ) from exc
-    except MemoryError as exc:
-        raise _memory_unavailable(exc) from exc
 
     return [ChatMessage.model_validate(row) for row in messages]

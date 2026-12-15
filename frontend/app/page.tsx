@@ -89,16 +89,38 @@ export default function LibraryPage() {
           "This document is missing its storage id. Refresh the library and try again.",
         );
       }
-      await renameDocument(documentId, title);
+
+      let remoteMissing = false;
+      try {
+        await renameDocument(documentId, title);
+      } catch (cause) {
+        // A legacy item that only lives in this browser's cache survives a
+        // server restart but has no server row. Renaming it should still work
+        // locally instead of blocking the user with an error banner.
+        if (cause instanceof ApiError && cause.status === 404) {
+          remoteMissing = true;
+        } else {
+          throw cause;
+        }
+      }
+
       updateCachedDocument(documentId, { title });
       setDocuments((current) =>
         current.map((document) =>
           document.id === documentId ? { ...document, title } : document,
         ),
       );
-      setNotice(`Renamed to “${title}”.`);
+      setNotice(
+        remoteMissing
+          ? `Renamed on this device to “${title}”.`
+          : `Renamed to “${title}”.`,
+      );
       setError(null);
-      void refresh();
+      // Re-reading the server list would drop a cache-only item, so only
+      // revalidate when the rename actually landed on the server.
+      if (!remoteMissing) {
+        void refresh();
+      }
     },
     [refresh],
   );

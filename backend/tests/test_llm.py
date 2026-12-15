@@ -434,7 +434,10 @@ class TestChatEndpoint:
 
         assert response.status_code == 404
 
-    def test_chat_endpoint_503_when_memory_fails(self, client_factory) -> None:
+    def test_chat_endpoint_still_answers_when_search_fails(
+        self, client_factory
+    ) -> None:
+        """Vector search is optional: a memory hiccup must not return 503."""
         client = client_factory(
             FakeMemory(search_error=memory.MemoryError("supabase down")),
             FakeLLM("answer"),
@@ -442,7 +445,8 @@ class TestChatEndpoint:
 
         response = client.post("/api/documents/doc-1/chat", json={"message": "Hello?"})
 
-        assert response.status_code == 503
+        assert response.status_code == 200
+        assert response.json()["answer"] == "answer"
 
     def test_chat_endpoint_502_when_llm_fails(self, client_factory) -> None:
         client = client_factory(
