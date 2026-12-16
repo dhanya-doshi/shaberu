@@ -124,6 +124,30 @@ export interface VoiceProfile {
   used_fallback: boolean;
 }
 
+export interface WordBoundary {
+  text: string;
+  /** Word start in milliseconds from the beginning of the audio clip. */
+  offset_ms: number;
+  duration_ms: number;
+}
+
+export interface TimedSpeechResponse {
+  audio_base64: string;
+  audio_format: string;
+  voice: string;
+  rate: string;
+  pitch: string;
+  cache_hit: boolean;
+  duration_ms: number;
+  word_boundaries: WordBoundary[];
+}
+
+export interface TimedSpeech {
+  blob: Blob;
+  wordBoundaries: WordBoundary[];
+  durationMs: number | null;
+}
+
 export interface Passage {
   page_number: number;
   chunk_text: string;

@@ -13,6 +13,7 @@ import {
   XIcon,
 } from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
+import { SleepTimerButton } from "@/components/sleep-timer-control";
 import { SpeedPopover } from "@/components/speed-control";
 import { formatPlaybackPosition } from "@/lib/playback";
 
@@ -160,6 +161,8 @@ export function MiniPlayer() {
                 {player.rate.toFixed(1)}x
               </span>
             </button>
+
+            <SleepTimerButton className="shrink-0" />
 
             <button
               type="button"

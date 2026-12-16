@@ -15,6 +15,7 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import logging
+import math
 import re
 import tempfile
 import uuid
@@ -427,6 +428,178 @@ async def stream_speech(
             yield chunk["data"]
 
 
+TICKS_PER_MILLISECOND = 10_000
+DEFAULT_MS_PER_CHAR = 60
+MIN_ESTIMATED_SPEECH_MS = 240
+WORD_TOKEN_RE = re.compile(r"\S+")
+
+
+@dataclass(frozen=True)
+class WordTiming:
+    """A single spoken word and its position in the synthesized audio."""
+
+    text: str
+    offset_ms: int
+    duration_ms: int
+
+    def as_dict(self) -> dict[str, Any]:
+        return {
+            "text": self.text,
+            "offset_ms": self.offset_ms,
+            "duration_ms": self.duration_ms,
+        }
+
+
+@dataclass(frozen=True)
+class TimedSpeech:
+    """Synthesized MP3 audio plus word-level timing metadata."""
+
+    audio: bytes
+    voice: str
+    rate: str
+    pitch: str
+    cache_hit: bool
+    duration_ms: int
+    word_boundaries: list[WordTiming]
+
+
+def split_word_tokens(text: str) -> list[str]:
+    """Split text into whitespace-delimited words, mirroring the reader UI."""
+    return WORD_TOKEN_RE.findall(text or "")
+
+
+def fallback_word_boundaries(
+    text: str,
+    duration_seconds: float | None = None,
+) -> list[WordTiming]:
+    """Estimate word timings proportionally to each word's character length.
+
+    Used when edge-tts does not emit ``WordBoundary`` events (for example on a
+    cache hit where only the MP3 bytes are stored) or when the events cannot be
+    aligned with the visible words.
+    """
+    tokens = split_word_tokens(text)
+    if not tokens:
+        return []
+
+    if (
+        duration_seconds is not None
+        and math.isfinite(duration_seconds)
+        and duration_seconds > 0
+    ):
+        total_ms = max(round(duration_seconds * 1000), len(tokens))
+    else:
+        estimated = len(" ".join(tokens)) * DEFAULT_MS_PER_CHAR
+        total_ms = max(estimated, MIN_ESTIMATED_SPEECH_MS, len(tokens))
+
+    weights = [max(len(token), 1) for token in tokens]
+    total_weight = sum(weights)
+    boundaries: list[WordTiming] = []
+    elapsed = 0.0
+    for token, weight in zip(tokens, weights, strict=True):
+        start_ms = round(elapsed / total_weight * total_ms)
+        elapsed += weight
+        end_ms = round(elapsed / total_weight * total_ms)
+        boundaries.append(
+            WordTiming(
+                text=token,
+                offset_ms=start_ms,
+                duration_ms=max(end_ms - start_ms, 1),
+            )
+        )
+    return boundaries
+
+
+def _boundaries_total_ms(boundaries: list[WordTiming]) -> int:
+    if not boundaries:
+        return 0
+    return max(boundary.offset_ms + boundary.duration_ms for boundary in boundaries)
+
+
+def normalize_word_boundaries(
+    text: str,
+    events: list[dict[str, Any]],
+    duration_seconds: float | None = None,
+) -> list[WordTiming]:
+    """Convert raw edge-tts ``WordBoundary`` chunks into millisecond timings.
+
+    Falls back to character-proportional timing whenever the events are absent,
+    lack timing data, or do not line up one-to-one with the visible words.
+    """
+    tokens = split_word_tokens(text)
+    parsed: list[WordTiming] = []
+    for event in events or []:
+        raw_text = str(event.get("text") or "").strip()
+        if not raw_text:
+            continue
+        offset_ticks = float(
+            event.get("offset_ticks", event.get("offset", 0)) or 0
+        )
+        duration_ticks = float(
+            event.get("duration_ticks", event.get("duration", 0)) or 0
+        )
+        parsed.append(
+            WordTiming(
+                text=raw_text,
+                offset_ms=max(round(offset_ticks / TICKS_PER_MILLISECOND), 0),
+                duration_ms=max(
+                    round(duration_ticks / TICKS_PER_MILLISECOND), 1
+                ),
+            )
+        )
+
+    has_timing = any(
+        boundary.offset_ms > 0 or boundary.duration_ms > 1 for boundary in parsed
+    )
+    if tokens and len(parsed) == len(tokens) and has_timing:
+        return parsed
+    return fallback_word_boundaries(text, duration_seconds)
+
+
+def _safe_audio_duration(audio: bytes) -> float | None:
+    if not audio:
+        return None
+    try:
+        return audio_duration(audio)
+    except Exception:  # noqa: BLE001 - malformed/offline fixtures use fallback
+        return None
+
+
+async def collect_timed_speech(
+    text: str,
+    voice: str,
+    rate: str,
+    pitch: str,
+) -> tuple[bytes, list[dict[str, Any]]]:
+    """Collect audio bytes and raw WordBoundary events from edge-tts."""
+    audio = bytearray()
+    events: list[dict[str, Any]] = []
+    kwargs: dict[str, Any] = {
+        "text": text,
+        "voice": voice,
+        "rate": rate,
+        "pitch": pitch,
+    }
+    try:
+        communicate = edge_tts.Communicate(**kwargs, boundary="WordBoundary")
+    except TypeError:
+        # Older/fake Communicate implementations may not accept ``boundary``.
+        communicate = edge_tts.Communicate(**kwargs)
+    async for chunk in communicate.stream():
+        chunk_type = chunk.get("type")
+        if chunk_type == "audio" and chunk.get("data"):
+            audio.extend(chunk["data"])
+        elif chunk_type == "WordBoundary":
+            events.append(
+                {
+                    "text": chunk.get("text", ""),
+                    "offset_ticks": chunk.get("offset", 0),
+                    "duration_ticks": chunk.get("duration", 0),
+                }
+            )
+    return bytes(audio), events
+
+
 async def _collect_edge_audio(
     text: str,
     voice: str,
@@ -617,6 +790,56 @@ class SpeechService:
         # Only reached when the client consumes the full stream.
         if audio:
             await self._cache_put(plan.key, bytes(audio))
+
+    async def synthesize_timed(
+        self,
+        text: str,
+        voice_id: str,
+        rate: str | None = None,
+        pitch: str | None = None,
+    ) -> TimedSpeech:
+        """Return complete MP3 audio together with word-by-word timings."""
+        plan = await self.prepare(text, voice_id, rate, pitch)
+        if plan.cached_audio is not None:
+            duration = _safe_audio_duration(plan.cached_audio)
+            boundaries = fallback_word_boundaries(plan.text, duration)
+            return TimedSpeech(
+                audio=plan.cached_audio,
+                voice=plan.voice,
+                rate=plan.rate,
+                pitch=plan.pitch,
+                cache_hit=True,
+                duration_ms=(
+                    round(duration * 1000)
+                    if duration
+                    else _boundaries_total_ms(boundaries)
+                ),
+                word_boundaries=boundaries,
+            )
+
+        audio, events = await collect_timed_speech(
+            plan.text,
+            plan.voice,
+            plan.rate,
+            plan.pitch,
+        )
+        duration = _safe_audio_duration(audio)
+        boundaries = normalize_word_boundaries(plan.text, events, duration)
+        if audio:
+            await self._cache_put(plan.key, audio)
+        return TimedSpeech(
+            audio=audio,
+            voice=plan.voice,
+            rate=plan.rate,
+            pitch=plan.pitch,
+            cache_hit=False,
+            duration_ms=(
+                round(duration * 1000)
+                if duration
+                else _boundaries_total_ms(boundaries)
+            ),
+            word_boundaries=boundaries,
+        )
 
     async def _cache_get(self, key: str) -> bytes | None:
         try:

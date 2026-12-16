@@ -10,7 +10,7 @@ import {
   type ReactNode,
 } from "react";
 
-import { synthesizeSpeech, updateProgress } from "@/lib/api";
+import { synthesizeSpeechTimed, updateProgress } from "@/lib/api";
 import {
   applyPlaybackSpeed,
   buildPlaybackQueue,
@@ -23,6 +23,21 @@ import {
   type PlaybackPageSentences,
   type PlaybackQueueItem,
 } from "@/lib/playback";
+import {
+  isSleepTimerOptionId,
+  remainingSleepMs,
+  sleepTimerDurationMs,
+  sleepTimerEndsAt as computeSleepTimerEndsAt,
+  SLEEP_FADE_MS,
+  type SleepTimerOptionId,
+} from "@/lib/sleep-timer";
+import type { TimedSpeech, WordBoundary } from "@/lib/types";
+import {
+  findActiveWordIndex,
+  normalizeWordBoundaries,
+  resolveWordStartMs,
+  splitWordTokens,
+} from "@/lib/words";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
 
 export const DEFAULT_VOICE_ID = "us-aria";
@@ -47,6 +62,8 @@ export interface PlaybackTrack {
   startPage: number;
   /** 0-based index inside ``startPage``. */
   startSentence?: number;
+  /** Optional word inside ``startSentence`` to begin playback from. */
+  startWordIndex?: number;
   /** Overrides the provider voice for this track. */
   voiceId?: string;
   /** Optional per-sentence voice resolver (auto language detection). */
@@ -84,6 +101,14 @@ export interface PlaybackApi {
   /** True when previous/next sentence can navigate a live queue. */
   hasQueue: boolean;
   label: string | null;
+  /** 0-based word index inside the active spoken sentence (-1 when idle). */
+  activeWordIndex: number;
+  /** Active sleep-timer preset (or ``"off"``). */
+  sleepTimerOption: SleepTimerOptionId;
+  /** Remaining milliseconds for minute presets (null for off/end-of-page). */
+  sleepTimerRemainingMs: number | null;
+  setSleepTimer: (option: SleepTimerOptionId) => void;
+  clearSleepTimer: () => void;
   setRate: (rate: number) => void;
   setVoiceId: (voiceId: string) => void;
   playTrack: (
@@ -152,12 +177,17 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const indexRef = useRef(0);
   const sessionRef = useRef(0);
   const pendingResolveRef = useRef<(() => void) | null>(null);
-  const synthesisCacheRef = useRef(new Map<string, Promise<Blob>>());
+  const synthesisCacheRef = useRef(new Map<string, Promise<TimedSpeech>>());
   const activeDocumentRef = useRef<PlaybackDocument | null>(null);
   const positionRef = useRef({ page: 1, sentence: 0 });
   const lastSyncRef = useRef<{ page: number; sentence: number; at: number } | null>(
     null,
   );
+  const audioBoundariesRef = useRef(new WeakMap<HTMLAudioElement, WordBoundary[]>());
+  const audioSentenceRef = useRef(new WeakMap<HTMLAudioElement, string>());
+  const activeWordIndexRef = useRef(-1);
+  const sleepTimerOptionRef = useRef<SleepTimerOptionId>("off");
+  const sleepTimerAnchorPageRef = useRef(1);
 
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -172,6 +202,13 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   );
   const [hasQueue, setHasQueue] = useState(false);
   const [label, setLabel] = useState<string | null>(null);
+  const [activeWordIndex, setActiveWordIndexState] = useState(-1);
+  const [sleepTimerOption, setSleepTimerOption] =
+    useState<SleepTimerOptionId>("off");
+  const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
+  const [sleepTimerRemainingMs, setSleepTimerRemainingMs] = useState<
+    number | null
+  >(null);
 
   /** Write the position locally on every change; sync remotely when it moves. */
   const syncPosition = useCallback(
@@ -215,6 +252,45 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     [syncPosition],
   );
 
+  const boundariesForAudio = useCallback(
+    (audio: HTMLAudioElement): WordBoundary[] => {
+      const text = audioSentenceRef.current.get(audio) ?? "";
+      const tokens = splitWordTokens(text);
+      const existing = audioBoundariesRef.current.get(audio);
+      if (existing && existing.length === tokens.length && tokens.length > 0) {
+        return existing;
+      }
+      const durationMs =
+        Number.isFinite(audio.duration) && audio.duration > 0
+          ? audio.duration * 1000
+          : undefined;
+      const normalized = normalizeWordBoundaries(text, existing, durationMs);
+      if (normalized.length > 0) {
+        audioBoundariesRef.current.set(audio, normalized);
+      }
+      return normalized;
+    },
+    [],
+  );
+
+  const updateActiveWord = useCallback(() => {
+    const audio = audioRef.current;
+    if (!audio || !queueModeRef.current) return;
+    const boundaries = boundariesForAudio(audio);
+    const next = findActiveWordIndex(boundaries, audio.currentTime * 1000);
+    if (next !== activeWordIndexRef.current) {
+      activeWordIndexRef.current = next;
+      setActiveWordIndexState(next);
+    }
+  }, [boundariesForAudio]);
+
+  const resetActiveWord = useCallback(() => {
+    if (activeWordIndexRef.current !== -1) {
+      activeWordIndexRef.current = -1;
+      setActiveWordIndexState(-1);
+    }
+  }, []);
+
   const applyPosition = useCallback(
     (index: number, item: PlaybackQueueItem) => {
       indexRef.current = index;
@@ -223,6 +299,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       // currentPage to N+1 and resets currentSentenceIndex to 0 automatically.
       setCurrentPage(item.page);
       setCurrentSentenceIndex(item.sentence);
+      activeWordIndexRef.current = -1;
+      setActiveWordIndexState(-1);
       if (labelPrefixRef.current) {
         setLabel(
           `${labelPrefixRef.current} — ${formatPlaybackPosition(
@@ -250,13 +328,13 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const synthSentence = useCallback(
-    (text: string, voice: string): Promise<Blob> => {
+    (text: string, voice: string): Promise<TimedSpeech> => {
       const store = synthesisCacheRef.current;
       const key = `${voice}\u0000${text}`;
       const existing = store.get(key);
       if (existing) return existing;
 
-      const promise = synthesizeSpeech(text, voice);
+      const promise = synthesizeSpeechTimed(text, voice);
       store.set(key, promise);
       promise.catch(() => {
         if (store.get(key) === promise) store.delete(key);
@@ -354,6 +432,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       }
     });
     audio.addEventListener("timeupdate", () => {
+      if (audio === audioRef.current) updateActiveWord();
       if (queueModeRef.current || audio !== audioRef.current) return;
       const sentences = sentencesRef.current;
       if (sentences.length && Number.isFinite(audio.duration) && audio.duration > 0) {
@@ -393,7 +472,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         }
       }
     });
-  }, [remember]);
+  }, [remember, updateActiveWord]);
 
   const createAudio = useCallback((): HTMLAudioElement => {
     const audio = new Audio();
@@ -419,17 +498,26 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       item: PlaybackQueueItem,
       voice: string,
       token: number,
-    ): Promise<boolean> => {
-      const blob = await synthSentence(item.text, voice);
-      if (token !== sessionRef.current) return false;
+    ): Promise<WordBoundary[] | null> => {
+      const timed = await synthSentence(item.text, voice);
+      if (token !== sessionRef.current) return null;
 
-      const url = URL.createObjectURL(blob);
+      const url = URL.createObjectURL(timed.blob);
       const isActive = audio === audioRef.current;
       const previous = isActive ? activeUrlRef.current : spareUrlRef.current;
       if (isActive) activeUrlRef.current = url;
       else spareUrlRef.current = url;
 
+      const boundaries = normalizeWordBoundaries(
+        item.text,
+        timed.wordBoundaries,
+        timed.durationMs,
+      );
+      audioSentenceRef.current.set(audio, item.text);
+      audioBoundariesRef.current.set(audio, boundaries);
+
       audio.src = url;
+      audio.volume = 1;
       try {
         audio.currentTime = 0;
       } catch {
@@ -437,10 +525,132 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       }
       applyPlaybackSpeed(audio, speedRef.current);
       if (previous) URL.revokeObjectURL(previous);
-      return true;
+      return boundaries;
     },
     [synthSentence],
   );
+
+  const seekAudioToWord = useCallback(
+    async (
+      audio: HTMLAudioElement,
+      boundaries: WordBoundary[],
+      text: string,
+      wordIndex: number,
+    ): Promise<void> => {
+      if (!Number.isFinite(wordIndex) || wordIndex <= 0) return;
+      const apply = () => {
+        const durationMs =
+          Number.isFinite(audio.duration) && audio.duration > 0
+            ? audio.duration * 1000
+            : undefined;
+        const targetMs = resolveWordStartMs(
+          boundaries,
+          wordIndex,
+          text,
+          durationMs,
+        );
+        if (targetMs <= 0) return;
+        try {
+          audio.currentTime = targetMs / 1000;
+        } catch {
+          // Ignore browsers that reject seeking before metadata is ready.
+        }
+      };
+      if (audio.readyState >= 1) {
+        apply();
+        return;
+      }
+      await new Promise<void>((resolve) => {
+        let settled = false;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          window.clearTimeout(timer);
+          audio.removeEventListener("loadedmetadata", finish);
+          audio.removeEventListener("error", finish);
+          apply();
+          resolve();
+        };
+        const timer = window.setTimeout(finish, 4000);
+        audio.addEventListener("loadedmetadata", finish);
+        audio.addEventListener("error", finish);
+      });
+    },
+    [],
+  );
+
+  const clearSleepTimerState = useCallback(() => {
+    sleepTimerOptionRef.current = "off";
+    setSleepTimerOption("off");
+    setSleepTimerEndsAt(null);
+    setSleepTimerRemainingMs(null);
+  }, []);
+
+  const fadeOutAndPause = useCallback((audio: HTMLAudioElement) => {
+    if (audio.paused) return;
+    const initial = Number.isFinite(audio.volume) ? audio.volume : 1;
+    const startedAt = Date.now();
+    const timer = window.setInterval(() => {
+      if (audio.paused) {
+        window.clearInterval(timer);
+        audio.volume = initial > 0 ? initial : 1;
+        return;
+      }
+      const progress = Math.min((Date.now() - startedAt) / SLEEP_FADE_MS, 1);
+      audio.volume = Math.max(0, Math.min(1, initial * (1 - progress)));
+      if (progress >= 1) {
+        window.clearInterval(timer);
+        audio.pause();
+        audio.volume = initial > 0 ? initial : 1;
+      }
+    }, 50);
+  }, []);
+
+  const expireSleepTimer = useCallback(() => {
+    const audio = audioRef.current;
+    clearSleepTimerState();
+    if (audio && !audio.paused) {
+      fadeOutAndPause(audio);
+    }
+  }, [clearSleepTimerState, fadeOutAndPause]);
+
+  const setSleepTimer = useCallback(
+    (option: SleepTimerOptionId) => {
+      if (!isSleepTimerOptionId(option) || option === "off") {
+        clearSleepTimerState();
+        return;
+      }
+      sleepTimerOptionRef.current = option;
+      setSleepTimerOption(option);
+      if (option === "end-of-page") {
+        sleepTimerAnchorPageRef.current = positionRef.current.page;
+        setSleepTimerEndsAt(null);
+        setSleepTimerRemainingMs(null);
+        return;
+      }
+      const duration = sleepTimerDurationMs(option);
+      setSleepTimerEndsAt(computeSleepTimerEndsAt(option, Date.now()));
+      setSleepTimerRemainingMs(duration);
+    },
+    [clearSleepTimerState],
+  );
+
+  // Tick the live countdown and smoothly pause when a minute preset expires.
+  useEffect(() => {
+    if (sleepTimerEndsAt === null || sleepTimerOption === "end-of-page") {
+      return;
+    }
+    const tick = () => {
+      const remaining = remainingSleepMs(sleepTimerEndsAt, Date.now());
+      setSleepTimerRemainingMs(remaining);
+      if (remaining !== null && remaining <= 0) {
+        expireSleepTimer();
+      }
+    };
+    tick();
+    const timer = window.setInterval(tick, 500);
+    return () => window.clearInterval(timer);
+  }, [expireSleepTimer, sleepTimerEndsAt, sleepTimerOption]);
 
   const runQueue = useCallback(
     async (
@@ -449,9 +659,11 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       token: number,
       startIndex: number,
       autoplay: boolean,
+      startWordIndex?: number,
     ) => {
       let active = getAudio();
       let spare = getSpare();
+      let shouldAutoplay = autoplay;
       queueModeRef.current = true;
       activePrimedIndexRef.current = -1;
       setHasQueue(true);
@@ -467,23 +679,55 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         while (cursor < items.length) {
           if (token !== sessionRef.current) return;
           const item = items[cursor];
+
+          if (
+            sleepTimerOptionRef.current === "end-of-page" &&
+            cursor > startIndex &&
+            item.page !== sleepTimerAnchorPageRef.current
+          ) {
+            // Pause at the page/chapter boundary: prime the first sentence of
+            // the next page so pressing Play resumes right there.
+            shouldAutoplay = false;
+            clearSleepTimerState();
+          }
+
           applyPosition(cursor, item);
 
+          let boundaries: WordBoundary[] | null = null;
           if (activePrimedIndexRef.current !== cursor) {
             setLoading(true);
-            const primed = await primeAudio(active, item, voices[cursor], token);
-            if (!primed) return;
+            boundaries = await primeAudio(active, item, voices[cursor], token);
+            if (!boundaries) return;
             activePrimedIndexRef.current = cursor;
+          } else {
+            boundaries = boundariesForAudio(active);
+          }
+
+          if (
+            cursor === startIndex &&
+            typeof startWordIndex === "number" &&
+            startWordIndex > 0
+          ) {
+            await seekAudioToWord(
+              active,
+              boundaries,
+              item.text,
+              startWordIndex,
+            );
+            if (token !== sessionRef.current) return;
           }
 
           applyPlaybackSpeed(active, speedRef.current);
           setLoading(false);
-          if (!autoplay) {
+          if (!shouldAutoplay) {
             // Stay paused on this exact sentence; once Play is pressed the
             // queue loop continues so later sentences still auto-advance.
             await waitForPlay(active);
             if (token !== sessionRef.current) return;
             if (active.paused) return;
+            // Resume auto-advancing for the rest of the queue so pressing Play
+            // does not require a tap on every following sentence.
+            shouldAutoplay = true;
           }
 
           try {
@@ -511,11 +755,11 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
           const prebuffered =
             prebufferPromise === null
-              ? false
-              : await prebufferPromise.catch(() => false);
+              ? null
+              : await prebufferPromise.catch(() => null);
           if (nextIndex >= items.length) break;
 
-          if (prebuffered) {
+          if (prebuffered !== null) {
             // Promote the pre-buffered element: the next sentence starts with
             // the same speed and no synthesis gap.
             audioRef.current = spare;
@@ -537,6 +781,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           playingRef.current = false;
           setPlaying(false);
           setLoading(false);
+          resetActiveWord();
+          clearSleepTimerState();
           remember(positionRef.current.page, positionRef.current.sentence, {
             immediate: true,
           });
@@ -548,7 +794,20 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         }
       }
     },
-    [applyPosition, getAudio, getSpare, prefetchFrom, primeAudio, remember, waitForEnd, waitForPlay],
+    [
+      applyPosition,
+      boundariesForAudio,
+      clearSleepTimerState,
+      getAudio,
+      getSpare,
+      prefetchFrom,
+      primeAudio,
+      remember,
+      resetActiveWord,
+      seekAudioToWord,
+      waitForEnd,
+      waitForPlay,
+    ],
   );
 
   const setRate = useCallback((value: number) => {
@@ -608,13 +867,23 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         )}`,
       );
       lastSyncRef.current = null;
+      if (sleepTimerOptionRef.current === "end-of-page") {
+        sleepTimerAnchorPageRef.current = items[0].page;
+      }
       applyMediaSession({
         title: track.document.title,
         docTitle: track.document.title,
       });
       setLoading(true);
 
-      await runQueue(items, voices, token, 0, options?.autoplay ?? true);
+      await runQueue(
+        items,
+        voices,
+        token,
+        0,
+        options?.autoplay ?? true,
+        track.startWordIndex,
+      );
     },
     [applyMediaSession, cancelPending, runQueue],
   );
@@ -686,6 +955,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       indexRef.current = startSentence;
       setSentenceIndex(sentences.length ? startSentence : -1);
       setLabel(options?.meta?.title ?? null);
+      activeWordIndexRef.current = -1;
+      setActiveWordIndexState(-1);
       applyMediaSession(options?.meta);
 
       await audio.play();
@@ -716,6 +987,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const resume = useCallback(() => {
     const audio = getAudio();
     if (!audio.src) return;
+    audio.volume = 1;
     applyPlaybackSpeed(audio, speedRef.current);
     void audio.play().catch(() => {
       setPlaying(false);
@@ -847,6 +1119,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     setCurrentSentenceIndex(0);
     setLabel(null);
     labelPrefixRef.current = null;
+    activeWordIndexRef.current = -1;
+    setActiveWordIndexState(-1);
+    clearSleepTimerState();
 
     function syncPositionDocument(documentId: string) {
       syncPosition(
@@ -856,7 +1131,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         { immediate: true },
       );
     }
-  }, [cancelPending, syncPosition]);
+  }, [cancelPending, clearSleepTimerState, syncPosition]);
 
   const reportPosition = useCallback(
     (documentId: string, page: number, sentence: number) => {
@@ -871,6 +1146,18 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     },
     [syncPosition],
   );
+
+  // Track the spoken word on every animation frame while audio is playing.
+  useEffect(() => {
+    if (!playing) return;
+    let frame = 0;
+    const tick = () => {
+      updateActiveWord();
+      frame = window.requestAnimationFrame(tick);
+    };
+    frame = window.requestAnimationFrame(tick);
+    return () => window.cancelAnimationFrame(frame);
+  }, [playing, updateActiveWord]);
 
   // Load persisted speed/voice after hydration so SSR and client agree.
   useEffect(() => {
@@ -975,6 +1262,11 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     activeDocument,
     hasQueue,
     label,
+    activeWordIndex,
+    sleepTimerOption,
+    sleepTimerRemainingMs,
+    setSleepTimer,
+    clearSleepTimer: clearSleepTimerState,
     setRate,
     setVoiceId,
     playTrack,

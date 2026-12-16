@@ -279,3 +279,27 @@ export function PencilIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function PaletteIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M12 3a9 9 0 1 0 0 18h1.6a1.9 1.9 0 0 0 1.3-3.3 1.4 1.4 0 0 1 1-2.4H18a3 3 0 0 0 3-3A9.2 9.2 0 0 0 12 3Z" />
+      <circle cx="7.6" cy="11.2" r=".9" fill="currentColor" stroke="none" />
+      <circle cx="10.4" cy="7.6" r=".9" fill="currentColor" stroke="none" />
+      <circle cx="14.7" cy="7.9" r=".9" fill="currentColor" stroke="none" />
+      <circle cx="17" cy="11.2" r=".9" fill="currentColor" stroke="none" />
+    </svg>
+  );
+}
+
+export function TimerIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <circle cx="12" cy="13" r="7.5" />
+      <path d="M12 9v4l2.6 2" />
+      <path d="M9.5 3h5" />
+      <path d="M12 3v2" />
+      <path d="m18.4 5.6 1.2-1.2" />
+    </svg>
+  );
+}

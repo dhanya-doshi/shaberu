@@ -189,7 +189,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
         role="dialog"
         aria-modal="true"
         aria-labelledby="add-content-title"
-        className="relative flex max-h-[90vh] w-full max-w-2xl flex-col overflow-y-auto rounded-3xl border border-line bg-[#0a0a0a] p-6 shadow-2xl"
+        className="relative flex max-h-[90vh] w-full max-w-2xl flex-col overflow-y-auto rounded-3xl border border-line bg-black p-6 shadow-2xl"
       >
         <div className="flex items-start justify-between gap-4">
           <div>

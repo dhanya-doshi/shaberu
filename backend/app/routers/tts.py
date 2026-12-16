@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import logging
 from typing import Annotated
 
@@ -9,9 +10,11 @@ from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, s
 from fastapi.responses import StreamingResponse
 
 from app.schemas import (
+    TimedSpeechResponse,
     TTSRequest,
     VoiceCloneResponse,
     VoicePresetOut,
+    WordBoundaryOut,
 )
 from app.services import tts
 from app.services.memory import MemoryError
@@ -129,4 +132,49 @@ async def speak(payload: TTSRequest, service: SpeechServiceDep) -> StreamingResp
             "X-Rate": plan.rate,
             "X-Pitch": plan.pitch,
         },
+    )
+
+
+@router.post(
+    "/api/tts/speak/timed",
+    response_model=TimedSpeechResponse,
+    summary="Synthesize speech and return word-boundary timing metadata",
+    responses={
+        200: {"description": "Base64 MP3 audio plus word timings"},
+        422: {"description": "Invalid text, voice, rate, or pitch"},
+    },
+)
+async def speak_timed(
+    payload: TTSRequest,
+    service: SpeechServiceDep,
+) -> TimedSpeechResponse:
+    try:
+        result = await service.synthesize_timed(
+            payload.text,
+            payload.voice_id,
+            payload.rate,
+            payload.pitch,
+        )
+    except TTSError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    return TimedSpeechResponse(
+        audio_base64=base64.b64encode(result.audio).decode("ascii"),
+        audio_format=tts.AUDIO_FORMAT,
+        voice=result.voice,
+        rate=result.rate,
+        pitch=result.pitch,
+        cache_hit=result.cache_hit,
+        duration_ms=result.duration_ms,
+        word_boundaries=[
+            WordBoundaryOut(
+                text=boundary.text,
+                offset_ms=boundary.offset_ms,
+                duration_ms=boundary.duration_ms,
+            )
+            for boundary in result.word_boundaries
+        ],
     )

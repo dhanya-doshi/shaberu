@@ -253,6 +253,27 @@ class TTSRequest(BaseModel):
     )
 
 
+class WordBoundaryOut(BaseModel):
+    """A spoken word's offset and duration inside synthesized audio."""
+
+    text: str
+    offset_ms: int = Field(..., ge=0)
+    duration_ms: int = Field(..., ge=1)
+
+
+class TimedSpeechResponse(BaseModel):
+    """Complete MP3 audio plus word-level timing metadata (base64 encoded)."""
+
+    audio_base64: str
+    audio_format: str
+    voice: str
+    rate: str
+    pitch: str
+    cache_hit: bool
+    duration_ms: int = Field(..., ge=0)
+    word_boundaries: list[WordBoundaryOut]
+
+
 class VoicePresetOut(BaseModel):
     """A curated neural voice or instant persona."""
 
