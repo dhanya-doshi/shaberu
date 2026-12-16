@@ -12,6 +12,9 @@
   --shaberu-on-accent-rgb: 255 255 255;
   --reader-cursor: #3b82f6;
   --reader-cursor-soft: rgba(59, 130, 246, 0.28);
+  --shaberu-selection-bg: rgba(59, 130, 246, 0.32);
+  /* Keep runtime checks happy even if react-pdf's CSS chunk loads late. */
+  --react-pdf-text-layer: 1;
 }
 
 html[data-theme="warm"] {
@@ -22,6 +25,7 @@ html[data-theme="warm"] {
   --shaberu-accent-rgb: 168 78 11;
   --shaberu-accent-strong-rgb: 138 62 8;
   --shaberu-on-accent-rgb: 255 249 240;
+  --shaberu-selection-bg: rgba(217, 119, 6, 0.28);
 }
 
 html,
@@ -36,8 +40,12 @@ body {
 }
 
 ::selection {
-  background-color: rgb(var(--shaberu-accent-rgb));
-  color: rgb(var(--shaberu-on-accent-rgb));
+  background: rgba(59, 130, 246, 0.32);
+  color: inherit;
+}
+
+html[data-theme="warm"] ::selection {
+  background: rgba(217, 119, 6, 0.28);
 }
 
 body {
@@ -69,6 +77,8 @@ html[data-theme="warm"] .btn-primary {
 .reader-sentence {
   cursor: text;
   border-radius: 4px;
+  -webkit-user-select: text;
+  user-select: text;
   transition: background-color 120ms ease, color 120ms ease;
 }
 
@@ -80,29 +90,110 @@ html[data-theme="warm"] .btn-primary {
 
 .reader-word {
   cursor: pointer;
-  border-radius: 3px;
-  padding: 0 1px;
-  margin: 0 -1px;
-  transition: background-color 90ms ease, color 90ms ease;
+  border-radius: 4px;
+  padding: 0;
+  margin: 0;
+  -webkit-user-select: text;
+  user-select: text;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+  transition: background-color 90ms ease, color 90ms ease,
+    box-shadow 90ms ease;
 }
 
-.reader-word:hover,
+@media (hover: hover) {
+  .reader-word:hover {
+    background-color: rgb(var(--shaberu-ink-rgb) / 0.12);
+  }
+}
+
 .reader-word:focus-visible {
   background-color: rgb(var(--shaberu-ink-rgb) / 0.12);
   outline: none;
 }
 
+.reader-word:active {
+  background-color: rgb(var(--shaberu-ink-rgb) / 0.16);
+}
+
 .reader-word-active,
 .reader-word-active:hover,
-.reader-word-active:focus-visible {
+.reader-word-active:focus-visible,
+.reader-word-active:active {
   background-color: var(--reader-cursor);
   color: #ffffff;
-  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08);
+  border-radius: 6px;
+  box-shadow: 0 1px 6px var(--reader-cursor-soft),
+    0 0 0 1px rgb(0 0 0 / 0.08);
+}
+
+/* Saved highlights in Clean Text View: explicit, theme-safe colors. */
+.reader mark {
+  color: inherit !important;
+  border-radius: 3px;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.reader mark[data-highlight-color="yellow"] {
+  background-color: rgba(250, 204, 21, 0.46) !important;
+  box-shadow: inset 0 -2px 0 rgba(202, 138, 4, 0.95);
+}
+
+.reader mark[data-highlight-color="blue"] {
+  background-color: rgba(96, 165, 250, 0.46) !important;
+  box-shadow: inset 0 -2px 0 rgba(37, 99, 235, 0.95);
+}
+
+.reader mark[data-highlight-color="green"] {
+  background-color: rgba(74, 222, 128, 0.44) !important;
+  box-shadow: inset 0 -2px 0 rgba(22, 163, 74, 0.95);
+}
+
+.reader mark[data-highlight-color="pink"] {
+  background-color: rgba(244, 114, 182, 0.46) !important;
+  box-shadow: inset 0 -2px 0 rgba(219, 39, 119, 0.95);
+}
+
+.reader mark[data-highlight-color="purple"] {
+  background-color: rgba(167, 139, 250, 0.46) !important;
+  box-shadow: inset 0 -2px 0 rgba(124, 58, 237, 0.95);
+}
+
+.reader mark[data-search-match="true"] {
+  outline: 2px solid rgba(250, 204, 21, 0.9);
+  outline-offset: -1px;
+}
+
+.reader mark[data-search-match="true"]:not([data-highlight-color]) {
+  background-color: rgba(250, 204, 21, 0.46) !important;
+  box-shadow: inset 0 -2px 0 rgba(202, 138, 4, 0.95);
+}
+
+html[data-theme="warm"] .reader mark[data-highlight-color="yellow"] {
+  background-color: rgba(250, 204, 21, 0.5) !important;
+}
+
+html[data-theme="warm"] .reader mark[data-highlight-color="blue"] {
+  background-color: rgba(96, 165, 250, 0.5) !important;
+}
+
+html[data-theme="warm"] .reader mark[data-highlight-color="green"] {
+  background-color: rgba(74, 222, 128, 0.48) !important;
+}
+
+html[data-theme="warm"] .reader mark[data-highlight-color="pink"] {
+  background-color: rgba(244, 114, 182, 0.5) !important;
+}
+
+html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
+  background-color: rgba(167, 139, 250, 0.5) !important;
 }
 
 /* ---------------------------------------------------------------------
- * PDF theme filters: canvas filters tint the rendered page while the
- * HTML text layer and annotation overlays remain crisp on top.
+ * PDF theme filters: canvas filters tint only the rendered canvas. The
+ * HTML text layer and highlight overlay live in separate stacked layers so
+ * selection geometry stays crisp and highlight colors are never filtered.
  * ------------------------------------------------------------------- */
 .pdf-page-frame {
   background-color: #f8f8f8;
@@ -126,15 +217,118 @@ html[data-theme="warm"] .btn-primary {
     contrast(1.05);
 }
 
-.pdf-theme-black-blue [data-pdf-highlight],
-.pdf-theme-black-blue [data-pdf-saved-highlight],
-.pdf-theme-black-blue [data-pdf-search-highlight] {
-  mix-blend-mode: screen;
+/* Keep pdf.js's scale variables and transforms intact so selectable spans
+ * align exactly with the rendered canvas (including on mobile touch). */
+.pdf-page-frame .react-pdf__Page {
+  position: relative;
+  display: block;
+  width: fit-content;
 }
 
-.pdf-theme-black-blue .textLayer ::selection,
-.pdf-theme-warm .textLayer ::selection {
-  background-color: rgb(var(--shaberu-accent-rgb) / 0.45);
+.pdf-page-frame .react-pdf__Page__canvas {
+  display: block;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pdf-page-frame .textLayer {
+  position: absolute;
+  inset: 0;
+  overflow: clip;
+  line-height: 1;
+  text-align: initial;
+  text-size-adjust: none;
+  -webkit-text-size-adjust: none;
+  forced-color-adjust: none;
+  transform-origin: 0 0;
+  z-index: 0;
+  user-select: text;
+  -webkit-user-select: text;
+  --min-font-size: 1;
+  --text-scale-factor: calc(var(--total-scale-factor) * var(--min-font-size));
+  --min-font-size-inv: calc(1 / var(--min-font-size));
+}
+
+.pdf-page-frame .textLayer {
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.pdf-page-frame .textLayer :is(span, br) {
+  position: absolute;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  color: transparent;
+  white-space: pre;
+  cursor: text;
+  line-height: 1;
+  transform-origin: 0 0;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.pdf-page-frame .textLayer > :not(.markedContent),
+.pdf-page-frame .textLayer .markedContent span:not(.markedContent) {
+  z-index: 1;
+  --font-height: 0;
+  font-size: calc(var(--text-scale-factor) * var(--font-height));
+  --scale-x: 1;
+  --rotate: 0deg;
+  transform: rotate(var(--rotate)) scaleX(var(--scale-x))
+    scale(var(--min-font-size-inv));
+}
+
+.pdf-page-frame .textLayer .markedContent {
+  display: contents;
+}
+
+.pdf-page-frame .textLayer span[role="img"] {
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: default;
+}
+
+.pdf-page-frame .textLayer .endOfContent {
+  display: block;
+  position: absolute;
+  inset: 100% 0 0;
+  z-index: 0;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.pdf-page-frame .textLayer.selecting .endOfContent {
+  top: 0;
+}
+
+/* Selection colors match the active theme in both reader and PDF text. */
+.textLayer ::selection,
+.pdf-page-frame .textLayer ::selection {
+  background: rgba(59, 130, 246, 0.32) !important;
+  color: inherit;
+}
+
+html[data-theme="warm"] .textLayer ::selection,
+html[data-theme="warm"] .pdf-page-frame .textLayer ::selection {
+  background: rgba(217, 119, 6, 0.28) !important;
+  color: inherit;
+}
+
+.textLayer br::selection,
+.pdf-page-frame .textLayer br::selection {
+  background: transparent !important;
+}
+
+.pdf-highlight-layer {
+  pointer-events: none;
+  z-index: 2;
+}
+
+.pdf-highlight-rect {
+  border-radius: 2px;
+  transition: background-color 120ms ease, box-shadow 120ms ease;
 }
 
 @layer components {

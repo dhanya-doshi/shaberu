@@ -66,6 +66,18 @@ interface PdfViewerProps {
 
 const DEFAULT_WIDTH = 680;
 
+function requestPath(url: string): string {
+  try {
+    const parsed = new URL(
+      url,
+      typeof window !== "undefined" ? window.location.origin : "http://localhost",
+    );
+    return `${parsed.pathname}${parsed.search}`;
+  } catch {
+    return url;
+  }
+}
+
 interface PdfLayout {
   haystack: string;
   owners: number[];
@@ -155,13 +167,14 @@ export function PdfViewer({
       ? { headers: getRequestHeaders(), cache: "no-store" }
       : { cache: "force-cache" };
 
+    const target = requestPath(url);
     fetch(url, options)
       .then((response) => {
         if (!response.ok) {
           throw new Error(
             response.status === 404
-              ? "The original PDF is not stored for this document."
-              : `Could not load the PDF (HTTP ${response.status}).`,
+              ? `GET ${target} → HTTP 404: The original PDF is not stored for this document.`
+              : `GET ${target} → HTTP ${response.status}: Could not load the PDF.`,
           );
         }
         return response.arrayBuffer();
@@ -174,8 +187,12 @@ export function PdfViewer({
       })
       .catch((cause: unknown) => {
         if (!cancelled) {
+          const message =
+            cause instanceof Error ? cause.message : "Could not load the PDF.";
           setError(
-            cause instanceof Error ? cause.message : "Could not load the PDF.",
+            message.startsWith("GET ")
+              ? message
+              : `GET ${target} → network error: ${message}`,
           );
           setLoading(false);
         }
@@ -360,54 +377,66 @@ export function PdfViewer({
             data-pdf-theme={
               appearance.applyThemeToPdf ? appearance.theme : "none"
             }
-            className={`pdf-page-frame relative mx-auto w-fit overflow-hidden rounded-xl border border-line shadow-2xl ${pdfThemeClass}`}
+            className="pdf-page-frame relative mx-auto w-fit overflow-hidden rounded-xl border border-line shadow-2xl"
           >
-            <Page
-              pageNumber={pageNumber}
-              width={pageWidth}
-              renderTextLayer={true}
-              renderAnnotationLayer={false}
-              onLoadSuccess={(page) => {
-                const loaded = page as unknown as {
-                  originalWidth?: number;
-                  originalHeight?: number;
-                  width: number;
-                  height: number;
-                };
-                setPageSize({
-                  width: loaded.originalWidth ?? loaded.width,
-                  height: loaded.originalHeight ?? loaded.height,
-                });
-              }}
-              loading={
-                <div
-                  className="animate-pulse bg-white/10"
-                  style={{ width: pageWidth, height: Math.round(pageWidth * 1.3) }}
-                />
-              }
-            />
-            <div ref={highlightRef} className="pointer-events-none absolute inset-0">
-              {savedRects.map((entry, index) => (
-                <span
-                  key={`${entry.id}-${index}`}
-                  data-pdf-saved-highlight={entry.id}
-                  className="absolute rounded-[2px] mix-blend-multiply"
-                  style={{
-                    left: `${entry.rect.left}%`,
-                    top: `${entry.rect.top}%`,
-                    width: `${entry.rect.width}%`,
-                    height: `${entry.rect.height}%`,
-                    minWidth: "0.4%",
-                    minHeight: "0.6%",
-                    backgroundColor: highlightColorMeta(entry.color).soft,
-                  }}
-                />
-              ))}
+            {/* Theme filters wrap only the rendered PDF page so the
+                highlight overlay below is never inverted or washed out. */}
+            <div className={`relative w-fit ${pdfThemeClass}`}>
+              <Page
+                pageNumber={pageNumber}
+                width={pageWidth}
+                renderTextLayer={true}
+                renderAnnotationLayer={false}
+                onLoadSuccess={(page) => {
+                  const loaded = page as unknown as {
+                    originalWidth?: number;
+                    originalHeight?: number;
+                    width: number;
+                    height: number;
+                  };
+                  setPageSize({
+                    width: loaded.originalWidth ?? loaded.width,
+                    height: loaded.originalHeight ?? loaded.height,
+                  });
+                }}
+                loading={
+                  <div
+                    className="animate-pulse bg-white/10"
+                    style={{ width: pageWidth, height: Math.round(pageWidth * 1.3) }}
+                  />
+                }
+              />
+            </div>
+            <div
+              ref={highlightRef}
+              className="pdf-highlight-layer pointer-events-none absolute inset-0"
+              aria-hidden="true"
+            >
+              {savedRects.map((entry, index) => {
+                const meta = highlightColorMeta(entry.color);
+                return (
+                  <span
+                    key={`${entry.id}-${index}`}
+                    data-pdf-saved-highlight={entry.id}
+                    className="pdf-highlight-rect absolute"
+                    style={{
+                      left: `${entry.rect.left}%`,
+                      top: `${entry.rect.top}%`,
+                      width: `${entry.rect.width}%`,
+                      height: `${entry.rect.height}%`,
+                      minWidth: "0.4%",
+                      minHeight: "0.6%",
+                      backgroundColor: meta.strong,
+                      boxShadow: `inset 0 -2px 0 ${meta.accent}`,
+                    }}
+                  />
+                );
+              })}
               {searchRects.map((rect, index) => (
                 <span
                   key={`search-${index}`}
                   data-pdf-search-highlight={index === 0 ? "active" : undefined}
-                  className="absolute rounded-[2px] mix-blend-multiply"
+                  className="pdf-highlight-rect absolute"
                   style={{
                     left: `${rect.left}%`,
                     top: `${rect.top}%`,
@@ -415,7 +444,8 @@ export function PdfViewer({
                     height: `${rect.height}%`,
                     minWidth: "0.4%",
                     minHeight: "0.6%",
-                    backgroundColor: "rgba(250, 204, 21, 0.5)",
+                    backgroundColor: "rgba(250, 204, 21, 0.46)",
+                    boxShadow: "inset 0 -2px 0 rgba(202, 138, 4, 0.95)",
                   }}
                 />
               ))}
@@ -423,7 +453,7 @@ export function PdfViewer({
                 <span
                   key={index}
                   data-pdf-highlight={index === 0 ? "active" : undefined}
-                  className="absolute rounded-[2px] bg-accent/35 mix-blend-multiply"
+                  className="pdf-highlight-rect absolute"
                   style={{
                     left: `${rect.left}%`,
                     top: `${rect.top}%`,
@@ -431,6 +461,8 @@ export function PdfViewer({
                     height: `${rect.height}%`,
                     minWidth: "0.4%",
                     minHeight: "0.6%",
+                    backgroundColor: "rgba(59, 130, 246, 0.36)",
+                    boxShadow: "inset 0 -2px 0 rgba(37, 99, 235, 0.9)",
                   }}
                 />
               ))}

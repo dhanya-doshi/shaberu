@@ -213,6 +213,64 @@ def test_url_endpoint_uses_mocked_metadata(monkeypatch: pytest.MonkeyPatch) -> N
     assert response.json()["authors"] == ["Grace Hopper"]
 
 
+def test_document_endpoint_status_contract() -> None:
+    """Every route used by the reader must return its documented 2xx status."""
+    created = client.post(
+        "/api/documents/text",
+        json={"title": "Status contract", "text": "Hello world.\n\nSecond page."},
+    )
+    assert created.status_code == 201
+    document_id = created.json()["document_id"]
+    assert document_id
+
+    try:
+        assert client.get("/api/documents").status_code == 200
+        assert client.get(f"/api/documents/{document_id}").status_code == 200
+
+        progress = client.put(
+            f"/api/documents/{document_id}/progress",
+            json={"current_page": 1, "current_paragraph": 0, "sentence_index": 0},
+        )
+        assert progress.status_code == 200
+
+        assert client.get(f"/api/documents/{document_id}/chats").status_code == 200
+
+        highlight = client.post(
+            f"/api/documents/{document_id}/highlights",
+            json={"page_number": 1, "text": "Hello world.", "color": "yellow"},
+        )
+        assert highlight.status_code == 201
+        assert client.get(f"/api/documents/{document_id}/highlights").status_code == 200
+        assert (
+            client.delete(
+                f"/api/documents/{document_id}/highlights/{highlight.json()['id']}"
+            ).status_code
+            == 200
+        )
+
+        bookmark = client.post(
+            f"/api/documents/{document_id}/bookmarks",
+            json={"page_number": 1, "label": "Page one"},
+        )
+        assert bookmark.status_code == 201
+        assert client.get(f"/api/documents/{document_id}/bookmarks").status_code == 200
+        assert (
+            client.delete(
+                f"/api/documents/{document_id}/bookmarks/{bookmark.json()['id']}"
+            ).status_code
+            == 200
+        )
+
+        renamed = client.patch(
+            f"/api/documents/{document_id}",
+            json={"title": "Renamed contract"},
+        )
+        assert renamed.status_code == 200
+    finally:
+        deleted = client.delete(f"/api/documents/{document_id}")
+        assert deleted.status_code == 200
+
+
 def test_allowed_origins_are_normalised() -> None:
     assert config._split_csv("https://example.com/, https://app.test/ ,") == (
         "https://example.com",

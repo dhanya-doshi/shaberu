@@ -56,7 +56,6 @@ import {
   DEFAULT_AUTO_SKIP_OVERRIDES,
   bookmarkForPage,
   findSentenceForText,
-  highlightColorMeta,
   highlightsForSentence,
   isLocalAnnotationId,
   normalizeBookPages,
@@ -181,7 +180,6 @@ function PageParagraphs({
                 aria-current={isActive ? "true" : undefined}
                 onClick={() => {
                   if (window.getSelection()?.toString().trim()) return;
-                  if (isActive) return;
                   onSelectSentence(page, localIndex, 0);
                 }}
                 className={`reader-sentence mr-1 inline align-baseline ${
@@ -231,9 +229,6 @@ function PageParagraphs({
                             <span key={pieceIndex}>{piece.text}</span>
                           );
                         }
-                        const backgroundColor = piece.color
-                          ? highlightColorMeta(piece.color).soft
-                          : "rgba(250, 204, 21, 0.38)";
                         return (
                           <mark
                             key={`${pieceIndex}-${piece.text}`}
@@ -241,7 +236,6 @@ function PageParagraphs({
                             data-search-match={
                               piece.match ? "true" : undefined
                             }
-                            style={{ backgroundColor, color: "inherit" }}
                             className={`rounded-[2px] ${
                               piece.match ? "ring-1 ring-yellow-300/80" : ""
                             }`}
@@ -979,7 +973,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
   };
 
   return (
-    <div className="min-h-screen bg-black pb-48">
+    <div className="reader min-h-screen bg-black pb-48">
       <header className="sticky top-0 z-30 border-b border-line bg-black/95 backdrop-blur">
         <div className="mx-auto flex max-w-3xl items-center gap-2 px-4 py-3">
           <Link href="/" className="icon-button shrink-0" aria-label="Back to library">

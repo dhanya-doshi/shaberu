@@ -21,6 +21,10 @@ export interface HighlightColorMeta {
   label: string;
   hex: string;
   soft: string;
+  /** Higher-contrast translucent fill used over pages and PDF overlays. */
+  strong: string;
+  /** Subtle bottom-edge accent that keeps highlights visible in both themes. */
+  accent: string;
 }
 
 export const HIGHLIGHT_COLOR_META: Record<HighlightColor, HighlightColorMeta> = {
@@ -29,30 +33,40 @@ export const HIGHLIGHT_COLOR_META: Record<HighlightColor, HighlightColorMeta> = 
     label: "Yellow",
     hex: "#facc15",
     soft: "rgba(250, 204, 21, 0.32)",
+    strong: "rgba(250, 204, 21, 0.46)",
+    accent: "rgba(202, 138, 4, 0.95)",
   },
   blue: {
     id: "blue",
     label: "Blue",
     hex: "#60a5fa",
     soft: "rgba(96, 165, 250, 0.32)",
+    strong: "rgba(96, 165, 250, 0.46)",
+    accent: "rgba(37, 99, 235, 0.95)",
   },
   green: {
     id: "green",
     label: "Green",
     hex: "#4ade80",
     soft: "rgba(74, 222, 128, 0.30)",
+    strong: "rgba(74, 222, 128, 0.44)",
+    accent: "rgba(22, 163, 74, 0.95)",
   },
   pink: {
     id: "pink",
     label: "Pink",
     hex: "#f472b6",
     soft: "rgba(244, 114, 182, 0.32)",
+    strong: "rgba(244, 114, 182, 0.46)",
+    accent: "rgba(219, 39, 119, 0.95)",
   },
   purple: {
     id: "purple",
     label: "Purple",
     hex: "#a78bfa",
     soft: "rgba(167, 139, 250, 0.32)",
+    strong: "rgba(167, 139, 250, 0.46)",
+    accent: "rgba(124, 58, 237, 0.95)",
   },
 };
 

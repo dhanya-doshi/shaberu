@@ -475,6 +475,17 @@ class TestStreaming:
         assert jarvis["pitch"] == "-8Hz"
         assert jarvis["rate"] == "-3%"
 
+    def test_speech_endpoint_status_contract(
+        self, speck_client: TestClient, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """Both synthesis routes must answer 200 so the reader never sees 404."""
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeWordCommunicate)
+        payload = {"text": "Status check", "voice_id": "us-aria"}
+
+        assert speck_client.post("/api/tts/speak", json=payload).status_code == 200
+        assert speck_client.post("/api/tts/speak/timed", json=payload).status_code == 200
+        assert speck_client.get("/api/voices").status_code == 200
+
 
 class TestTimedSpeech:
     def test_fallback_timing_is_proportional_to_word_length(self) -> None:
