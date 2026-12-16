@@ -61,7 +61,11 @@ interface PdfViewerProps {
   /** Active in-book search term to highlight on the rendered page. */
   searchTerm?: string | null;
   /** Called when the reader selects text inside the PDF page. */
-  onTextSelect?: (text: string, rect: DOMRect) => void;
+  onTextSelect?: (
+    text: string,
+    rect: DOMRect,
+    offsets?: Record<string, unknown>,
+  ) => void;
 }
 
 const DEFAULT_WIDTH = 680;
@@ -82,6 +86,164 @@ interface PdfLayout {
   haystack: string;
   owners: number[];
   boxes: HighlightRect[];
+  /** Normalized box for each character in ``haystack`` for exact slicing. */
+  charBoxes: HighlightRect[];
+}
+
+interface LocatedTextRange {
+  start: number;
+  end: number;
+  rects: HighlightRect[];
+}
+
+function rectsForRange(
+  layout: PdfLayout | null,
+  start: number,
+  end: number,
+): HighlightRect[] {
+  if (!layout) return [];
+  const from = Math.max(0, Math.min(Math.trunc(start), layout.haystack.length));
+  const to = Math.max(from, Math.min(Math.trunc(end), layout.haystack.length));
+  const rects: HighlightRect[] = [];
+  const addBox = (box: HighlightRect | undefined) => {
+    if (!box || box.width <= 0 || box.height <= 0) return;
+    const last = rects[rects.length - 1];
+    if (last) {
+      const tolerance = Math.max(last.height, box.height) * 0.6;
+      const lastRight = last.left + last.width;
+      const sameLine =
+        Math.abs(last.top - box.top) <=
+        Math.max(last.height, box.height) * 0.35;
+      const gap = box.left - lastRight;
+      if (sameLine && box.left >= last.left - tolerance && gap <= tolerance) {
+        const top = Math.min(last.top, box.top);
+        const right = Math.max(lastRight, box.left + box.width);
+        const bottom = Math.max(
+          last.top + last.height,
+          box.top + box.height,
+        );
+        last.left = Math.min(last.left, box.left);
+        last.top = top;
+        last.width = right - last.left;
+        last.height = bottom - top;
+        return;
+      }
+    }
+    rects.push({ ...box });
+  };
+  for (let offset = from; offset < to; offset += 1) {
+    const charBox = layout.charBoxes[offset];
+    if (charBox) {
+      addBox(charBox);
+      continue;
+    }
+    const owner = layout.owners[offset];
+    if (owner === undefined) continue;
+    addBox(layout.boxes[owner]);
+  }
+  return rects;
+}
+
+function storedRects(offsets: Record<string, unknown> | undefined): HighlightRect[] {
+  const raw = offsets?.rects;
+  if (!Array.isArray(raw)) return [];
+  const rects: HighlightRect[] = [];
+  for (const entry of raw) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    const left = Number(row.left);
+    const top = Number(row.top);
+    const width = Number(row.width);
+    const height = Number(row.height);
+    if (
+      !Number.isFinite(left) ||
+      !Number.isFinite(top) ||
+      !Number.isFinite(width) ||
+      !Number.isFinite(height) ||
+      width <= 0 ||
+      height <= 0
+    ) {
+      continue;
+    }
+    rects.push({ left, top, width, height });
+  }
+  return rects;
+}
+
+function rectsCenter(rects: HighlightRect[]): { x: number; y: number } {
+  let left = Infinity;
+  let top = Infinity;
+  let right = -Infinity;
+  let bottom = -Infinity;
+  for (const rect of rects) {
+    left = Math.min(left, rect.left);
+    top = Math.min(top, rect.top);
+    right = Math.max(right, rect.left + rect.width);
+    bottom = Math.max(bottom, rect.top + rect.height);
+  }
+  if (!Number.isFinite(left)) return { x: 0, y: 0 };
+  return { x: (left + right) / 2, y: (top + bottom) / 2 };
+}
+
+function locateTextRange(
+  layout: PdfLayout | null,
+  rawText: string,
+  target?: HighlightRect,
+): LocatedTextRange | null {
+  if (!layout) return null;
+  const needle = String(rawText ?? "").replace(/\s+/g, " ").trim().toLowerCase();
+  if (!needle) return null;
+  let cursor = 0;
+  let best: (LocatedTextRange & { score: number }) | null = null;
+  while (cursor <= layout.haystack.length - needle.length) {
+    const start = layout.haystack.indexOf(needle, cursor);
+    if (start < 0) break;
+    const end = start + needle.length;
+    const rects = rectsForRange(layout, start, end);
+    if (rects.length > 0) {
+      if (!target) return { start, end, rects };
+      const center = rectsCenter(rects);
+      const dx = center.x - (target.left + target.width / 2);
+      const dy = center.y - (target.top + target.height / 2);
+      const score = dx * dx + dy * dy;
+      if (!best || score < best.score) {
+        best = { start, end, rects, score };
+      }
+    }
+    cursor = start + 1;
+  }
+  return best
+    ? { start: best.start, end: best.end, rects: best.rects }
+    : null;
+}
+
+function normalizedRangeRects(
+  range: Range,
+  frame: DOMRect,
+): HighlightRect[] {
+  if (frame.width <= 0 || frame.height <= 0) return [];
+  const rects: HighlightRect[] = [];
+  const seen = new Set<string>();
+  for (const raw of Array.from(range.getClientRects())) {
+    if (!raw || raw.width <= 0.5 || raw.height <= 0.5) continue;
+    const left = ((raw.left - frame.left) / frame.width) * 100;
+    const top = ((raw.top - frame.top) / frame.height) * 100;
+    const width = (raw.width / frame.width) * 100;
+    const height = (raw.height / frame.height) * 100;
+    if (left >= 100 || top >= 100 || left + width <= 0 || top + height <= 0) {
+      continue;
+    }
+    const key = [
+      left.toFixed(2),
+      top.toFixed(2),
+      width.toFixed(2),
+      height.toFixed(2),
+    ].join(",");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    rects.push({ left, top, width, height });
+  }
+  return rects;
 }
 
 function matchRects(layout: PdfLayout | null, text: string | null | undefined): HighlightRect[] {
@@ -97,14 +259,7 @@ function matchRects(layout: PdfLayout | null, text: string | null | undefined): 
     if (!needle) continue;
     const start = layout.haystack.indexOf(needle);
     if (start < 0) continue;
-    const end = start + needle.length;
-    const matched = new Set<number>();
-    for (let offset = start; offset < end; offset += 1) {
-      matched.add(layout.owners[offset]);
-    }
-    return Array.from(matched)
-      .map((index) => layout.boxes[index])
-      .filter((box): box is HighlightRect => Boolean(box));
+    return rectsForRange(layout, start, start + needle.length);
   }
   return [];
 }
@@ -230,6 +385,21 @@ export function PdfViewer({
     let normalized = "";
     const owners: number[] = [];
     const boxes: HighlightRect[] = [];
+    const charBoxes: HighlightRect[] = [];
+    const charBox = (
+      box: HighlightRect,
+      charIndex: number,
+      charCount: number,
+    ): HighlightRect => {
+      const startFraction = charIndex / Math.max(charCount, 1);
+      const endFraction = (charIndex + 1) / Math.max(charCount, 1);
+      return {
+        left: box.left + box.width * startFraction,
+        top: box.top,
+        width: box.width * (endFraction - startFraction),
+        height: box.height,
+      };
+    };
 
     textItems.forEach((item, index) => {
       if (typeof item.str !== "string" || !item.str) return;
@@ -239,14 +409,17 @@ export function PdfViewer({
       const fontHeight =
         Math.hypot(transform[2] ?? 0, transform[3] ?? 0) ||
         Math.abs(transform[3] ?? 10);
-      boxes[index] = {
+      const box: HighlightRect = {
         left: (x / pageSize.width) * 100,
         top: ((pageSize.height - y - fontHeight) / pageSize.height) * 100,
         width: ((item.width ?? 0) / pageSize.width) * 100,
         height: ((fontHeight * 1.25) / pageSize.height) * 100,
       };
+      boxes[index] = box;
 
-      for (const character of item.str) {
+      const chars = item.str;
+      for (let charIndex = 0; charIndex < chars.length; charIndex += 1) {
+        const character = chars[charIndex];
         if (/\s/.test(character)) {
           if (normalized.endsWith(" ")) continue;
           normalized += " ";
@@ -254,14 +427,27 @@ export function PdfViewer({
           normalized += character;
         }
         owners.push(index);
+        charBoxes.push(charBox(box, charIndex, chars.length));
       }
       if (!normalized.endsWith(" ")) {
         normalized += " ";
         owners.push(index);
+        const endWidth = Math.max(box.width / Math.max(chars.length, 1), 0.01);
+        charBoxes.push({
+          left: box.left + box.width,
+          top: box.top,
+          width: endWidth,
+          height: box.height,
+        });
       }
     });
 
-    return { haystack: normalized.toLowerCase(), owners, boxes };
+    return {
+      haystack: normalized.toLowerCase(),
+      owners,
+      boxes,
+      charBoxes,
+    };
   }, [pageSize, textItems]);
 
   const rects = useMemo(
@@ -273,7 +459,41 @@ export function PdfViewer({
     const result: Array<{ rect: HighlightRect; color: string; id: string }> = [];
     for (const highlight of highlights) {
       if (highlight.page_number !== pageNumber) continue;
-      for (const rect of matchRects(layout, highlight.text)) {
+      const offsets = highlight.offsets ?? {};
+      // Prefer the exact DOM Range rectangles captured when the reader saved
+      // the phrase; fall back to offset-derived item boxes and then legacy
+      // text matching for rows saved before exact geometry was stored.
+      let boxes: HighlightRect[] = storedRects(offsets);
+      if (boxes.length === 0) {
+        const rawSentence =
+          offsets.sentence ?? offsets.sentence_index ?? offsets.sentenceIndex;
+        const sentenceScoped =
+          rawSentence !== undefined &&
+          rawSentence !== null &&
+          Number.isFinite(Number(rawSentence)) &&
+          Number(rawSentence) >= 0;
+        const rawStart = offsets.start ?? offsets.start_offset;
+        const rawEnd = offsets.end ?? offsets.end_offset;
+        const start = Number(rawStart);
+        const end = Number(rawEnd);
+        if (
+          !sentenceScoped &&
+          layout &&
+          rawStart !== undefined &&
+          rawEnd !== undefined &&
+          Number.isFinite(start) &&
+          Number.isFinite(end) &&
+          start >= 0 &&
+          end > start &&
+          end <= layout.haystack.length
+        ) {
+          boxes = rectsForRange(layout, start, end);
+        }
+      }
+      if (boxes.length === 0) {
+        boxes = matchRects(layout, highlight.text);
+      }
+      for (const rect of boxes) {
         result.push({ rect, color: highlight.color, id: highlight.id });
       }
     }
@@ -324,7 +544,7 @@ export function PdfViewer({
   const handleMouseUp = () => {
     if (!onTextSelect) return;
     const selection = window.getSelection();
-    if (!selection || selection.isCollapsed) return;
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
     const text = selection.toString().replace(/\s+/g, " ").trim();
     if (!text) return;
     const container = containerRef.current;
@@ -336,7 +556,32 @@ export function PdfViewer({
         : (anchor as Element | null);
     if (!anchorElement || !container.contains(anchorElement)) return;
     const range = selection.getRangeAt(0);
-    onTextSelect(text, range.getBoundingClientRect());
+    const bounds = range.getBoundingClientRect();
+    const frame =
+      container.querySelector<HTMLElement>(".pdf-page-frame") ??
+      container.firstElementChild;
+    const frameRect = frame?.getBoundingClientRect();
+    const offsets: Record<string, unknown> = {};
+    let rects: HighlightRect[] = [];
+    if (frameRect && frameRect.width > 0 && frameRect.height > 0) {
+      rects = normalizedRangeRects(range, frameRect);
+      const target: HighlightRect = {
+        left: ((bounds.left - frameRect.left) / frameRect.width) * 100,
+        top: ((bounds.top - frameRect.top) / frameRect.height) * 100,
+        width: (bounds.width / frameRect.width) * 100,
+        height: (bounds.height / frameRect.height) * 100,
+      };
+      const located = locateTextRange(layout, text, target);
+      if (located) {
+        offsets.start = located.start;
+        offsets.end = located.end;
+        offsets.start_offset = located.start;
+        offsets.end_offset = located.end;
+        if (rects.length === 0) rects = located.rects;
+      }
+    }
+    offsets.rects = rects;
+    onTextSelect(text, bounds, offsets);
   };
 
   if (error) {

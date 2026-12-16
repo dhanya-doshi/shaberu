@@ -805,6 +805,158 @@ class TestAnnotations:
                 document_id, page_number=1, text="Body.", color="orange"
             )
 
+    def test_recoloring_same_interval_replaces_in_place_without_duplicates(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Recolor")
+        first = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is much easier",
+            color="yellow",
+            offsets={"start": 0, "end": 25, "sentence": 0},
+        )
+
+        second = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is much easier",
+            color="blue",
+            offsets={"start": 0, "end": 25, "sentence": 0},
+        )
+
+        rows = service.list_highlights(document_id)
+        assert second["id"] == first["id"]
+        assert len(rows) == 1
+        assert rows[0]["color"] == "blue"
+        assert len(db.tables["document_highlights"]) == 1
+
+    def test_subrange_recolor_splits_older_highlight_without_duplicates(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Split")
+        original = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is much easier",
+            color="yellow",
+            offsets={"start": 0, "end": 25, "sentence": 0},
+        )
+
+        created = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="is much",
+            color="blue",
+            offsets={"start": 11, "end": 18, "sentence": 0},
+        )
+
+        rows = service.list_highlights(document_id)
+        signature = {
+            (row["text"], row["color"], row["offsets"]["start"], row["offsets"]["end"])
+            for row in rows
+        }
+        assert len(rows) == 3
+        assert signature == {
+            ("is much", "blue", 11, 18),
+            ("because it", "yellow", 0, 10),
+            ("easier", "yellow", 19, 25),
+        }
+        assert len({row["id"] for row in rows}) == 3
+        assert created["id"] in {row["id"] for row in rows}
+        assert original["id"] in {row["id"] for row in rows}
+        assert all(
+            row["offsets"]["sentence"] == 0 for row in rows
+        )
+        assert len(db.tables["document_highlights"]) == 3
+
+    def test_covering_highlight_replaces_partial_overlap(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Cover")
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="much easier",
+            color="yellow",
+            offsets={"start": 14, "end": 25, "sentence": 0},
+        )
+
+        created = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is much easier",
+            color="green",
+            offsets={"start": 0, "end": 25, "sentence": 0},
+        )
+
+        rows = service.list_highlights(document_id)
+        assert len(rows) == 1
+        assert rows[0]["id"] == created["id"]
+        assert rows[0]["color"] == "green"
+        assert rows[0]["text"] == "because it is much easier"
+        assert len(db.tables["document_highlights"]) == 1
+
+    def test_in_memory_highlight_splitting_has_no_duplicates(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(
+            memory,
+            "get_settings",
+            lambda: SimpleNamespace(supabase_url=None, supabase_key=None),
+        )
+        service = MemoryService()
+        document_id = service.ingest_document(
+            make_document("Body."), title="Local split"
+        )
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is much easier",
+            color="yellow",
+            offsets={"start": 0, "end": 25, "sentence": 0},
+        )
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="is much",
+            color="pink",
+            offsets={"start": 11, "end": 18, "sentence": 0},
+        )
+
+        rows = service.list_highlights(document_id)
+        assert {
+            (row["text"], row["color"]) for row in rows
+        } == {
+            ("is much", "pink"),
+            ("because it", "yellow"),
+            ("easier", "yellow"),
+        }
+        assert len(rows) == 3
+
+    def test_pdf_page_offsets_do_not_overlap_sentence_offsets(
+        self, service: MemoryService
+    ) -> None:
+        document_id = service.ingest_document(make_document("Body."), title="Scopes")
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is",
+            color="yellow",
+            offsets={"start": 0, "end": 13, "sentence": 0},
+        )
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it is",
+            color="blue",
+            offsets={"start": 0, "end": 13, "start_offset": 0, "end_offset": 13},
+        )
+
+        rows = service.list_highlights(document_id)
+        assert len(rows) == 2
+        assert {row["color"] for row in rows} == {"yellow", "blue"}
+
     def test_highlight_ownership_is_scoped_to_document_owner(
         self, service: MemoryService
     ) -> None:

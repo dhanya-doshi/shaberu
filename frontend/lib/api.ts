@@ -24,6 +24,7 @@ import {
   isLocalAnnotationId,
   readLocalBookmarks,
   readLocalHighlights,
+  resolveHighlightIntervals,
   writeLocalBookmarks,
   writeLocalHighlights,
 } from "./annotations";
@@ -543,9 +544,12 @@ function mergeServerWithPendingHighlights(
   const pendingLocal = readLocalHighlights(documentId).filter((row) =>
     isLocalAnnotationId(row.id),
   );
-  const merged = [...serverRows];
+  let merged = [...serverRows];
   for (const row of pendingLocal) {
-    if (!merged.some((item) => item.id === row.id)) merged.push(row);
+    if (merged.some((item) => item.id === row.id)) continue;
+    // Offline highlights may overlap rows saved on the server; resolve them
+    // through the interval splitter so the list never duplicates a phrase.
+    merged = resolveHighlightIntervals(merged, row).highlights;
   }
   writeLocalHighlights(documentId, merged);
   return merged;
@@ -602,11 +606,12 @@ export async function createHighlight(
     );
     const normalized = normalizeHighlight(row);
     if (!normalized) throw new Error("The server returned an invalid highlight.");
-    const localRows = readLocalHighlights(documentId).filter(
-      (item) => item.id !== normalized.id,
+    const resolved = resolveHighlightIntervals(
+      readLocalHighlights(documentId),
+      normalized,
     );
-    writeLocalHighlights(documentId, [...localRows, normalized]);
-    return normalized;
+    writeLocalHighlights(documentId, resolved.highlights);
+    return resolved.applied;
   } catch (cause) {
     warnAnnotationFallback("Saving a highlight", cause);
     const local: Highlight = {
@@ -618,8 +623,12 @@ export async function createHighlight(
       offsets: payload.offsets ?? {},
       created_at: new Date().toISOString(),
     };
-    writeLocalHighlights(documentId, [...readLocalHighlights(documentId), local]);
-    return local;
+    const resolved = resolveHighlightIntervals(
+      readLocalHighlights(documentId),
+      local,
+    );
+    writeLocalHighlights(documentId, resolved.highlights);
+    return resolved.applied;
   }
 }
 
