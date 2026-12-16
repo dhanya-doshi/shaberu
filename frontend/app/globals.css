@@ -4,12 +4,31 @@
 
 :root {
   color-scheme: dark;
+  --shaberu-bg-rgb: 0 0 0;
+  --shaberu-ink-rgb: 255 255 255;
+  --shaberu-line-rgb: 17 17 17;
+  --shaberu-accent-rgb: 59 130 246;
+  --shaberu-accent-strong-rgb: 37 99 235;
+  --shaberu-on-accent-rgb: 255 255 255;
+  --reader-cursor: #3b82f6;
+  --reader-cursor-soft: rgba(59, 130, 246, 0.28);
+}
+
+html[data-theme="warm"] {
+  color-scheme: light;
+  --shaberu-bg-rgb: 245 235 221;
+  --shaberu-ink-rgb: 42 28 17;
+  --shaberu-line-rgb: 217 196 165;
+  --shaberu-accent-rgb: 168 78 11;
+  --shaberu-accent-strong-rgb: 138 62 8;
+  --shaberu-on-accent-rgb: 255 249 240;
 }
 
 html,
 body {
-  background-color: #000000;
-  color: #ffffff;
+  background-color: rgb(var(--shaberu-bg-rgb));
+  color: rgb(var(--shaberu-ink-rgb));
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 * {
@@ -17,13 +36,105 @@ body {
 }
 
 ::selection {
-  background-color: #3b82f6;
-  color: #ffffff;
+  background-color: rgb(var(--shaberu-accent-rgb));
+  color: rgb(var(--shaberu-on-accent-rgb));
 }
 
 body {
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
+}
+
+/* Keep modal/backdrop scrims dark even when the Warm theme lightens surfaces. */
+html[data-theme="warm"] .bg-black\/70,
+html[data-theme="warm"] .bg-black\/80 {
+  background-color: rgb(42 25 10 / 0.58);
+}
+
+/* Buttons on accent fills always keep light-on-accent contrast in Warm mode. */
+html[data-theme="warm"] .bg-accent,
+html[data-theme="warm"] .bg-accent-strong,
+html[data-theme="warm"] .btn-primary {
+  color: rgb(var(--shaberu-on-accent-rgb));
+}
+
+/* ---------------------------------------------------------------------
+ * Reader Clean Text View typography and word-by-word cursor
+ * ------------------------------------------------------------------- */
+.reader-paragraph {
+  color: rgb(var(--shaberu-ink-rgb) / 0.86);
+  transition: color 160ms ease;
+}
+
+.reader-sentence {
+  cursor: text;
+  border-radius: 4px;
+  transition: background-color 120ms ease, color 120ms ease;
+}
+
+.reader-sentence-active {
+  background-color: var(--reader-cursor-soft);
+  color: rgb(var(--shaberu-ink-rgb));
+  box-shadow: 0 0 0 1px rgb(var(--shaberu-ink-rgb) / 0.06);
+}
+
+.reader-word {
+  cursor: pointer;
+  border-radius: 3px;
+  padding: 0 1px;
+  margin: 0 -1px;
+  transition: background-color 90ms ease, color 90ms ease;
+}
+
+.reader-word:hover,
+.reader-word:focus-visible {
+  background-color: rgb(var(--shaberu-ink-rgb) / 0.12);
+  outline: none;
+}
+
+.reader-word-active,
+.reader-word-active:hover,
+.reader-word-active:focus-visible {
+  background-color: var(--reader-cursor);
+  color: #ffffff;
+  box-shadow: 0 0 0 1px rgb(0 0 0 / 0.08);
+}
+
+/* ---------------------------------------------------------------------
+ * PDF theme filters: canvas filters tint the rendered page while the
+ * HTML text layer and annotation overlays remain crisp on top.
+ * ------------------------------------------------------------------- */
+.pdf-page-frame {
+  background-color: #f8f8f8;
+  transition: background-color 180ms ease;
+}
+
+.pdf-theme-warm {
+  background-color: #f5ebdd;
+}
+
+.pdf-theme-warm .react-pdf__Page__canvas {
+  filter: sepia(0.42) saturate(1.12) brightness(0.99) contrast(0.95);
+}
+
+.pdf-theme-black-blue {
+  background-color: #05070d;
+}
+
+.pdf-theme-black-blue .react-pdf__Page__canvas {
+  filter: invert(1) hue-rotate(192deg) saturate(0.88) brightness(0.96)
+    contrast(1.05);
+}
+
+.pdf-theme-black-blue [data-pdf-highlight],
+.pdf-theme-black-blue [data-pdf-saved-highlight],
+.pdf-theme-black-blue [data-pdf-search-highlight] {
+  mix-blend-mode: screen;
+}
+
+.pdf-theme-black-blue .textLayer ::selection,
+.pdf-theme-warm .textLayer ::selection {
+  background-color: rgb(var(--shaberu-accent-rgb) / 0.45);
 }
 
 @layer components {

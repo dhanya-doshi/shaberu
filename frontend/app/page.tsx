@@ -4,10 +4,12 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 
 import { AddContentModal } from "@/components/add-content-modal";
+import { AppearanceSettingsModal } from "@/components/appearance-settings";
+import { useAppearance } from "@/components/appearance-provider";
 import { AuthButton } from "@/components/auth-button";
 import { LIBRARY_CHANGED_EVENT } from "@/components/auth-provider";
 import { DocumentCard } from "@/components/document-card";
-import { BookIcon, PlusIcon } from "@/components/icons";
+import { BookIcon, PaletteIcon, PlusIcon } from "@/components/icons";
 import { InstallPrompt } from "@/components/install-prompt";
 import {
   ApiError,
@@ -42,6 +44,8 @@ export default function LibraryPage() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const appearance = useAppearance();
 
   const refresh = useCallback(async () => {
     try {
@@ -193,6 +197,15 @@ export default function LibraryPage() {
           </div>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className="icon-button h-10 w-10"
+            aria-label="Appearance Settings"
+            title={`Theme: ${appearance.settings.theme === "warm" ? "Warm" : "Black & Blue"}`}
+            onClick={() => setAppearanceOpen(true)}
+          >
+            <PaletteIcon className="h-4 w-4" />
+          </button>
           <AuthButton />
           <InstallPrompt compact />
         </div>
@@ -327,6 +340,10 @@ export default function LibraryPage() {
       </footer>
 
       <AddContentModal open={addOpen} onClose={() => setAddOpen(false)} onAdded={handleAdded} />
+      <AppearanceSettingsModal
+        open={appearanceOpen}
+        onClose={() => setAppearanceOpen(false)}
+      />
     </main>
   );
 }

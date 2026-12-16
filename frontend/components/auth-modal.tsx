@@ -102,7 +102,7 @@ export function AuthModal() {
         role="dialog"
         aria-modal="true"
         aria-labelledby="auth-title"
-        className="relative w-full max-w-md rounded-3xl border border-line bg-[#0a0a0a] p-6 shadow-2xl"
+        className="relative w-full max-w-md rounded-3xl border border-line bg-black p-6 shadow-2xl"
       >
         <div className="flex items-start justify-between gap-4">
           <div>

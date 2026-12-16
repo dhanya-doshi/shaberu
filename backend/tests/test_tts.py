@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import uuid
 import wave
 from io import BytesIO
@@ -56,6 +57,45 @@ class FakeCommunicate:
         yield {"type": "audio", "data": b"ID3-first"}
         yield {"type": "WordBoundary", "text": "hello"}
         yield {"type": "audio", "data": b"second"}
+
+
+class FakeWordCommunicate:
+    """Emits real WordBoundary events with millisecond-ed offset/duration."""
+
+    instances: ClassVar[list[FakeWordCommunicate]] = []
+
+    def __init__(
+        self,
+        text: str,
+        voice: str,
+        rate: str = "+0%",
+        pitch: str = "+0Hz",
+        boundary: str = "SentenceBoundary",
+    ) -> None:
+        self.text = text
+        self.voice = voice
+        self.rate = rate
+        self.pitch = pitch
+        self.boundary = boundary
+        FakeWordCommunicate.instances.append(self)
+
+    async def stream(self) -> Any:
+        yield {"type": "audio", "data": b"ID3-timed"}
+        for index, word in enumerate(self.text.split()):
+            # edge-tts reports offsets/durations in 100ns ticks.
+            yield {
+                "type": "WordBoundary",
+                "text": word.strip(".,!?"),
+                "offset": (index + 1) * 10_000_000,
+                "duration": 4_000_000,
+            }
+        yield {"type": "audio", "data": b"-tail"}
+
+
+class FakeNoBoundaryCommunicate(FakeWordCommunicate):
+    async def stream(self) -> Any:
+        yield {"type": "audio", "data": b"ID3-silent"}
+        yield {"type": "audio", "data": b"-tail"}
 
 
 class FakeCache:
@@ -163,6 +203,7 @@ class FakeSupabase:
 @pytest.fixture(autouse=True)
 def clear_communicate() -> None:
     FakeCommunicate.instances.clear()
+    FakeWordCommunicate.instances.clear()
 
 
 @pytest.fixture
@@ -433,6 +474,112 @@ class TestStreaming:
         jarvis = next(voice for voice in body if voice["id"] == "uk-jarvis")
         assert jarvis["pitch"] == "-8Hz"
         assert jarvis["rate"] == "-3%"
+
+
+class TestTimedSpeech:
+    def test_fallback_timing_is_proportional_to_word_length(self) -> None:
+        boundaries = tts.fallback_word_boundaries("Hi wonderful", 2.0)
+
+        assert [boundary.text for boundary in boundaries] == ["Hi", "wonderful"]
+        assert boundaries[0].offset_ms == 0
+        assert boundaries[1].offset_ms == boundaries[0].duration_ms
+        assert boundaries[1].duration_ms > boundaries[0].duration_ms
+        assert boundaries[-1].offset_ms + boundaries[-1].duration_ms == 2000
+
+    def test_normalize_converts_ticks_to_milliseconds(self) -> None:
+        events = [
+            {"text": "Hello", "offset_ticks": 10_000_000, "duration_ticks": 5_000_000},
+            {"text": "world", "offset_ticks": 20_000_000, "duration_ticks": 6_000_000},
+        ]
+        boundaries = tts.normalize_word_boundaries("Hello, world!", events)
+
+        assert [(b.text, b.offset_ms, b.duration_ms) for b in boundaries] == [
+            ("Hello", 1000, 500),
+            ("world", 2000, 600),
+        ]
+
+    def test_normalize_falls_back_when_events_missing(self) -> None:
+        boundaries = tts.normalize_word_boundaries("one two three", [], 1.5)
+
+        assert len(boundaries) == 3
+        assert boundaries[0].offset_ms == 0
+        assert boundaries[-1].offset_ms + boundaries[-1].duration_ms == 1500
+
+    def test_timed_endpoint_returns_audio_and_word_boundaries(
+        self,
+        speck_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeWordCommunicate)
+
+        response = speck_client.post(
+            "/api/tts/speak/timed",
+            json={"text": "Hello brave world", "voice_id": "us-aria"},
+        )
+
+        assert response.status_code == 200
+        body = response.json()
+        assert base64.b64decode(body["audio_base64"]) == b"ID3-timed-tail"
+        assert body["audio_format"] == tts.AUDIO_FORMAT
+        assert body["cache_hit"] is False
+        assert [word["text"] for word in body["word_boundaries"]] == [
+            "Hello",
+            "brave",
+            "world",
+        ]
+        assert body["word_boundaries"][0] == {
+            "text": "Hello",
+            "offset_ms": 1000,
+            "duration_ms": 400,
+        }
+        assert body["word_boundaries"][2]["offset_ms"] == 3000
+        assert body["duration_ms"] == 3400
+        assert FakeWordCommunicate.instances[0].boundary == "WordBoundary"
+
+    def test_timed_endpoint_uses_proportional_fallback_without_events(
+        self,
+        speck_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeNoBoundaryCommunicate)
+
+        response = speck_client.post(
+            "/api/tts/speak/timed",
+            json={"text": "one two three", "voice_id": "us-aria"},
+        )
+
+        assert response.status_code == 200
+        words = response.json()["word_boundaries"]
+        assert [word["text"] for word in words] == ["one", "two", "three"]
+        assert words[0]["offset_ms"] == 0
+        assert words[1]["offset_ms"] == words[0]["duration_ms"]
+        assert words[2]["offset_ms"] == words[1]["offset_ms"] + words[1]["duration_ms"]
+        assert words[2]["duration_ms"] > 0
+
+    def test_timed_endpoint_reports_cache_hit_and_falls_back(
+        self,
+        speck_client: TestClient,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(tts.edge_tts, "Communicate", FakeWordCommunicate)
+        payload = {"text": "Cache me now", "voice_id": "uk-jarvis"}
+
+        first = speck_client.post("/api/tts/speak/timed", json=payload).json()
+        second = speck_client.post("/api/tts/speak/timed", json=payload).json()
+
+        assert first["cache_hit"] is False
+        assert second["cache_hit"] is True
+        assert len(second["word_boundaries"]) == 3
+        assert second["duration_ms"] > 0
+        assert len(FakeWordCommunicate.instances) == 1
+
+    def test_timed_endpoint_rejects_unknown_voice(self, speck_client: TestClient) -> None:
+        response = speck_client.post(
+            "/api/tts/speak/timed",
+            json={"text": "Hello", "voice_id": "not-a-voice"},
+        )
+
+        assert response.status_code == 422
 
 
 # ---------------------------------------------------------------------------

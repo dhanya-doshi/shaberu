@@ -52,7 +52,7 @@ export function SpeedPopover({
           onChange={(event) =>
             onChange(clampPlaybackSpeed(Number(event.target.value)))
           }
-          className="h-1 w-full accent-[#3B82F6]"
+          className="h-1 w-full accent-accent"
           aria-label="Playback speed"
         />
         <button

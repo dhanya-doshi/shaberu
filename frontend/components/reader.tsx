@@ -5,6 +5,9 @@ import dynamic from "next/dynamic";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CompanionDrawer } from "@/components/companion-drawer";
+import { AppearanceSettingsModal } from "@/components/appearance-settings";
+import { useAppearance } from "@/components/appearance-provider";
+import { SleepTimerButton } from "@/components/sleep-timer-control";
 import {
   ArrowDownIcon,
   BookIcon,
@@ -17,6 +20,7 @@ import {
   ListIcon,
   MicIcon,
   MoreIcon,
+  PaletteIcon,
   PauseIcon,
   PlayIcon,
   Skip15Icon,
@@ -61,6 +65,7 @@ import {
   writeAutoSkipOverrides,
 } from "@/lib/annotations";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
+import { contrastTextColor, readerFontFamily } from "@/lib/appearance";
 import { detectScript, preferredVoiceForScript } from "@/lib/language";
 import {
   getOfflineChapter,
@@ -71,6 +76,7 @@ import {
   readResumePosition,
   type PlaybackPageSentences,
 } from "@/lib/playback";
+import { sliceSegmentsForWord, tokenizeSentence } from "@/lib/words";
 import type {
   AutoSkipOverrides,
   Bookmark,
@@ -99,6 +105,7 @@ function PageParagraphs({
   text,
   offset,
   activeGlobal,
+  activeWordIndex,
   highlights,
   searchTerm,
   activeSearch,
@@ -110,11 +117,14 @@ function PageParagraphs({
   /** Index of this page's first sentence in the whole-book sentence list. */
   offset: number;
   activeGlobal: number;
+  /** 0-based word index inside the active sentence, or -1. */
+  activeWordIndex: number;
   highlights: Highlight[];
   searchTerm: string;
   activeSearch: { page: number; sentence: number } | null;
-  onSelectSentence: (page: number, sentence: number) => void;
+  onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
 }) {
+  const { settings: appearance } = useAppearance();
   const paragraphs = useMemo(() => {
     try {
       return buildParagraphs(String(text ?? ""));
@@ -123,13 +133,21 @@ function PageParagraphs({
     }
   }, [text]);
   let cursor = 0;
+  const fontSize = appearance.fontSize;
+  const lineHeight = Math.round(fontSize * 1.75);
 
   return (
     <div className="space-y-5">
       {paragraphs.map((paragraph, paragraphIndex) => (
         <p
           key={paragraphIndex}
-          className="scroll-mt-24 text-[15px] leading-8 text-white/85"
+          className="reader-paragraph scroll-mt-24"
+          style={{
+            fontFamily: readerFontFamily(appearance.font),
+            fontSize: `${fontSize}px`,
+            fontWeight: appearance.bold ? 700 : 400,
+            lineHeight: `${lineHeight}px`,
+          }}
         >
           {paragraph.sentences.map((sentence, sentenceIndex) => {
             const localIndex = cursor;
@@ -151,10 +169,11 @@ function PageParagraphs({
             const isActiveSearch =
               activeSearch?.page === page &&
               activeSearch.sentence === localIndex;
+            const parts = tokenizeSentence(sentence);
+            const activeWordColor = contrastTextColor(appearance.cursorColor);
             return (
-              <button
+              <span
                 key={sentenceIndex}
-                type="button"
                 data-page={page}
                 data-sentence={localIndex}
                 data-sentence-global={globalIndex}
@@ -162,36 +181,79 @@ function PageParagraphs({
                 aria-current={isActive ? "true" : undefined}
                 onClick={() => {
                   if (window.getSelection()?.toString().trim()) return;
-                  onSelectSentence(page, localIndex);
+                  if (isActive) return;
+                  onSelectSentence(page, localIndex, 0);
                 }}
-                className={`mr-1 inline cursor-pointer rounded-sm text-left align-baseline transition hover:bg-white/10 focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 ${
-                  isActive
-                    ? "bg-accent/30 box-decoration-clone text-white"
-                    : "text-white/85"
+                className={`reader-sentence mr-1 inline align-baseline ${
+                  isActive ? "reader-sentence-active" : ""
                 } ${isActiveSearch ? "ring-2 ring-yellow-300/70" : ""}`}
               >
-                {segments.map((segment, segmentIndex) => {
-                  if (!segment.color && !segment.match) {
-                    return <span key={segmentIndex}>{segment.text}</span>;
+                {parts.map((part, partIndex) => {
+                  if (part.type === "space") {
+                    return <span key={`space-${partIndex}`}>{part.text}</span>;
                   }
-                  const backgroundColor = segment.color
-                    ? highlightColorMeta(segment.color).soft
-                    : "rgba(250, 204, 21, 0.38)";
+                  const wordIndex = part.wordIndex;
+                  const activeWord = isActive && activeWordIndex === wordIndex;
+                  const pieces = sliceSegmentsForWord(
+                    sentence,
+                    part.start,
+                    part.end,
+                    segments,
+                  );
                   return (
-                    <mark
-                      key={`${segmentIndex}-${segment.text}`}
-                      data-highlight-color={segment.color ?? undefined}
-                      data-search-match={segment.match ? "true" : undefined}
-                      style={{ backgroundColor, color: "inherit" }}
-                      className={`rounded-[2px] ${
-                        segment.match ? "ring-1 ring-yellow-300/80" : ""
+                    <span
+                      key={`word-${partIndex}`}
+                      role="button"
+                      tabIndex={0}
+                      data-word-index={wordIndex}
+                      aria-label={`Play from word ${part.text}`}
+                      onClick={(event) => {
+                        event.stopPropagation();
+                        if (window.getSelection()?.toString().trim()) return;
+                        onSelectSentence(page, localIndex, wordIndex);
+                      }}
+                      onKeyDown={(event) => {
+                        if (event.key !== "Enter" && event.key !== " ") return;
+                        event.preventDefault();
+                        event.stopPropagation();
+                        onSelectSentence(page, localIndex, wordIndex);
+                      }}
+                      className={`reader-word ${
+                        activeWord ? "reader-word-active" : ""
                       }`}
+                      style={
+                        activeWord ? { color: activeWordColor } : undefined
+                      }
                     >
-                      {segment.text}
-                    </mark>
+                      {pieces.map((piece, pieceIndex) => {
+                        if (!piece.color && !piece.match) {
+                          return (
+                            <span key={pieceIndex}>{piece.text}</span>
+                          );
+                        }
+                        const backgroundColor = piece.color
+                          ? highlightColorMeta(piece.color).soft
+                          : "rgba(250, 204, 21, 0.38)";
+                        return (
+                          <mark
+                            key={`${pieceIndex}-${piece.text}`}
+                            data-highlight-color={piece.color ?? undefined}
+                            data-search-match={
+                              piece.match ? "true" : undefined
+                            }
+                            style={{ backgroundColor, color: "inherit" }}
+                            className={`rounded-[2px] ${
+                              piece.match ? "ring-1 ring-yellow-300/80" : ""
+                            }`}
+                          >
+                            {piece.text}
+                          </mark>
+                        );
+                      })}
+                    </span>
                   );
                 })}
-              </button>
+              </span>
             );
           })}
         </p>
@@ -233,6 +295,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [resumeReady, setResumeReady] = useState(false);
   const [title, setTitle] = useState(book.title);
   const [moreOpen, setMoreOpen] = useState(false);
+  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [annotationsLoading, setAnnotationsLoading] = useState(true);
@@ -400,6 +463,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
     [resume.page, resume.sentence],
   );
 
+  const activeWordIndex =
+    providerActive && spokenSentence >= 0 ? player.activeWordIndex : -1;
   const activePdfSentence =
     spokenSentence >= 0 && pageIndex >= 0
       ? (pageSentenceLists[pageIndex]?.sentences[spokenSentence] ?? null)
@@ -574,7 +639,12 @@ export function Reader({ book }: { book: DocumentDetail }) {
   );
 
   const startBookPlayback = useCallback(
-    async (startPage: number, startSentence: number, autoplay = true) => {
+    async (
+      startPage: number,
+      startSentence: number,
+      autoplay = true,
+      startWordIndex?: number,
+    ) => {
       if (
         playbackPageLists.every((entry) => entry.sentences.every((s) => !s.trim()))
       ) {
@@ -588,6 +658,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           pages: playbackPageLists,
           startPage,
           startSentence,
+          startWordIndex,
           voiceId: player.voiceId,
           resolveVoice: autoVoiceFor,
         },
@@ -598,12 +669,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
   );
 
   const jumpToSentence = useCallback(
-    (targetPage: number, sentenceIndex: number) => {
+    (targetPage: number, sentenceIndex: number, wordIndex?: number) => {
       setError(null);
       setCurrentPage(targetPage);
-      void startBookPlayback(targetPage, sentenceIndex, true).catch((cause) => {
-        setError(errorMessage(cause));
-      });
+      void startBookPlayback(targetPage, sentenceIndex, true, wordIndex).catch(
+        (cause) => {
+          setError(errorMessage(cause));
+        },
+      );
     },
     [startBookPlayback],
   );
@@ -921,6 +994,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </div>
           <button
             type="button"
+            className="icon-button shrink-0"
+            aria-label="Appearance settings"
+            onClick={() => setAppearanceOpen(true)}
+          >
+            <PaletteIcon className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
             className={`icon-button shrink-0 ${currentBookmark ? "text-accent" : ""}`}
             aria-label={
               currentBookmark
@@ -1116,6 +1197,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   text={entry.text}
                   offset={sentenceOffsets[index] ?? 0}
                   activeGlobal={globalSentence}
+                  activeWordIndex={activeWordIndex}
                   highlights={highlights}
                   searchTerm={searchQuery}
                   activeSearch={
@@ -1181,6 +1263,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   ] ?? 0
                 }
                 activeGlobal={globalSentence}
+                activeWordIndex={activeWordIndex}
                 highlights={highlights}
                 searchTerm={searchQuery}
                 activeSearch={
@@ -1234,21 +1317,24 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </div>
 
           <div className="mt-3 flex items-center justify-between gap-2">
-            <button
-              type="button"
-              onClick={() => void downloadChapter()}
-              disabled={downloading || offline}
-              className="inline-flex min-w-0 items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11px] font-medium text-white/75 transition hover:border-accent/60 hover:text-accent disabled:opacity-60"
-            >
-              {offline ? (
-                <CheckIcon className="h-3.5 w-3.5 text-accent" />
-              ) : (
-                <DownloadIcon className="h-3.5 w-3.5" />
-              )}
-              <span className="truncate">
-                {downloading ? "Saving…" : offline ? "Chapter saved offline" : "Download Chapter for Offline"}
-              </span>
-            </button>
+            <div className="flex min-w-0 items-center gap-2">
+              <button
+                type="button"
+                onClick={() => void downloadChapter()}
+                disabled={downloading || offline}
+                className="inline-flex min-w-0 items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11px] font-medium text-white/75 transition hover:border-accent/60 hover:text-accent disabled:opacity-60"
+              >
+                {offline ? (
+                  <CheckIcon className="h-3.5 w-3.5 text-accent" />
+                ) : (
+                  <DownloadIcon className="h-3.5 w-3.5" />
+                )}
+                <span className="truncate">
+                  {downloading ? "Saving…" : offline ? "Chapter saved offline" : "Download Chapter for Offline"}
+                </span>
+              </button>
+              <SleepTimerButton className="shrink-0" />
+            </div>
 
             <div className="flex shrink-0 items-center gap-1">
               <button
@@ -1302,6 +1388,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
       )}
 
       <SpeedControl rate={player.rate} onChange={player.setRate} />
+
+      <AppearanceSettingsModal
+        open={appearanceOpen}
+        onClose={() => setAppearanceOpen(false)}
+      />
 
       {pendingSelection && (
         <SelectionToolbar

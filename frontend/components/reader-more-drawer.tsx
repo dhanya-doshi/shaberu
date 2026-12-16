@@ -4,6 +4,7 @@ import { useRouter } from "next/navigation";
 import { Component, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
+import { AppearanceSettingsPanel } from "@/components/appearance-settings";
 import {
   BookmarkIcon,
   CheckIcon,
@@ -16,6 +17,7 @@ import {
   TrashIcon,
   XIcon,
 } from "@/components/icons";
+import { SleepTimerPanel } from "@/components/sleep-timer-control";
 import {
   HIGHLIGHT_COLORS,
   highlightColorMeta,
@@ -487,7 +489,7 @@ export function ReaderMoreDrawer({
                 </span>
                 <input
                   type="checkbox"
-                  className="mt-0.5 accent-[#3B82F6]"
+                  className="mt-0.5 accent-accent"
                   checked={autoSkipOverrides.skipFrontMatter}
                   onChange={(event) =>
                     onAutoSkipChange({
@@ -523,7 +525,7 @@ export function ReaderMoreDrawer({
                 </span>
                 <input
                   type="checkbox"
-                  className="mt-0.5 accent-[#3B82F6]"
+                  className="mt-0.5 accent-accent"
                   checked={autoSkipOverrides.skipPageNumbers}
                   onChange={(event) =>
                     onAutoSkipChange({
@@ -542,7 +544,7 @@ export function ReaderMoreDrawer({
                 </span>
                 <input
                   type="checkbox"
-                  className="mt-0.5 accent-[#3B82F6]"
+                  className="mt-0.5 accent-accent"
                   checked={autoSkipOverrides.skipRepeatedHeadersFooters}
                   onChange={(event) =>
                     onAutoSkipChange({
@@ -561,6 +563,18 @@ export function ReaderMoreDrawer({
                 {annotationError}
               </p>
             )}
+          </section>
+
+          {/* Sleep timer */}
+          <section aria-label="Sleep Timer">
+            <SectionHeading title="Sleep Timer" />
+            <SleepTimerPanel />
+          </section>
+
+          {/* Appearance settings */}
+          <section aria-label="Appearance Settings">
+            <SectionHeading title="Appearance Settings" />
+            <AppearanceSettingsPanel />
           </section>
 
           {/* Rename book */}

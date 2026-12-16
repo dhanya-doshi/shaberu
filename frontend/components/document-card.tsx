@@ -171,7 +171,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
             ⋮
           </button>
           {menuOpen && (
-            <div className="absolute bottom-9 right-0 w-36 overflow-hidden rounded-xl border border-line bg-[#0b0b0b] py-1 text-xs shadow-xl">
+            <div className="absolute bottom-9 right-0 w-36 overflow-hidden rounded-xl border border-line bg-black py-1 text-xs shadow-xl">
               <button
                 type="button"
                 className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
@@ -200,7 +200,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
             onClick={() => setRenameOpen(false)}
           />
           <form
-            className="relative w-full max-w-md rounded-3xl border border-line bg-[#0a0a0a] p-6 shadow-2xl"
+            className="relative w-full max-w-md rounded-3xl border border-line bg-black p-6 shadow-2xl"
             onSubmit={handleRename}
           >
             <div className="flex items-start justify-between gap-4">
@@ -246,7 +246,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
             role="dialog"
             aria-modal="true"
             aria-labelledby="delete-title"
-            className="relative w-full max-w-md rounded-3xl border border-line bg-[#0a0a0a] p-6 shadow-2xl"
+            className="relative w-full max-w-md rounded-3xl border border-line bg-black p-6 shadow-2xl"
           >
             <div className="flex items-start justify-between gap-4">
               <h2 id="delete-title" className="text-lg font-semibold tracking-tight">

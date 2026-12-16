@@ -5,12 +5,16 @@ const config: Config = {
   theme: {
     extend: {
       colors: {
-        ink: "#000000",
-        paper: "#FFFFFF",
-        line: "#111111",
+        // Theme tokens resolve through CSS variables set by AppearanceProvider
+        // so every surface/panel/modal switches between Black & Blue and Warm.
+        black: "rgb(var(--shaberu-bg-rgb) / <alpha-value>)",
+        white: "rgb(var(--shaberu-ink-rgb) / <alpha-value>)",
+        ink: "rgb(var(--shaberu-bg-rgb) / <alpha-value>)",
+        paper: "rgb(var(--shaberu-ink-rgb) / <alpha-value>)",
+        line: "rgb(var(--shaberu-line-rgb) / <alpha-value>)",
         accent: {
-          DEFAULT: "#3B82F6",
-          strong: "#2563EB",
+          DEFAULT: "rgb(var(--shaberu-accent-rgb) / <alpha-value>)",
+          strong: "rgb(var(--shaberu-accent-strong-rgb) / <alpha-value>)",
         },
       },
       fontFamily: {

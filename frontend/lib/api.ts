@@ -11,10 +11,12 @@ import type {
   Progress,
   Recap,
   TextIngestResponse,
+  TimedSpeech,
   TocEntry,
   UploadResponse,
   VoicePreset,
   VoiceProfile,
+  WordBoundary,
 } from "./types";
 import {
   createLocalAnnotationId,
@@ -782,4 +784,68 @@ export async function synthesizeSpeech(
     throw new ApiError(await readError(response), response.status);
   }
   return response.blob();
+}
+
+function decodeBase64ToBytes(encoded: string): Uint8Array<ArrayBuffer> {
+  const normalized = String(encoded ?? "").replace(/\s+/g, "");
+  if (!normalized) return new Uint8Array(new ArrayBuffer(0));
+  const binary = atob(normalized);
+  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
+  for (let index = 0; index < binary.length; index += 1) {
+    bytes[index] = binary.charCodeAt(index);
+  }
+  return bytes;
+}
+
+export function normalizeTimedSpeechResponse(payload: unknown): TimedSpeech {
+  const root = asRecord(payload) ?? {};
+  const rawWords = Array.isArray(root.word_boundaries)
+    ? root.word_boundaries
+    : [];
+  const wordBoundaries: WordBoundary[] = [];
+  for (const entry of rawWords) {
+    const row = asRecord(entry);
+    if (!row) continue;
+    const text = firstString(row.text);
+    const offset = firstNumber(row.offset_ms, row.offset);
+    const duration = firstNumber(row.duration_ms, row.duration);
+    if (!text || offset === undefined || duration === undefined) continue;
+    wordBoundaries.push({
+      text,
+      offset_ms: Math.max(Math.round(offset), 0),
+      duration_ms: Math.max(Math.round(duration), 1),
+    });
+  }
+  const audioBase64 = firstString(root.audio_base64, root.audio);
+  if (!audioBase64) {
+    throw new ApiError("The speech response did not include audio.", 502);
+  }
+  return {
+    blob: new Blob([decodeBase64ToBytes(audioBase64)], { type: "audio/mpeg" }),
+    wordBoundaries,
+    durationMs: firstNumber(root.duration_ms) ?? null,
+  };
+}
+
+export async function synthesizeSpeechTimed(
+  text: string,
+  voiceId: string,
+  options?: { rate?: string; pitch?: string },
+): Promise<TimedSpeech> {
+  const body: Record<string, string> = { text, voice_id: voiceId };
+  if (options?.rate) body.rate = options.rate;
+  if (options?.pitch) body.pitch = options.pitch;
+  const headers = new Headers(jsonInit(body).headers);
+  for (const [name, value] of Object.entries(getRequestHeaders())) {
+    headers.set(name, value);
+  }
+  const response = await fetch(`${API_URL}/api/tts/speak/timed`, {
+    ...jsonInit(body),
+    headers,
+  });
+  if (!response.ok) {
+    throw new ApiError(await readError(response), response.status);
+  }
+  const payload: unknown = await response.json();
+  return normalizeTimedSpeechResponse(payload);
 }

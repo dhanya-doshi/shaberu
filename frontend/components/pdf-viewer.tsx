@@ -6,6 +6,7 @@ import { Document, Page, pdfjs } from "react-pdf";
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 
+import { useAppearance } from "@/components/appearance-provider";
 import { getRequestHeaders } from "@/lib/identity";
 import { highlightColorMeta } from "@/lib/annotations";
 import type { Highlight } from "@/lib/types";
@@ -107,6 +108,12 @@ export function PdfViewer({
   searchTerm = null,
   onTextSelect,
 }: PdfViewerProps) {
+  const { settings: appearance } = useAppearance();
+  const pdfThemeClass = appearance.applyThemeToPdf
+    ? appearance.theme === "warm"
+      ? "pdf-theme-warm"
+      : "pdf-theme-black-blue"
+    : "";
   const containerRef = useRef<HTMLDivElement | null>(null);
   const highlightRef = useRef<HTMLDivElement | null>(null);
   const [source, setSource] = useState<ArrayBuffer | null>(null);
@@ -333,7 +340,7 @@ export function PdfViewer({
     >
       {loading || !source ? (
         <div
-          className="mx-auto flex items-center justify-center rounded-xl border border-line bg-white/[0.03]"
+          className={`mx-auto flex items-center justify-center rounded-xl border border-line bg-white/[0.03] ${pdfThemeClass}`}
           style={{ width: pageWidth, height: Math.round(pageWidth * 1.3) }}
         >
           <span className="h-6 w-6 animate-spin rounded-full border-2 border-white/30 border-t-white" />
@@ -349,7 +356,12 @@ export function PdfViewer({
           onLoadError={() => setError("Could not render this PDF.")}
           loading={<span className="text-xs text-white/50">Loading PDF…</span>}
         >
-          <div className="relative mx-auto w-fit overflow-hidden rounded-xl border border-line bg-white shadow-2xl">
+          <div
+            data-pdf-theme={
+              appearance.applyThemeToPdf ? appearance.theme : "none"
+            }
+            className={`pdf-page-frame relative mx-auto w-fit overflow-hidden rounded-xl border border-line shadow-2xl ${pdfThemeClass}`}
+          >
             <Page
               pageNumber={pageNumber}
               width={pageWidth}
