@@ -1,5 +1,7 @@
 "use client";
 
+import { useEffect } from "react";
+
 import {
   HIGHLIGHT_COLORS,
   HIGHLIGHT_COLOR_META,
@@ -37,11 +39,46 @@ export function SelectionToolbar({
     ? Math.min(selection.rect.bottom + 10, viewportHeight - 70)
     : Math.max(selection.rect.top - 10, 70);
 
+  useEffect(() => {
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (
+        target instanceof Element &&
+        target.closest('[data-selection-toolbar="true"]')
+      ) {
+        return;
+      }
+      onDismiss();
+    };
+    const handleSelectionChange = () => {
+      const active = window.getSelection();
+      if (
+        !active ||
+        active.isCollapsed ||
+        active.rangeCount === 0 ||
+        !active.toString().trim()
+      ) {
+        onDismiss();
+      }
+    };
+    document.addEventListener("pointerdown", handlePointerDown, true);
+    document.addEventListener("selectionchange", handleSelectionChange);
+    return () => {
+      document.removeEventListener("pointerdown", handlePointerDown, true);
+      document.removeEventListener("selectionchange", handleSelectionChange);
+    };
+  }, [onDismiss]);
+
   return (
     <div
       role="toolbar"
       aria-label="Highlight color picker"
+      data-selection-toolbar="true"
       onMouseDown={(event) => event.preventDefault()}
+      onPointerDown={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+      }}
       onTouchStart={(event) => event.stopPropagation()}
       className="fixed z-[55] -translate-x-1/2 -translate-y-full rounded-2xl border border-line bg-black/95 px-3 py-2 shadow-2xl backdrop-blur"
       style={{ left, top }}

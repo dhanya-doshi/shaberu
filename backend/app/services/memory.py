@@ -25,6 +25,7 @@ from google import genai
 from google.genai import types
 
 from app.config import get_settings
+from app.services.highlights import resolve_highlight_state
 from app.services.identity import Identity
 from app.services.parser import ParsedDocument
 from supabase import Client, create_client
@@ -937,6 +938,52 @@ class MemoryService:
                 ) from exc
             return self._local_highlights_for(document_id)
 
+    def _persist_highlight_resolution(
+        self,
+        document_id: str,
+        existing: Sequence[dict[str, Any]],
+        resolved: Sequence[dict[str, Any]],
+    ) -> None:
+        """Apply the diff between existing and resolved highlight rows."""
+        existing_by_id = {
+            str(row.get("id")): row for row in existing if row.get("id")
+        }
+        resolved_by_id = {
+            str(row.get("id")): row for row in resolved if row.get("id")
+        }
+        for row_id in existing_by_id.keys() - resolved_by_id.keys():
+            self._run(
+                self.client.table("document_highlights")
+                .delete()
+                .eq("document_id", document_id)
+                .eq("id", row_id),
+                "delete highlight",
+            )
+        for row_id, row in resolved_by_id.items():
+            previous = existing_by_id.get(row_id)
+            if previous is None:
+                continue
+            changes = {
+                field: row.get(field)
+                for field in ("page_number", "text", "color", "offsets")
+                if previous.get(field) != row.get(field)
+            }
+            if changes:
+                self._run(
+                    self.client.table("document_highlights")
+                    .update(changes)
+                    .eq("document_id", document_id)
+                    .eq("id", row_id),
+                    "update highlight",
+                )
+        inserts = [
+            {**row, "document_id": document_id}
+            for row_id, row in resolved_by_id.items()
+            if row_id not in existing_by_id
+        ]
+        if inserts:
+            self._insert("document_highlights", inserts)
+
     def add_highlight(
         self,
         document_id: str,
@@ -947,7 +994,12 @@ class MemoryService:
         offsets: dict[str, Any] | None = None,
         identity: Identity | None = None,
     ) -> dict[str, Any]:
-        """Save a colored highlight anchored to a page."""
+        """Save a colored highlight anchored to a page.
+
+        Saving over an existing highlight replaces the color in place and
+        splits any partially covered interval so no duplicate/overlapping
+        rows survive.
+        """
         clean_text = (text or "").strip()
         if not clean_text:
             raise MemoryError("Highlight text is required.")
@@ -967,15 +1019,25 @@ class MemoryService:
         if self._use_memory_store():
             if self._get_local(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
-            self._local_highlights.setdefault(document_id, []).append(row)
-            return dict(row)
+            existing = self._local_highlights.get(document_id, [])
+            resolution = resolve_highlight_state(existing, row)
+            self._local_highlights[document_id] = [
+                dict(item) for item in resolution.rows
+            ]
+            return dict(resolution.applied)
 
         try:
             if self._fetch_document(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
-            created = self._insert("document_highlights", [row])
-            self._local_highlights.setdefault(document_id, []).append(dict(row))
-            return created[0] if created else dict(row)
+            existing = self.list_highlights(document_id, identity)
+            resolution = resolve_highlight_state(existing, row)
+            self._persist_highlight_resolution(
+                document_id, existing, resolution.rows
+            )
+            self._local_highlights[document_id] = [
+                dict(item) for item in resolution.rows
+            ]
+            return dict(resolution.applied)
         except DocumentNotFoundError:
             raise
         except MemoryError as exc:
@@ -986,8 +1048,12 @@ class MemoryService:
                 raise DocumentNotFoundError(
                     f"Document {document_id} was not found."
                 ) from exc
-            self._local_highlights.setdefault(document_id, []).append(row)
-            return dict(row)
+            existing = self._local_highlights.get(document_id, [])
+            resolution = resolve_highlight_state(existing, row)
+            self._local_highlights[document_id] = [
+                dict(item) for item in resolution.rows
+            ]
+            return dict(resolution.applied)
 
     def delete_highlight(
         self,

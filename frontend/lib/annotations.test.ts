@@ -22,6 +22,7 @@ import {
   readAutoSkipOverrides,
   readLocalBookmarks,
   readLocalHighlights,
+  resolveHighlightIntervals,
   searchBook,
   writeAutoSkipOverrides,
   writeLocalBookmarks,
@@ -235,6 +236,90 @@ describe("highlight and bookmark helpers", () => {
     expect(colored?.highlightId).toBe("a");
     const matched = segments.find((segment) => segment.match);
     expect(matched?.text).toBe("swims");
+  });
+
+  it("replaces overlapping highlight intervals and splits sub-ranges", () => {
+    const original = highlight({
+      id: "h1",
+      page_number: 1,
+      text: "because it is much easier",
+      color: "yellow",
+      offsets: { start: 0, end: 25, sentence: 0 },
+    });
+    const created = highlight({
+      id: "h2",
+      page_number: 1,
+      text: "is much",
+      color: "blue",
+      offsets: { start: 11, end: 18, sentence: 0 },
+    });
+
+    const resolved = resolveHighlightIntervals([original], created);
+
+    expect(resolved.highlights).toHaveLength(3);
+    expect(
+      resolved.highlights.map((row) => [
+        row.text,
+        row.color,
+        row.offsets.start,
+        row.offsets.end,
+      ]),
+    ).toEqual(
+      expect.arrayContaining([
+        ["is much", "blue", 11, 18],
+        ["because it", "yellow", 0, 10],
+        ["easier", "yellow", 19, 25],
+      ]),
+    );
+    expect(new Set(resolved.highlights.map((row) => row.id)).size).toBe(3);
+
+    const rightFragment = resolved.highlights.find(
+      (row) =>
+        row.offsets.start === 19 && row.offsets.end === 25,
+    );
+    expect(rightFragment).toBeDefined();
+    const recolored = resolveHighlightIntervals(
+      resolved.highlights,
+      highlight({
+        id: "h3",
+        page_number: 1,
+        text: "easier",
+        color: "pink",
+        offsets: { start: 19, end: 25, sentence: 0 },
+      }),
+    );
+    const recoloredRows = recolored.highlights.filter(
+      (row) => row.offsets.start === 19 && row.offsets.end === 25,
+    );
+    expect(recoloredRows).toHaveLength(1);
+    expect(recoloredRows[0]).toMatchObject({
+      id: rightFragment?.id,
+      text: "easier",
+      color: "pink",
+    });
+    expect(recolored.applied.id).toBe(rightFragment?.id);
+    expect(recolored.highlights).toHaveLength(3);
+
+    const overwritten = resolveHighlightIntervals(
+      resolved.highlights,
+      highlight({
+        id: "h4",
+        page_number: 1,
+        text: "is much",
+        color: "green",
+        offsets: { start: 11, end: 18, sentence: 0 },
+      }),
+    );
+    const overwrittenRows = overwritten.highlights.filter(
+      (row) => row.offsets.start === 11 && row.offsets.end === 18,
+    );
+    expect(overwrittenRows).toHaveLength(1);
+    expect(overwrittenRows[0]).toMatchObject({
+      id: "h2",
+      text: "is much",
+      color: "green",
+    });
+    expect(overwritten.highlights).toHaveLength(3);
   });
 
   it("persists local highlight and bookmark fallbacks", () => {

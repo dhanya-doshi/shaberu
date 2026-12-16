@@ -526,6 +526,271 @@ export function writeLocalHighlights(
   }
 }
 
+interface ParsedHighlightInterval {
+  start: number;
+  end: number;
+  sentence: number | null;
+}
+
+function highlightInterval(
+  highlight: Highlight,
+): ParsedHighlightInterval | null {
+  const offsets = highlight.offsets ?? {};
+  const rawStart = offsets.start ?? offsets.start_offset;
+  const rawEnd = offsets.end ?? offsets.end_offset;
+  const start = Number(rawStart);
+  const end = Number(rawEnd);
+  if (
+    rawStart === undefined ||
+    rawEnd === undefined ||
+    !Number.isFinite(start) ||
+    !Number.isFinite(end) ||
+    start < 0 ||
+    end <= start
+  ) {
+    return null;
+  }
+  const rawSentence =
+    offsets.sentence ?? offsets.sentence_index ?? offsets.sentenceIndex;
+  const sentenceNumber = Number(rawSentence);
+  const sentence =
+    rawSentence !== undefined &&
+    rawSentence !== null &&
+    Number.isFinite(sentenceNumber) &&
+    sentenceNumber >= 0
+      ? Math.trunc(sentenceNumber)
+      : null;
+  return { start: Math.trunc(start), end: Math.trunc(end), sentence };
+}
+
+function normalizedHighlightText(value: string): string {
+  return String(value ?? "").replace(/\s+/g, " ").trim();
+}
+
+function hasStoredRects(highlight: Highlight): boolean {
+  const rects = highlight.offsets?.rects;
+  return Array.isArray(rects) && rects.length > 0;
+}
+
+function cloneHighlight(highlight: Highlight): Highlight {
+  return { ...highlight, offsets: { ...(highlight.offsets ?? {}) } };
+}
+
+function trimmedHighlightFragment(
+  sourceText: string,
+  baseStart: number,
+  baseEnd: number,
+  start: number,
+  end: number,
+): { text: string; start: number; end: number } | null {
+  const source = String(sourceText ?? "");
+  const raw = source.slice(
+    Math.max(0, start - baseStart),
+    Math.max(start - baseStart, end - baseStart),
+  );
+  if (!raw) return null;
+  const leading = raw.length - raw.trimStart().length;
+  const trailing = raw.length - raw.trimEnd().length;
+  const text = raw.trim();
+  if (!text) return null;
+  const adjustedStart = start + leading;
+  let adjustedEnd = end - trailing;
+  if (adjustedEnd <= adjustedStart) {
+    adjustedEnd = Math.min(baseEnd, adjustedStart + text.length);
+  }
+  if (adjustedEnd <= adjustedStart) return null;
+  return { text, start: adjustedStart, end: adjustedEnd };
+}
+
+function fragmentHighlight(
+  base: Highlight,
+  id: string,
+  start: number,
+  end: number,
+  text: string,
+  sentence: number | null,
+): Highlight {
+  const offsets: Record<string, unknown> = { ...(base.offsets ?? {}) };
+  if ("start_offset" in offsets || "end_offset" in offsets) {
+    offsets.start_offset = start;
+    offsets.end_offset = end;
+  }
+  offsets.start = start;
+  offsets.end = end;
+  // Stored rects described the full pre-split highlight; render fragments
+  // from their exact offsets instead of reusing stale geometry.
+  delete offsets.rects;
+  if (sentence !== null) offsets.sentence = sentence;
+  return { ...base, id, text, offsets };
+}
+
+export interface HighlightResolution {
+  highlights: Highlight[];
+  applied: Highlight;
+}
+
+/**
+ * Apply an incoming highlight over existing rows.
+ *
+ * Exact overlaps update the existing row in place (same id, new color), while
+ * partial overlaps split the older interval into surviving fragments. This
+ * keeps each word in a single color and avoids duplicate entries in storage.
+ */
+export function resolveHighlightIntervals(
+  existing: Highlight[],
+  incoming: Highlight,
+): HighlightResolution {
+  const newRow = cloneHighlight(incoming);
+  const incomingInterval = highlightInterval(newRow);
+  const newText = normalizedHighlightText(newRow.text);
+  const rows = (existing ?? [])
+    .filter((row) => row && row.id !== newRow.id)
+    .map((row) => cloneHighlight(row));
+
+  const result: Highlight[] = [];
+  const seenIds = new Set<string>();
+  let placed = false;
+  let applied: Highlight | null = null;
+
+  const addRow = (row: Highlight) => {
+    if (!row.id || seenIds.has(row.id)) return;
+    seenIds.add(row.id);
+    result.push(row);
+  };
+
+  const updateFromIncoming = (base: Highlight): Highlight => ({
+    ...newRow,
+    id: base.id,
+    document_id: base.document_id || newRow.document_id,
+    created_at: base.created_at ?? newRow.created_at,
+  });
+
+  for (const row of rows) {
+    if (Number(row.page_number) !== Number(newRow.page_number)) {
+      addRow(row);
+      continue;
+    }
+    const oldInterval = highlightInterval(row);
+    const oldText = normalizedHighlightText(row.text);
+    const emitted: Highlight[] = [];
+    let replaced = false;
+
+    if (oldInterval && incomingInterval) {
+      // Sentence-relative (Clean Text View) and page-relative (PDF) offsets
+      // must never be compared with each other.
+      const compatible = oldInterval.sentence === incomingInterval.sentence;
+      if (compatible) {
+        const overlapStart = Math.max(oldInterval.start, incomingInterval.start);
+        const overlapEnd = Math.min(oldInterval.end, incomingInterval.end);
+        if (overlapStart < overlapEnd) {
+          if (
+            oldInterval.start === incomingInterval.start &&
+            oldInterval.end === incomingInterval.end
+          ) {
+            if (!placed) {
+              const updated = updateFromIncoming(row);
+              placed = true;
+              applied = updated;
+              emitted.push(updated);
+            }
+            replaced = true;
+          } else {
+            const left = trimmedHighlightFragment(
+              row.text,
+              oldInterval.start,
+              oldInterval.end,
+              oldInterval.start,
+              Math.min(incomingInterval.start, oldInterval.end),
+            );
+            const right = trimmedHighlightFragment(
+              row.text,
+              oldInterval.start,
+              oldInterval.end,
+              Math.max(incomingInterval.end, oldInterval.start),
+              oldInterval.end,
+            );
+            const fragments = [left, right].filter(
+              (fragment): fragment is NonNullable<typeof fragment> =>
+                fragment !== null,
+            );
+            fragments.forEach((fragment, index) => {
+              emitted.push(
+                fragmentHighlight(
+                  row,
+                  index === 0
+                    ? row.id
+                    : createLocalAnnotationId("highlight"),
+                  fragment.start,
+                  fragment.end,
+                  fragment.text,
+                  oldInterval.sentence,
+                ),
+              );
+            });
+            replaced = true;
+          }
+        }
+      }
+    } else if (newText && oldText) {
+      if (oldText === newText) {
+        if (!placed) {
+          const updated = updateFromIncoming(row);
+          placed = true;
+          applied = updated;
+          emitted.push(updated);
+        }
+        replaced = true;
+      } else if (newText.includes(oldText) && !oldInterval) {
+        // The incoming highlight fully covers the older text highlight.
+        replaced = true;
+      } else if (
+        newText.length > 0 &&
+        oldText.includes(newText) &&
+        !newText.includes(oldText) &&
+        !incomingInterval
+      ) {
+        replaced = true;
+        if (!hasStoredRects(row)) {
+          const index = oldText.indexOf(newText);
+          const fragments: Array<{ text: string; keepId: boolean }> = [];
+          if (index > 0) {
+            const prefix = oldText.slice(0, index).trim();
+            if (prefix) fragments.push({ text: prefix, keepId: true });
+          }
+          const tail = oldText.slice(index + newText.length).trim();
+          if (tail) fragments.push({ text: tail, keepId: false });
+          fragments.forEach((fragment) => {
+            emitted.push({
+              ...row,
+              id: fragment.keepId
+                ? row.id
+                : createLocalAnnotationId("highlight"),
+              text: fragment.text,
+              offsets: { ...(row.offsets ?? {}) },
+            });
+          });
+        }
+      }
+    }
+
+    if (replaced) {
+      emitted.forEach(addRow);
+    } else {
+      addRow(row);
+    }
+  }
+
+  if (!placed) {
+    if (!result.some((row) => row.id === newRow.id)) {
+      result.push(newRow);
+    }
+    applied =
+      result.find((row) => row.id === newRow.id) ?? newRow;
+  }
+
+  return { highlights: result, applied: applied ?? newRow };
+}
+
 export function readLocalBookmarks(
   documentId: string,
   storage: StringStorage | null = browserStorage(),
