@@ -6,7 +6,11 @@ import { useCallback, useEffect, useState } from "react";
 
 import { Reader } from "@/components/reader";
 import { ApiError, errorMessage, getDocument } from "@/lib/api";
-import { removeCachedDocument } from "@/lib/library-cache";
+import {
+  readCachedDocument,
+  removeCachedDocument,
+  writeCachedDocument,
+} from "@/lib/library-cache";
 import type { DocumentDetail } from "@/lib/types";
 
 const STALE_MESSAGE =
@@ -27,15 +31,26 @@ export default function ReadPage() {
     setLoading(true);
     getDocument(documentId)
       .then((data) => {
-        if (!cancelled) setDocument(data);
+        if (cancelled) return;
+        setDocument(data);
+        writeCachedDocument(data);
       })
       .catch((cause) => {
         if (cancelled) return;
         // A 404 means the item only ever lived in temporary server memory (or
-        // in a stale browser cache). Show an actionable message instead of a
-        // generic failure.
+        // in a stale browser cache). Prefer the locally cached pages so the
+        // reader still opens; otherwise show the actionable stale message.
         if (cause instanceof ApiError && cause.status === 404) {
-          setStale(true);
+          const cached = readCachedDocument(documentId);
+          if (cached) {
+            // The PDF proxy depends on the same missing record, so start in
+            // Clean Text View with the cached page text.
+            setDocument({ ...cached, pdf_url: null });
+            setStale(false);
+            setError(null);
+          } else {
+            setStale(true);
+          }
         } else {
           setError(errorMessage(cause));
         }

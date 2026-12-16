@@ -1,12 +1,40 @@
-import type { DocumentSummary } from "./types";
+import type {
+  DocumentDetail,
+  DocumentSummary,
+  PageText,
+  Progress,
+  TocEntry,
+} from "./types";
 
 /** localStorage key shared by the library page and mutation helpers. */
 export const LIBRARY_CACHE_KEY = "shaberu_library_cache";
 const CACHE_VERSION = 1;
 
+/** Per-document page cache so a temporary-memory 404 still opens offline. */
+export const DOCUMENT_CACHE_PREFIX = "shaberu_document_cache.";
+const DOCUMENT_CACHE_VERSION = 1;
+
 interface LibraryCachePayload {
   version: number;
   documents: DocumentSummary[];
+  cachedAt: string;
+}
+
+interface CachedDocumentRecord {
+  version: number;
+  id: string;
+  title?: string;
+  source_type?: string;
+  source_url?: string | null;
+  total_pages?: number;
+  word_count?: number;
+  created_at?: string | null;
+  updated_at?: string | null;
+  last_opened_at?: string | null;
+  pages: PageText[];
+  progress?: Progress | null;
+  pdf_url?: string | null;
+  toc?: TocEntry[];
   cachedAt: string;
 }
 
@@ -144,6 +172,192 @@ export function upsertCachedDocument(document: DocumentSummary): void {
 /** Remove one cached row after a delete so it never flashes back. */
 export function removeCachedDocument(id: string): void {
   const documents = readLibraryCache();
-  if (!documents) return;
-  writeLibraryCache(documents.filter((document) => document.id !== id));
+  if (documents) {
+    writeLibraryCache(documents.filter((document) => document.id !== id));
+  }
+  removeCachedDocumentPages(id);
+}
+
+// ---------------------------------------------------------------------------
+// Per-document page snapshot cache (localStorage, keyed by document id)
+// ---------------------------------------------------------------------------
+
+function documentCacheKey(id: string): string {
+  return `${DOCUMENT_CACHE_PREFIX}${id.trim()}`;
+}
+
+function normalizeCachedPages(value: unknown): PageText[] {
+  if (!Array.isArray(value)) return [];
+  const pages: PageText[] = [];
+  value.forEach((entry, index) => {
+    if (typeof entry === "string") {
+      pages.push({ page: index + 1, text: entry });
+      return;
+    }
+    const row = asRecord(entry);
+    if (!row) return;
+    const rawPage = Number(row.page ?? row.page_number ?? index + 1);
+    const page =
+      Number.isFinite(rawPage) && rawPage >= 1 ? Math.trunc(rawPage) : index + 1;
+    const text =
+      typeof row.text === "string"
+        ? row.text
+        : typeof row.content === "string"
+          ? row.content
+          : "";
+    pages.push({ page, text });
+  });
+  return pages.sort((left, right) => left.page - right.page);
+}
+
+function readCachedDocumentRecord(id: string): CachedDocumentRecord | null {
+  if (typeof window === "undefined") return null;
+  const cleanId = (id ?? "").trim();
+  if (!cleanId) return null;
+  try {
+    const raw = window.localStorage.getItem(documentCacheKey(cleanId));
+    if (!raw) return null;
+    const parsed = asRecord(JSON.parse(raw));
+    if (!parsed) return null;
+    const nested = asRecord(parsed.document);
+    const source = nested ?? parsed;
+    const pages = normalizeCachedPages(
+      source.pages ?? parsed.pages ?? nested?.pages,
+    );
+    if (pages.length === 0) return null;
+    return {
+      version: Number(source.version ?? parsed.version) || DOCUMENT_CACHE_VERSION,
+      id: nonEmptyString(source.id) ?? nonEmptyString(parsed.id) ?? cleanId,
+      title: nonEmptyString(source.title) ?? undefined,
+      source_type: nonEmptyString(source.source_type) ?? undefined,
+      source_url:
+        typeof source.source_url === "string" ? source.source_url : null,
+      total_pages:
+        typeof source.total_pages === "number" ? source.total_pages : pages.length,
+      word_count:
+        typeof source.word_count === "number" ? source.word_count : undefined,
+      created_at: typeof source.created_at === "string" ? source.created_at : null,
+      updated_at: typeof source.updated_at === "string" ? source.updated_at : null,
+      last_opened_at:
+        typeof source.last_opened_at === "string"
+          ? source.last_opened_at
+          : null,
+      pages,
+      progress:
+        source.progress && typeof source.progress === "object"
+          ? (source.progress as Progress)
+          : null,
+      pdf_url: typeof source.pdf_url === "string" ? source.pdf_url : null,
+      toc: Array.isArray(source.toc) ? (source.toc as TocEntry[]) : [],
+      cachedAt:
+        typeof parsed.cachedAt === "string"
+          ? parsed.cachedAt
+          : new Date().toISOString(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function writeCachedDocumentRecord(record: CachedDocumentRecord): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(
+      documentCacheKey(record.id),
+      JSON.stringify(record),
+    );
+  } catch {
+    // Caching is best-effort; quota limits must never break reading.
+  }
+}
+
+/** Read cached pages for one document (returns ``null`` when none exist). */
+export function readCachedDocumentPages(id: string): PageText[] | null {
+  const record = readCachedDocumentRecord(id);
+  return record ? record.pages : null;
+}
+
+/** Persist just the page text for a document while keeping its metadata. */
+export function writeCachedDocumentPages(id: string, pages: PageText[]): void {
+  const cleanId = (id ?? "").trim();
+  if (!cleanId) return;
+  const normalized = normalizeCachedPages(pages);
+  if (normalized.length === 0) return;
+  const existing = readCachedDocumentRecord(cleanId);
+  writeCachedDocumentRecord({
+    ...(existing ?? {
+      version: DOCUMENT_CACHE_VERSION,
+      id: cleanId,
+      source_type: "txt",
+      source_url: null,
+      created_at: null,
+      progress: null,
+      pdf_url: null,
+      toc: [],
+    }),
+    id: cleanId,
+    pages: normalized,
+    total_pages: normalized.length,
+    cachedAt: new Date().toISOString(),
+  });
+}
+
+/** Cache a fully loaded document so a later 404 can render its pages. */
+export function writeCachedDocument(document: DocumentDetail): void {
+  const id = (document.id || document.document_id || "").trim();
+  if (!id) return;
+  const pages = normalizeCachedPages(document.pages);
+  if (pages.length === 0) return;
+  writeCachedDocumentRecord({
+    version: DOCUMENT_CACHE_VERSION,
+    id,
+    title: document.title,
+    source_type: document.source_type,
+    source_url: document.source_url ?? null,
+    total_pages: document.total_pages || pages.length,
+    word_count: document.word_count,
+    created_at: document.created_at ?? null,
+    updated_at: document.updated_at ?? null,
+    last_opened_at: document.last_opened_at ?? null,
+    pages,
+    progress: document.progress ?? null,
+    pdf_url: document.pdf_url ?? null,
+    toc: document.toc ?? [],
+    cachedAt: new Date().toISOString(),
+  });
+}
+
+/** Rebuild a readable document from the local page cache + library summary. */
+export function readCachedDocument(id: string): DocumentDetail | null {
+  const cleanId = (id ?? "").trim();
+  const record = readCachedDocumentRecord(cleanId);
+  if (!record) return null;
+  const summary = readLibraryCache()?.find((document) => document.id === cleanId);
+  return {
+    id: cleanId,
+    document_id: cleanId,
+    title: summary?.title ?? record.title ?? "Untitled document",
+    source_type: summary?.source_type ?? record.source_type ?? "txt",
+    source_url: summary?.source_url ?? record.source_url ?? null,
+    total_pages: record.pages.length,
+    word_count: record.word_count ?? summary?.word_count ?? 0,
+    created_at: summary?.created_at ?? record.created_at ?? null,
+    updated_at: summary?.updated_at ?? record.updated_at ?? null,
+    last_opened_at: summary?.last_opened_at ?? record.last_opened_at ?? null,
+    pages: record.pages,
+    progress: record.progress ?? null,
+    pdf_url: record.pdf_url ?? null,
+    toc: record.toc ?? [],
+  };
+}
+
+export function removeCachedDocumentPages(id: string): void {
+  if (typeof window === "undefined") return;
+  const cleanId = (id ?? "").trim();
+  if (!cleanId) return;
+  try {
+    window.localStorage.removeItem(documentCacheKey(cleanId));
+  } catch {
+    // Ignore storage failures.
+  }
 }

@@ -966,9 +966,30 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const playFromUrl = useCallback(
     async (url: string, options?: { meta?: PlaybackMeta }) => {
-      const response = await fetch(url);
+      let target = url;
+      try {
+        const parsed = new URL(
+          url,
+          typeof window !== "undefined"
+            ? window.location.origin
+            : "http://localhost",
+        );
+        target = `${parsed.pathname}${parsed.search}`;
+      } catch {
+        // Keep the raw URL when it cannot be parsed.
+      }
+      let response: Response;
+      try {
+        response = await fetch(url);
+      } catch (cause) {
+        const detail =
+          cause instanceof Error ? cause.message : String(cause);
+        throw new Error(`GET ${target} → network error: ${detail}`);
+      }
       if (!response.ok) {
-        throw new Error("Could not load the audio file.");
+        throw new Error(
+          `GET ${target} → HTTP ${response.status}: Could not load the audio file.`,
+        );
       }
       const blob = await response.blob();
       await playBlob(blob, { meta: options?.meta });
