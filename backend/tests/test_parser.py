@@ -8,6 +8,7 @@ import fitz
 import pytest
 from app.services import parser
 from docx import Document as DocxDocument
+from PIL import Image
 
 
 def build_pdf(pages: list[str]) -> bytes:
@@ -20,6 +21,23 @@ def build_pdf(pages: list[str]) -> bytes:
         return document.tobytes()
     finally:
         document.close()
+
+
+def test_render_pdf_cover_returns_bounded_webp() -> None:
+    cover = parser.render_pdf_cover(build_pdf(["Cover page content."]))
+
+    assert cover[:4] == b"RIFF"
+    assert cover[8:12] == b"WEBP"
+    assert len(cover) <= 60_000
+    with Image.open(io.BytesIO(cover)) as image:
+        assert image.format == "WEBP"
+        assert image.width <= 480
+        assert image.height >= 1
+
+
+def test_render_pdf_cover_rejects_invalid_pdf() -> None:
+    with pytest.raises(parser.ParserError):
+        parser.render_pdf_cover(b"not a pdf")
 
 
 def build_docx(paragraphs: list[str], rows: list[list[str]] | None = None) -> bytes:

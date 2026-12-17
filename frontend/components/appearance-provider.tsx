@@ -17,12 +17,16 @@ import {
   writeAppearanceSettings,
   type AppearanceSettings,
 } from "@/lib/appearance";
+import { runThemeWipe, type WipeOrigin } from "@/lib/radial-theme";
 
 interface AppearanceContextValue {
   settings: AppearanceSettings;
   /** True after the saved client preferences have loaded from localStorage. */
   ready: boolean;
-  updateSettings: (patch: Partial<AppearanceSettings>) => void;
+  updateSettings: (
+    patch: Partial<AppearanceSettings>,
+    origin?: WipeOrigin,
+  ) => void;
   resetSettings: () => void;
 }
 
@@ -67,13 +71,22 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
     applyDocumentAppearance(settings);
   }, [settings]);
 
-  const updateSettings = useCallback((patch: Partial<AppearanceSettings>) => {
-    setSettings((previous) => {
-      const next = writeAppearanceSettings({ ...previous, ...patch });
-      applyDocumentAppearance(next);
-      return next;
-    });
-  }, []);
+  const updateSettings = useCallback(
+    (patch: Partial<AppearanceSettings>, origin?: WipeOrigin) => {
+      const next = writeAppearanceSettings({ ...settings, ...patch });
+      const themeChanged = Boolean(patch.theme && patch.theme !== settings.theme);
+      if (themeChanged && origin) {
+        runThemeWipe(
+          () => setSettings(next),
+          origin,
+          next.theme === "warm" ? "#F5EBDD" : "#000000",
+        );
+        return;
+      }
+      setSettings(next);
+    },
+    [settings],
+  );
 
   const resetSettings = useCallback(() => {
     const next = writeAppearanceSettings({ ...DEFAULT_APPEARANCE });

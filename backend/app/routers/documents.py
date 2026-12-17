@@ -298,10 +298,21 @@ def ingest_url(payload: UrlRequest, identity: IdentityDep) -> ArticleResponse:
 )
 def list_documents(service: MemoryDep, identity: IdentityDep) -> list[DocumentSummary]:
     documents = service.list_documents(identity)
-    return [
-        DocumentSummary.model_validate(_normalized_document(row))
-        for row in documents
-    ]
+    summaries: list[DocumentSummary] = []
+    for row in documents:
+        normalized = _normalized_document(row)
+        document_id = str(normalized.get("id") or "")
+        normalized.pop("pdf_path", None)
+        normalized.pop("cover_path", None)
+        try:
+            normalized["cover_url"] = _resolve_cover_url(
+                service, document_id, row if isinstance(row, dict) else None
+            )
+        except Exception as exc:  # noqa: BLE001 - metadata must never break the list
+            logger.warning("Could not resolve cover metadata for %s: %s", document_id, exc)
+            normalized["cover_url"] = None
+        summaries.append(DocumentSummary.model_validate(normalized))
+    return summaries
 
 
 @router.post(
@@ -347,6 +358,7 @@ def get_document(
     document = _normalized_document(result.get("document"), document_id)
     stored_toc = document.pop("toc", None)
     document.pop("pdf_path", None)
+    document.pop("cover_path", None)
     toc = [TocEntry(**entry) for entry in normalize_toc(stored_toc)]
     source_url = document.get("source_url")
     if isinstance(source_url, str) and source_url.strip().lower().startswith(
@@ -365,6 +377,9 @@ def get_document(
             pdf_url = resolver(document_id, raw_document)
         except Exception as exc:  # noqa: BLE001 - signing must never block opening
             logger.warning("Could not build a PDF URL for %s: %s", document_id, exc)
+    cover_url = _resolve_cover_url(
+        service, document_id, raw_document if isinstance(raw_document, dict) else None
+    )
     try:
         return DocumentDetail(
             **document,
@@ -372,6 +387,7 @@ def get_document(
             progress=progress,
             toc=toc,
             pdf_url=pdf_url,
+            cover_url=cover_url,
         )
     except ValueError as exc:
         # Last-resort guard: never surface response-validation details as 500.
@@ -388,7 +404,38 @@ def get_document(
             progress=progress,
             toc=toc,
             pdf_url=pdf_url,
+            cover_url=cover_url,
         )
+
+
+@router.get(
+    "/{document_id}/cover",
+    summary="Stream the rendered WebP cover image",
+    response_class=Response,
+)
+def get_document_cover(
+    document_id: str,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> Response:
+    """Serve the stored WebP first-page cover for a PDF document."""
+    try:
+        data = service.get_cover(document_id, identity)
+    except MemoryError as exc:
+        logger.warning("Could not load the cover for %s: %s", document_id, exc)
+        data = None
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=f"No cover is stored for document {document_id}.",
+        )
+    return Response(
+        content=data,
+        media_type="image/webp",
+        headers={
+            "Cache-Control": "private, max-age=3600",
+        },
+    )
 
 
 @router.get(
@@ -518,6 +565,20 @@ def _as_int(value: object, default: int = 0) -> int:
         return int(value)  # type: ignore[arg-type]
     except (TypeError, ValueError):
         return default
+
+
+def _resolve_cover_url(
+    service: MemoryService,
+    document_id: str,
+    raw_document: dict[str, object] | None,
+) -> str | None:
+    resolver = getattr(service, "cover_url", None)
+    if isinstance(raw_document, dict) and callable(resolver):
+        try:
+            return resolver(document_id, raw_document)
+        except Exception as exc:  # noqa: BLE001 - signing must never block listing
+            logger.warning("Could not build a cover URL for %s: %s", document_id, exc)
+    return None
 
 
 def _normalized_document(

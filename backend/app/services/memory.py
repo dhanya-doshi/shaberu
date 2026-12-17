@@ -27,7 +27,7 @@ from google.genai import types
 from app.config import get_settings
 from app.services.highlights import resolve_highlight_state
 from app.services.identity import Identity
-from app.services.parser import ParsedDocument
+from app.services.parser import ParsedDocument, render_pdf_cover
 from supabase import Client, create_client
 
 logger = logging.getLogger(__name__)
@@ -50,7 +50,7 @@ HIGHLIGHT_COLORS = {"yellow", "blue", "green", "pink", "purple"}
 # Columns needed by the library grid. Deliberately excludes page text and
 # embeddings so listing a large shelf stays a small metadata round-trip.
 DOCUMENT_LIST_COLUMNS = (
-    "id,title,source_type,word_count,created_at,updated_at,last_opened_at"
+    "id,title,source_type,word_count,created_at,updated_at,last_opened_at,cover_path"
 )
 # Used only when migration 003 has not reached a Supabase project yet. Still
 # excludes page text and embeddings so the fallback stays lightweight.
@@ -65,6 +65,7 @@ OPTIONAL_DOCUMENT_COLUMNS = (
     "last_opened_at",
     "toc",
     "pdf_path",
+    "cover_path",
 )
 # Structured extraction columns on ``document_pages``. Missing columns are
 # stripped on retry so older projects keep storing plain page content.
@@ -76,6 +77,8 @@ OPTIONAL_PAGE_COLUMNS = ("blocks", "clean_html", "markdown")
 PDF_STORAGE_BUCKET = "documents"
 PDF_CONTENT_TYPE = "application/pdf"
 PDF_SIGNED_URL_TTL = 3600
+COVER_CONTENT_TYPE = "image/webp"
+COVER_SIGNED_URL_TTL = 3600
 
 _COLUMN_ERROR_PATTERNS = (
     re.compile(
@@ -383,6 +386,8 @@ class MemoryService:
         # Original PDF bytes for the API proxy. Kept even when Supabase Storage
         # holds a copy so the reader works during a storage outage.
         self._local_pdfs: dict[str, bytes] = {}
+        # WebP first-page covers mirrored from Storage for the same reason.
+        self._local_covers: dict[str, bytes] = {}
 
     def _use_memory_store(self) -> bool:
         """True when no Supabase client is configured or injected.
@@ -481,6 +486,7 @@ class MemoryService:
         document_id: str | None = None,
         toc: Sequence[dict[str, Any]] | None = None,
         pdf_bytes: bytes | None = None,
+        cover_bytes: bytes | None = None,
     ) -> str:
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -507,6 +513,7 @@ class MemoryService:
             "last_opened_at": None,
             "toc": normalize_toc(toc),
             "pdf_path": None,
+            "cover_path": None,
             **self._owner_columns(identity),
         }
         self._local_pages[document_id] = [
@@ -515,6 +522,8 @@ class MemoryService:
         ]
         if pdf_bytes:
             self._local_pdfs[document_id] = bytes(pdf_bytes)
+        if cover_bytes:
+            self._local_covers[document_id] = bytes(cover_bytes)
         return document_id
 
     def _list_local(self, identity: Identity | None) -> list[dict[str, Any]]:
@@ -558,6 +567,7 @@ class MemoryService:
             return False
         # The mirrored row is the last thing that remembers the storage object.
         self._remove_pdf(row.get("pdf_path"))
+        self._remove_cover(row.get("cover_path"))
         self._local_documents.pop(document_id, None)
         self._local_pages.pop(document_id, None)
         self._local_progress.pop(document_id, None)
@@ -565,6 +575,7 @@ class MemoryService:
         self._local_highlights.pop(document_id, None)
         self._local_bookmarks.pop(document_id, None)
         self._local_pdfs.pop(document_id, None)
+        self._local_covers.pop(document_id, None)
         for usage_row in self._local_usage:
             if usage_row.get("document_id") == document_id:
                 # Mirror ``on delete set null`` so lifetime totals survive but
@@ -635,6 +646,14 @@ class MemoryService:
         outline = normalize_toc(toc)
         raw_pdf = bytes(pdf_bytes) if pdf_bytes else None
 
+        cover_bytes: bytes | None = None
+        if raw_pdf and raw_pdf.lstrip().startswith(b"%PDF"):
+            try:
+                cover_bytes = render_pdf_cover(raw_pdf)
+            except Exception as exc:  # noqa: BLE001 - a missing cover never blocks ingest
+                logger.warning("Could not render a cover for %s: %s", title, exc)
+                cover_bytes = None
+
         # Mirror every create into the shared in-memory store first. Reads and
         # the library must work even when Supabase is slow, misconfigured or
         # missing columns. The same id is reused for the Supabase row so both
@@ -648,6 +667,7 @@ class MemoryService:
             document_id=document_id,
             toc=outline,
             pdf_bytes=raw_pdf,
+            cover_bytes=cover_bytes,
         )
         if self._use_memory_store():
             return local_id
@@ -655,6 +675,9 @@ class MemoryService:
         pdf_path = self._upload_pdf(document_id, raw_pdf) if raw_pdf else None
         if pdf_path:
             self._local_documents[document_id]["pdf_path"] = pdf_path
+        cover_path = self._upload_cover(document_id, cover_bytes) if cover_bytes else None
+        if cover_path:
+            self._local_documents[document_id]["cover_path"] = cover_path
 
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -684,6 +707,7 @@ class MemoryService:
                 "updated_at": now,
                 "toc": outline,
                 "pdf_path": pdf_path,
+                "cover_path": cover_path,
                 **self._owner_columns(identity),
             }
             self._insert_document_row(document_row)
@@ -855,6 +879,39 @@ class MemoryService:
                 exc,
             )
 
+    def _upload_cover(self, document_id: str, data: bytes | None) -> str | None:
+        """Upload a rendered WebP cover to Supabase Storage under ``covers/``."""
+        if not data or self._use_memory_store():
+            return None
+        path = f"covers/{document_id}.webp"
+        try:
+            self._storage_bucket().upload(
+                path,
+                data,
+                {"content-type": COVER_CONTENT_TYPE, "upsert": "true"},
+            )
+        except Exception as exc:  # noqa: BLE001 - cover upload is best effort
+            logger.warning(
+                "Could not upload the cover for %s to Supabase Storage: %s",
+                document_id,
+                exc,
+            )
+            return None
+        return path
+
+    def _remove_cover(self, path: Any) -> None:
+        """Best-effort delete of a stored cover object."""
+        if not path or self._use_memory_store():
+            return
+        try:
+            self._storage_bucket().remove([str(path)])
+        except Exception as exc:  # noqa: BLE001 - deletion must not fail
+            logger.warning(
+                "Could not delete the cover at %s from Supabase Storage: %s",
+                path,
+                exc,
+            )
+
     def pdf_url(
         self,
         document_id: str,
@@ -888,6 +945,79 @@ class MemoryService:
 
         if document_id in self._local_pdfs or path:
             return f"/api/documents/{document_id}/pdf"
+        return None
+
+    def cover_url(
+        self,
+        document_id: str,
+        document: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Return a URL for a PDF's rendered WebP cover, if it has one.
+
+        Mirrors :meth:`pdf_url`: a short-lived signed Storage URL is preferred
+        and the API proxy (``/api/documents/{id}/cover``) is the fallback.
+        """
+        row = document if document is not None else self._local_documents.get(document_id)
+        path = (row or {}).get("cover_path") if row else None
+        if path and not self._use_memory_store():
+            try:
+                response = self._storage_bucket().create_signed_url(
+                    str(path), COVER_SIGNED_URL_TTL
+                )
+            except Exception as exc:  # noqa: BLE001 - signing is best effort
+                logger.warning(
+                    "Could not sign the cover URL for %s; using the API proxy: %s",
+                    document_id,
+                    exc,
+                )
+            else:
+                signed = None
+                if isinstance(response, dict):
+                    signed = response.get("signedURL") or response.get("signedUrl")
+                if signed:
+                    return str(signed)
+
+        if document_id in self._local_covers or path:
+            return f"/api/documents/{document_id}/cover"
+        return None
+
+    def get_cover(
+        self,
+        document_id: str,
+        identity: Identity | None = None,
+    ) -> bytes | None:
+        """Return the stored WebP cover bytes for a document, if any."""
+        local_row = self._local_documents.get(document_id)
+        if local_row is not None and not self._owns(local_row, identity):
+            return None
+        cached = self._local_covers.get(document_id)
+        if cached:
+            return cached
+        if self._use_memory_store():
+            return None
+
+        try:
+            document = self._fetch_document(document_id, identity)
+        except MemoryError as exc:
+            logger.warning("Could not look up the cover for %s: %s", document_id, exc)
+            return None
+        if document is None:
+            return None
+
+        path = str(document.get("cover_path") or "")
+        if not path:
+            return None
+        try:
+            data = self._storage_bucket().download(path)
+        except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+            logger.warning(
+                "Could not download the cover for %s from storage: %s",
+                document_id,
+                exc,
+            )
+            return None
+        if isinstance(data, (bytes, bytearray)):
+            return bytes(data)
         return None
 
     def get_pdf(
@@ -1701,7 +1831,7 @@ class MemoryService:
         if local is not None:
             # Columns from newer migrations can be missing in Supabase while
             # the mirrored local row still knows the outline / PDF path.
-            for key in ("toc", "pdf_path"):
+            for key in ("toc", "pdf_path", "cover_path"):
                 if not document.get(key) and local["document"].get(key):
                     document[key] = local["document"][key]
 
@@ -1862,6 +1992,7 @@ class MemoryService:
             self._run(query.eq("id", document_id), "delete document")
             # The row is gone for good, so the stored bytes should go too.
             self._remove_pdf(document.get("pdf_path"))
+            self._remove_cover(document.get("cover_path"))
             self._delete_local(document_id, identity)
         except MemoryError as exc:
             logger.warning(

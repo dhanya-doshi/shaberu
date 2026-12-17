@@ -262,6 +262,7 @@ export function normalizeDocumentSummary(
     created_at: firstString(row.created_at) ?? null,
     updated_at: firstString(row.updated_at) ?? null,
     last_opened_at: firstString(row.last_opened_at) ?? null,
+    cover_url: firstString(row.cover_url, row.coverUrl, row.thumbnail_url) ?? null,
   };
 }
 
@@ -317,6 +318,9 @@ export function normalizeDocumentDetail(
     pages,
     progress: normalizeProgress(root.progress ?? nested.progress),
     pdf_url: firstString(root.pdf_url, nested.pdf_url) ?? null,
+    cover_url:
+      firstString(root.cover_url, nested.cover_url, root.coverUrl, nested.coverUrl) ??
+      null,
     toc: normalizeToc(root.toc ?? nested.toc),
   };
 }

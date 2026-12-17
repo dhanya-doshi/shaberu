@@ -886,6 +886,55 @@ def extract_pdf(data: bytes) -> ParsedDocument:
     return ParsedDocument(kind="pdf", pages=pages)
 
 
+def render_pdf_cover(
+    data: bytes,
+    *,
+    max_width: int = 480,
+    max_bytes: int = 60_000,
+) -> bytes:
+    """Render the first PDF page as a compressed WebP cover thumbnail.
+
+    The image is scaled to at most ``max_width`` pixels wide and re-encoded
+    at progressively lower WebP quality until it fits inside ``max_bytes``.
+    Raises :class:`ParserError` when the uploaded bytes are not a readable PDF.
+    """
+    from PIL import Image
+
+    document = _open_pdf(data)
+    try:
+        page = document.load_page(0)
+        width = max(float(page.rect.width or 1.0), 1.0)
+        zoom = min(max_width / width, 2.0)
+        pixmap = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
+    except ParserError:
+        raise
+    except Exception as exc:
+        raise ParserError("Could not render the PDF cover page.") from exc
+    finally:
+        document.close()
+        gc.collect()
+
+    if image.width > max_width:
+        ratio = max_width / image.width
+        image = image.resize(
+            (max_width, max(1, round(image.height * ratio))),
+            Image.Resampling.LANCZOS,
+        )
+
+    encoded = b""
+    for quality in (72, 60, 48, 36, 24):
+        buffer = io.BytesIO()
+        try:
+            image.save(buffer, format="WEBP", quality=quality, method=6)
+        except Exception as exc:
+            raise ParserError("Could not encode the PDF cover image.") from exc
+        encoded = buffer.getvalue()
+        if len(encoded) <= max_bytes:
+            break
+    return encoded
+
+
 def extract_pdf_toc(data: bytes) -> list[dict[str, object]]:
     """Return the embedded outline/bookmarks as ``{title, page, level}`` rows.
 

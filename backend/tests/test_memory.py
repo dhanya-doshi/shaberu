@@ -484,6 +484,50 @@ class TestIngestDocument:
         assert service.get_pdf(document_id) == b"%PDF-1.7 offline"
 
 
+    def test_pdf_cover_is_generated_stored_listed_and_streamed(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        headers = {"X-Guest-Id": GUEST_A}
+        pdf = build_pdf_with_outline()
+
+        created = client.post(
+            "/api/documents/upload",
+            files={"file": ("covered.pdf", pdf, "application/pdf")},
+            headers=headers,
+        )
+
+        assert created.status_code == 201
+        document_id = created.json()["document_id"]
+        row = db.tables["documents"][0]
+        assert row["cover_path"] == f"covers/{document_id}.webp"
+        cover = db.storage.objects[row["cover_path"]]
+        assert cover[:4] == b"RIFF"
+        assert cover[8:12] == b"WEBP"
+        assert len(cover) <= 60_000
+
+        listed = client.get("/api/documents", headers=headers)
+        assert listed.status_code == 200
+        listed_row = next(item for item in listed.json() if item["id"] == document_id)
+        assert str(listed_row["cover_url"]).startswith("https://storage.test/")
+
+        detail = client.get(f"/api/documents/{document_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["cover_url"] == listed_row["cover_url"]
+
+        streamed = client.get(f"/api/documents/{document_id}/cover", headers=headers)
+        assert streamed.status_code == 200
+        assert streamed.headers["content-type"] == "image/webp"
+        assert streamed.content == cover
+
+        service.delete_document(document_id)
+        assert row["cover_path"] not in db.storage.objects
+
+
 # ---------------------------------------------------------------------------
 # Reads
 # ---------------------------------------------------------------------------

@@ -34,6 +34,7 @@ import {
   SelectionToolbar,
   type PendingSelection,
 } from "@/components/selection-toolbar";
+import { OdometerNumber } from "@/components/odometer-number";
 import { SpeedControl } from "@/components/speed-control";
 import { TocDrawer } from "@/components/toc-drawer";
 import { VoiceStudioModal } from "@/components/voice-studio-modal";
@@ -2305,12 +2306,18 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <article className="pb-8 pt-2">
             <div className="mb-4 flex items-center justify-between">
               <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
-                Page {displayPage} of {maxPage}
+                Page <OdometerNumber value={displayPage} /> of{" "}
+                <OdometerNumber value={maxPage} />
               </span>
               <span className="text-[10px] uppercase tracking-[0.16em] text-accent">
-                {player.sentenceCount > 0
-                  ? `Sentence ${Math.max(player.sentenceIndex + 1, 1)} / ${player.sentenceCount}`
-                  : "Ready to play"}
+                {player.sentenceCount > 0 ? (
+                  <>
+                    Sentence <OdometerNumber value={Math.max(player.sentenceIndex + 1, 1)} /> /{" "}
+                    <OdometerNumber value={player.sentenceCount} />
+                  </>
+                ) : (
+                  "Ready to play"
+                )}
               </span>
             </div>
             <PdfViewer
@@ -2333,12 +2340,18 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <article className="pb-8 pt-2">
             <div className="mb-4 flex items-center justify-between">
               <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
-                Page {displayPage} of {maxPage}
+                Page <OdometerNumber value={displayPage} /> of{" "}
+                <OdometerNumber value={maxPage} />
               </span>
               <span className="text-[10px] uppercase tracking-[0.16em] text-accent">
-                {player.sentenceCount > 0
-                  ? `Sentence ${Math.max(player.sentenceIndex + 1, 1)} / ${player.sentenceCount}`
-                  : "Ready to play"}
+                {player.sentenceCount > 0 ? (
+                  <>
+                    Sentence <OdometerNumber value={Math.max(player.sentenceIndex + 1, 1)} /> /{" "}
+                    <OdometerNumber value={player.sentenceCount} />
+                  </>
+                ) : (
+                  "Ready to play"
+                )}
               </span>
             </div>
             <div className="space-y-5">
@@ -2447,7 +2460,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 <ChevronLeftIcon className="h-4 w-4" />
               </button>
               <span className="w-14 text-center text-[11px] text-white/50">
-                {displayPage} / {maxPage}
+                <OdometerNumber value={displayPage} /> / <OdometerNumber value={maxPage} />
               </span>
               <button
                 type="button"

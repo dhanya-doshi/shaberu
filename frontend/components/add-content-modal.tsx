@@ -2,7 +2,14 @@
 
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import { BookIcon, LinkIcon, PlusIcon, UploadIcon, XIcon } from "@/components/icons";
+import {
+  BookIcon,
+  CheckIcon,
+  LinkIcon,
+  PlusIcon,
+  UploadIcon,
+  XIcon,
+} from "@/components/icons";
 import {
   errorMessage,
   ingestText,
@@ -13,6 +20,13 @@ import type { DocumentSummary } from "@/lib/types";
 
 type Mode = "pdf" | "document" | "url" | "paste";
 type FormatMode = "classic" | "ai";
+
+const STAGES = [
+  "Uploading...",
+  "Extracting text...",
+  "Formatting blocks...",
+  "Generating cover...",
+] as const;
 
 interface AddContentModalProps {
   open: boolean;
@@ -36,55 +50,157 @@ const MODES: Array<{
   { id: "paste", label: "Paste text", hint: "Notes and snippets", icon: PlusIcon },
 ];
 
+/**
+ * Confirm button that morphs into the inline staged progress bar. The fill is
+ * a scaled transform; stage labels swap without re-mounting the button.
+ */
+function ConfirmProgressButton({
+  label,
+  disabled,
+  busy,
+  stageIndex,
+  complete,
+  submit = false,
+  onSubmit,
+}: {
+  label: string;
+  disabled?: boolean;
+  busy: boolean;
+  stageIndex: number;
+  complete: boolean;
+  submit?: boolean;
+  onSubmit?: () => void;
+}) {
+  const stageLabel = complete
+    ? "Added!"
+    : busy
+      ? STAGES[Math.min(stageIndex, STAGES.length - 1)]
+      : label;
+  const fill = complete ? 1 : busy ? Math.min((stageIndex + 1) / STAGES.length, 0.92) : 0;
+
+  return (
+    <button
+      type={submit ? "submit" : "button"}
+      className={`add-confirm-button ${busy ? "is-busy" : ""} ${complete ? "is-complete" : ""}`.trim()}
+      disabled={disabled || busy}
+      data-add-stage={complete ? "added" : busy ? String(stageIndex) : "idle"}
+      onClick={onSubmit}
+    >
+      <span
+        className="add-confirm-fill"
+        style={{ transform: `scaleX(${fill})` }}
+        aria-hidden="true"
+      />
+      <span className="relative z-10 flex items-center justify-center gap-2">
+        {complete ? (
+          <CheckIcon className="h-4 w-4" />
+        ) : (
+          <span className="truncate">{stageLabel}</span>
+        )}
+      </span>
+    </button>
+  );
+}
+
 export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps) {
   const [mode, setMode] = useState<Mode>("pdf");
   const [formatMode, setFormatMode] = useState<FormatMode>("classic");
   const [busy, setBusy] = useState(false);
+  const [stageIndex, setStageIndex] = useState(0);
+  const [complete, setComplete] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
   const [text, setText] = useState("");
+  const [selectedFile, setSelectedFile] = useState<File | null>(null);
   const pdfInput = useRef<HTMLInputElement | null>(null);
   const documentInput = useRef<HTMLInputElement | null>(null);
+  const stageTimerRef = useRef<number | null>(null);
+  const closeTimerRef = useRef<number | null>(null);
+
+  const clearTimers = () => {
+    if (stageTimerRef.current !== null) window.clearInterval(stageTimerRef.current);
+    if (closeTimerRef.current !== null) window.clearTimeout(closeTimerRef.current);
+    stageTimerRef.current = null;
+    closeTimerRef.current = null;
+  };
 
   useEffect(() => {
     if (!open) {
+      clearTimers();
       setError(null);
       setBusy(false);
+      setStageIndex(0);
+      setComplete(false);
+      setSelectedFile(null);
       return;
     }
     const onKey = (event: KeyboardEvent) => {
-      if (event.key === "Escape") onClose();
+      if (event.key === "Escape" && !busy) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [open, onClose]);
+  }, [busy, onClose, open]);
+
+  useEffect(() => clearTimers, []);
 
   if (!open) return null;
 
   const finish = (message: string, document?: DocumentSummary) => {
-    onAdded(message, document);
-    setUrl("");
-    setTitle("");
-    setText("");
-    onClose();
+    setComplete(true);
+    closeTimerRef.current = window.setTimeout(() => {
+      onAdded(message, document);
+      setUrl("");
+      setTitle("");
+      setText("");
+      setSelectedFile(null);
+      onClose();
+    }, 620);
   };
 
-  const handleFile = async (file: File | undefined) => {
-    if (!file) return;
+  const runStaged = async (
+    task: () => Promise<{ message: string; document?: DocumentSummary } | null>,
+  ) => {
     setBusy(true);
+    setComplete(false);
+    setStageIndex(0);
     setError(null);
+    stageTimerRef.current = window.setInterval(() => {
+      setStageIndex((current) =>
+        current >= STAGES.length - 1 ? current : current + 1,
+      );
+    }, 850);
     try {
-      const result = await uploadDocument(file, formatMode);
+      const result = await task();
+      if (result) finish(result.message, result.document);
+    } catch (cause) {
+      setError(errorMessage(cause));
+      setBusy(false);
+      setStageIndex(0);
+    } finally {
+      if (stageTimerRef.current !== null) {
+        window.clearInterval(stageTimerRef.current);
+        stageTimerRef.current = null;
+      }
+      if (pdfInput.current) pdfInput.current.value = "";
+      if (documentInput.current) documentInput.current.value = "";
+    }
+  };
+
+  const submitFile = () => {
+    if (!selectedFile) return;
+    void runStaged(async () => {
+      const result = await uploadDocument(selectedFile, formatMode);
       if (!result.persisted) {
         setError(
           "Text was extracted but storage is not configured on the server. Add Supabase credentials to save documents.",
         );
-        return;
+        setBusy(false);
+        return null;
       }
-      finish(
-        `Added “${result.filename}” — ${result.page_count} page(s).`,
-        result.document_id
+      return {
+        message: `Added “${result.filename}” — ${result.page_count} page(s).`,
+        document: result.document_id
           ? {
               id: result.document_id,
               document_id: result.document_id,
@@ -96,33 +212,27 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               created_at: new Date().toISOString(),
               updated_at: new Date().toISOString(),
               last_opened_at: null,
+              cover_url: `/api/documents/${result.document_id}/cover`,
             }
           : undefined,
-      );
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-      if (pdfInput.current) pdfInput.current.value = "";
-      if (documentInput.current) documentInput.current.value = "";
-    }
+      };
+    });
   };
 
-  const handleUrl = async (event: FormEvent<HTMLFormElement>) => {
+  const submitUrl = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     const target = url.trim();
     if (!target) return;
-    setBusy(true);
-    setError(null);
-    try {
+    void runStaged(async () => {
       const article = await ingestUrl(target, formatMode);
       if (!article.persisted) {
         setError("Article extracted, but persistent storage is not configured on the server.");
-        return;
+        setBusy(false);
+        return null;
       }
-      finish(
-        `Added “${article.title || "Article"}”.`,
-        article.document_id
+      return {
+        message: `Added “${article.title || "Article"}”.`,
+        document: article.document_id
           ? {
               id: article.document_id,
               document_id: article.document_id,
@@ -136,20 +246,14 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               last_opened_at: null,
             }
           : undefined,
-      );
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
+      };
+    });
   };
 
-  const handlePaste = async (event: FormEvent<HTMLFormElement>) => {
+  const submitPaste = (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (!text.trim()) return;
-    setBusy(true);
-    setError(null);
-    try {
+    void runStaged(async () => {
       const result = await ingestText(
         title.trim() || "Untitled note",
         text,
@@ -157,11 +261,12 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
       );
       if (!result.persisted) {
         setError("Text parsed, but persistent storage is not configured on the server.");
-        return;
+        setBusy(false);
+        return null;
       }
-      finish(
-        `Added “${result.title}” — ${result.word_count.toLocaleString()} words.`,
-        result.document_id
+      return {
+        message: `Added “${result.title}” — ${result.word_count.toLocaleString()} words.`,
+        document: result.document_id
           ? {
               id: result.document_id,
               document_id: result.document_id,
@@ -175,12 +280,8 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               last_opened_at: null,
             }
           : undefined,
-      );
-    } catch (cause) {
-      setError(errorMessage(cause));
-    } finally {
-      setBusy(false);
-    }
+      };
+    });
   };
 
   return (
@@ -189,7 +290,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
         type="button"
         aria-label="Close add content"
         className="absolute inset-0 cursor-default"
-        onClick={onClose}
+        onClick={() => !busy && onClose()}
       />
       <section
         role="dialog"
@@ -207,7 +308,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
           <button
             type="button"
             className="rounded-full p-1 text-white/50 transition hover:text-white"
-            onClick={onClose}
+            onClick={() => !busy && onClose()}
             aria-label="Close"
           >
             <XIcon className="h-5 w-5" />
@@ -222,8 +323,10 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               <button
                 key={entry.id}
                 type="button"
+                disabled={busy}
                 onClick={() => {
                   setMode(entry.id);
+                  setSelectedFile(null);
                   setError(null);
                 }}
                 className={`flex items-center gap-3 rounded-2xl border px-4 py-3 text-left transition ${
@@ -261,6 +364,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
             >
               <button
                 type="button"
+                disabled={busy}
                 aria-pressed={formatMode === "classic"}
                 onClick={() => setFormatMode("classic")}
                 className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
@@ -273,6 +377,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               </button>
               <button
                 type="button"
+                disabled={busy}
                 aria-pressed={formatMode === "ai"}
                 onClick={() => setFormatMode("ai")}
                 className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
@@ -289,81 +394,112 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
 
         <div className="mt-5 rounded-2xl border border-line p-5">
           {mode === "pdf" && (
-            <>
-              <p className="text-sm font-medium">Upload a PDF</p>
-              <p className="mt-1 text-xs text-white/45">Text-based PDFs up to 25 MB.</p>
-              <label className="mt-4 flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line px-4 py-8 text-center transition hover:border-accent/60 hover:bg-accent/5">
+            <div className="space-y-4">
+              <div>
+                <p className="text-sm font-medium">Upload a PDF</p>
+                <p className="mt-1 text-xs text-white/45">Text-based PDFs up to 25 MB.</p>
+              </div>
+              <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line px-4 py-8 text-center transition hover:border-accent/60 hover:bg-accent/5">
                 <input
                   ref={pdfInput}
                   type="file"
                   accept=".pdf,application/pdf"
                   className="sr-only"
                   disabled={busy}
-                  onChange={(event) => void handleFile(event.target.files?.[0])}
+                  onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
                 />
                 <BookIcon className="h-5 w-5 text-accent" />
-                <span className="text-sm font-medium">{busy ? "Working…" : "Choose a PDF"}</span>
-                <span className="text-xs text-white/40">Parsed into pages automatically</span>
+                <span className="text-sm font-medium">
+                  {selectedFile ? selectedFile.name : "Choose a PDF"}
+                </span>
+                <span className="text-xs text-white/40">
+                  {selectedFile ? "Ready to confirm" : "Parsed into pages automatically"}
+                </span>
               </label>
-            </>
+              <ConfirmProgressButton
+                label="Confirm"
+                busy={busy}
+                complete={complete}
+                stageIndex={stageIndex}
+                disabled={!selectedFile}
+                onSubmit={submitFile}
+              />
+            </div>
           )}
 
           {mode === "document" && (
-            <>
-              <p className="text-sm font-medium">Upload a document</p>
-              <p className="mt-1 text-xs text-white/45">
-                Word (.docx), plain text (.txt), or Markdown (.md).
-              </p>
-              <label className="mt-4 flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line px-4 py-8 text-center transition hover:border-accent/60 hover:bg-accent/5">
+            <div className="space-y-4">
+              <div>
+                <p className="text-sm font-medium">Upload a document</p>
+                <p className="mt-1 text-xs text-white/45">
+                  Word (.docx), plain text (.txt), or Markdown (.md).
+                </p>
+              </div>
+              <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line px-4 py-8 text-center transition hover:border-accent/60 hover:bg-accent/5">
                 <input
                   ref={documentInput}
                   type="file"
                   accept=".docx,.txt,.md,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown"
                   className="sr-only"
                   disabled={busy}
-                  onChange={(event) => void handleFile(event.target.files?.[0])}
+                  onChange={(event) => setSelectedFile(event.target.files?.[0] ?? null)}
                 />
                 <UploadIcon className="h-5 w-5 text-accent" />
                 <span className="text-sm font-medium">
-                  {busy ? "Working…" : "Choose a document"}
+                  {selectedFile ? selectedFile.name : "Choose a document"}
                 </span>
-                <span className="text-xs text-white/40">Word, text or Markdown</span>
+                <span className="text-xs text-white/40">
+                  {selectedFile ? "Ready to confirm" : "Word, text or Markdown"}
+                </span>
               </label>
-            </>
+              <ConfirmProgressButton
+                label="Confirm"
+                busy={busy}
+                complete={complete}
+                stageIndex={stageIndex}
+                disabled={!selectedFile}
+                onSubmit={submitFile}
+              />
+            </div>
           )}
 
           {mode === "url" && (
-            <form onSubmit={handleUrl}>
-              <p className="text-sm font-medium">Paste an article URL</p>
-              <p className="mt-1 text-xs text-white/45">
-                Ads, navigation and boilerplate are removed.
-              </p>
+            <form onSubmit={submitUrl} className="space-y-4">
+              <div>
+                <p className="text-sm font-medium">Paste an article URL</p>
+                <p className="mt-1 text-xs text-white/45">
+                  Ads, navigation and boilerplate are removed.
+                </p>
+              </div>
               <input
-                className="input mt-4"
+                className="input"
                 placeholder="https://example.com/article"
                 inputMode="url"
                 value={url}
                 disabled={busy}
                 onChange={(event) => setUrl(event.target.value)}
               />
-              <button
-                type="submit"
-                className="btn-primary mt-4 w-full"
-                disabled={busy || !url.trim()}
-              >
-                {busy ? "Extracting…" : "Add article"}
-              </button>
+              <ConfirmProgressButton
+                label="Confirm"
+                busy={busy}
+                complete={complete}
+                stageIndex={stageIndex}
+                disabled={!url.trim()}
+                submit
+              />
             </form>
           )}
 
           {mode === "paste" && (
-            <form onSubmit={handlePaste}>
-              <p className="text-sm font-medium">Paste text</p>
-              <p className="mt-1 text-xs text-white/45">
-                Paste an excerpt, note, or transcript and give it a title.
-              </p>
+            <form onSubmit={submitPaste} className="space-y-4">
+              <div>
+                <p className="text-sm font-medium">Paste text</p>
+                <p className="mt-1 text-xs text-white/45">
+                  Paste an excerpt, note, or transcript and give it a title.
+                </p>
+              </div>
               <input
-                className="input mt-4"
+                className="input"
                 placeholder="Title"
                 maxLength={300}
                 value={title}
@@ -371,19 +507,20 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
                 onChange={(event) => setTitle(event.target.value)}
               />
               <textarea
-                className="input mt-2 min-h-[10rem] resize-y"
+                className="input min-h-[10rem] resize-y"
                 placeholder="Paste your text here…"
                 value={text}
                 disabled={busy}
                 onChange={(event) => setText(event.target.value)}
               />
-              <button
-                type="submit"
-                className="btn-primary mt-4 w-full"
-                disabled={busy || !text.trim()}
-              >
-                {busy ? "Saving…" : "Add text"}
-              </button>
+              <ConfirmProgressButton
+                label="Confirm"
+                busy={busy}
+                complete={complete}
+                stageIndex={stageIndex}
+                disabled={!text.trim()}
+                submit
+              />
             </form>
           )}
         </div>

@@ -97,6 +97,10 @@ class DocumentSummary(BaseModel):
     created_at: datetime | None = None
     updated_at: datetime | None = None
     last_opened_at: datetime | None = None
+    cover_url: str | None = Field(
+        default=None,
+        description="URL for the rendered page-1 cover image when one is stored",
+    )
 
 
 class RenameRequest(BaseModel):
