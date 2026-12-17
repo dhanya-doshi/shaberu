@@ -1,12 +1,16 @@
 import type {
   ArticleResponse,
   Bookmark,
+  BookUsageStats,
   ChatMessage,
   ChatReply,
   DocumentDetail,
   DocumentSummary,
   Highlight,
   HighlightColor,
+  HighlightBook,
+  InputComparison,
+  InputStats,
   PageText,
   Progress,
   Recap,
@@ -15,6 +19,12 @@ import type {
   TimedSpeech,
   TocEntry,
   UploadResponse,
+  UsageBreakdown,
+  UsageDashboard,
+  UsageMode,
+  UsageSession,
+  UsageSessionInput,
+  UsageStatistics,
   VoicePreset,
   VoiceProfile,
   WordBoundary,
@@ -974,4 +984,141 @@ export async function synthesizeSpeechTimed(
       durationMs,
     };
   }
+}
+
+// ---------------------------------------------------------------------------
+// Usage analytics (active/passive heartbeats, dashboard, statistics, books)
+// ---------------------------------------------------------------------------
+function usageNumber(value: unknown): number {
+  return firstNumber(value) ?? 0;
+}
+
+function usageMode(value: unknown): UsageMode {
+  return value === "passive" ? "passive" : "active";
+}
+
+function normalizeUsageSession(value: unknown): UsageSession {
+  const row = asRecord(value) ?? {};
+  return {
+    id: firstString(row.id) ?? "",
+    document_id: firstString(row.document_id) ?? null,
+    mode: usageMode(row.mode),
+    seconds: usageNumber(row.seconds),
+    words_processed: usageNumber(row.words_processed),
+    recorded_at: firstString(row.recorded_at) ?? "",
+  };
+}
+
+function normalizeInputStats(value: unknown): InputStats {
+  const row = asRecord(value) ?? {};
+  return {
+    documents: usageNumber(row.documents),
+    words: usageNumber(row.words),
+  };
+}
+
+function normalizeHighlightBook(value: unknown): HighlightBook | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const documentId = firstString(row.document_id);
+  if (!documentId) return null;
+  return {
+    document_id: documentId,
+    title: firstString(row.title) ?? "Untitled document",
+    total_seconds: usageNumber(row.total_seconds),
+    active_seconds: usageNumber(row.active_seconds),
+    passive_seconds: usageNumber(row.passive_seconds),
+  };
+}
+
+function normalizeUsageBreakdown(value: unknown): UsageBreakdown {
+  const row = asRecord(value) ?? {};
+  return {
+    active_seconds: usageNumber(row.active_seconds),
+    passive_seconds: usageNumber(row.passive_seconds),
+    total_seconds: usageNumber(row.total_seconds),
+    active_words: usageNumber(row.active_words),
+    passive_words: usageNumber(row.passive_words),
+    active_percent: usageNumber(row.active_percent),
+    passive_percent: usageNumber(row.passive_percent),
+  };
+}
+
+function normalizeBookUsageStats(value: unknown): BookUsageStats | null {
+  const row = asRecord(value);
+  if (!row) return null;
+  const documentId = firstString(row.document_id);
+  if (!documentId) return null;
+  return {
+    document_id: documentId,
+    title: firstString(row.title) ?? "Untitled document",
+    active_seconds: usageNumber(row.active_seconds),
+    passive_seconds: usageNumber(row.passive_seconds),
+    total_seconds: usageNumber(row.total_seconds),
+    active_words: usageNumber(row.active_words),
+    passive_words: usageNumber(row.passive_words),
+  };
+}
+
+export async function recordUsageSession(
+  payload: UsageSessionInput,
+): Promise<UsageSession> {
+  const result = await request<unknown>(
+    "/api/usage/sessions",
+    jsonInit(payload),
+  );
+  return normalizeUsageSession(result);
+}
+
+export async function getUsageDashboard(
+  tzOffsetMinutes = 0,
+): Promise<UsageDashboard> {
+  const query = new URLSearchParams({
+    tz_offset_minutes: String(Math.round(tzOffsetMinutes) || 0),
+  });
+  const payload = await request<unknown>(`/api/usage/dashboard?${query}`);
+  const root = asRecord(payload) ?? {};
+  const todayInput = asRecord(root.today_input) ?? {};
+  return {
+    today_input: {
+      today: normalizeInputStats(todayInput.today),
+      previous: normalizeInputStats(todayInput.previous),
+    } satisfies InputComparison,
+    highlight_of_week: normalizeHighlightBook(root.highlight_of_week),
+  };
+}
+
+export async function getUsageStatistics(
+  tzOffsetMinutes = 0,
+): Promise<UsageStatistics> {
+  const query = new URLSearchParams({
+    tz_offset_minutes: String(Math.round(tzOffsetMinutes) || 0),
+  });
+  const payload = await request<unknown>(`/api/usage/statistics?${query}`);
+  const root = asRecord(payload) ?? {};
+  const rawBooks = Array.isArray(root.books) ? root.books : [];
+  const books = rawBooks
+    .map(normalizeBookUsageStats)
+    .filter((book): book is BookUsageStats => book !== null);
+  return {
+    daily: normalizeUsageBreakdown(root.daily),
+    weekly: normalizeUsageBreakdown(root.weekly),
+    monthly: normalizeUsageBreakdown(root.monthly),
+    yearly: normalizeUsageBreakdown(root.yearly),
+    books,
+  };
+}
+
+export async function getBookUsageStats(
+  id: string,
+): Promise<BookUsageStats> {
+  const documentId = requireDocumentId(id);
+  const payload = await request<unknown>(
+    `/api/usage/books/${encodeURIComponent(documentId)}`,
+  );
+  const stats = normalizeBookUsageStats(payload);
+  if (!stats) {
+    throw new ApiError("The book statistics response was unreadable.", 502);
+  }
+  return stats;
 }

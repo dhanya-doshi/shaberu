@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -351,3 +351,92 @@ class ChatResponse(BaseModel):
     citations: list[int]
     provider: str
     model: str
+
+
+UsageMode = Literal["active", "passive"]
+
+
+class UsageSessionCreate(BaseModel):
+    """One active/passive playback or reading heartbeat interval."""
+
+    document_id: str | None = Field(default=None, max_length=120)
+    mode: UsageMode
+    seconds: int = Field(..., ge=1, le=3600)
+    words_processed: int = Field(default=0, ge=0, le=1_000_000)
+    recorded_at: datetime | None = None
+
+
+class UsageSessionOut(BaseModel):
+    """A persisted usage interval."""
+
+    id: str
+    document_id: str | None = None
+    mode: UsageMode
+    seconds: int
+    words_processed: int
+    recorded_at: datetime
+
+
+class InputStatsOut(BaseModel):
+    """Documents and words added in one period."""
+
+    documents: int = 0
+    words: int = 0
+
+
+class InputComparisonOut(BaseModel):
+    """Today's library input compared with all prior days."""
+
+    today: InputStatsOut
+    previous: InputStatsOut
+
+
+class HighlightBookOut(BaseModel):
+    """The book with the highest tracked time over the last seven days."""
+
+    document_id: str
+    title: str
+    total_seconds: int
+    active_seconds: int
+    passive_seconds: int
+
+
+class UsageDashboardResponse(BaseModel):
+    """Dashboard cards for library input and weekly highlight book."""
+
+    today_input: InputComparisonOut
+    highlight_of_week: HighlightBookOut | None = None
+
+
+class UsageBreakdownOut(BaseModel):
+    """Active vs. passive totals for one timeframe."""
+
+    active_seconds: float
+    passive_seconds: float
+    total_seconds: float
+    active_words: float
+    passive_words: float
+    active_percent: float
+    passive_percent: float
+
+
+class BookUsageStatsOut(BaseModel):
+    """Lifetime active vs. passive time for one book."""
+
+    document_id: str
+    title: str
+    active_seconds: float
+    passive_seconds: float
+    total_seconds: float
+    active_words: float
+    passive_words: float
+
+
+class UsageStatisticsResponse(BaseModel):
+    """Daily, weekly, monthly and yearly usage breakdowns plus per-book rows."""
+
+    daily: UsageBreakdownOut
+    weekly: UsageBreakdownOut
+    monthly: UsageBreakdownOut
+    yearly: UsageBreakdownOut
+    books: list[BookUsageStatsOut] = Field(default_factory=list)
