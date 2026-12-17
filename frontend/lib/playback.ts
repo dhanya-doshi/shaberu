@@ -228,3 +228,35 @@ export function buildPlaybackQueue(
   });
   return queue;
 }
+
+/**
+ * Find the next non-empty (readable/not auto-skipped) queue item.
+ * Returns -1 when the queue has no more spoken sentences after ``fromIndex``.
+ */
+export function resolveNaturalEndAdvance(
+  items: PlaybackQueueItem[],
+  fromIndex: number,
+  runToken: number,
+  currentToken: number,
+): number | null {
+  if (!Number.isFinite(runToken) || runToken !== currentToken) return null;
+  const next = nextReadableSentenceIndex(items, fromIndex, 1);
+  return next >= 0 ? next : null;
+}
+
+export function nextReadableSentenceIndex(
+  items: PlaybackQueueItem[],
+  fromIndex: number,
+  direction: 1 | -1 = 1,
+  options?: { includeCurrent?: boolean },
+): number {
+  if (!Array.isArray(items) || items.length === 0) return -1;
+  const step = direction < 0 ? -1 : 1;
+  const safeFrom = Math.max(Math.min(Math.trunc(fromIndex), items.length - 1), 0);
+  let cursor = options?.includeCurrent ? safeFrom : safeFrom + step;
+  while (cursor >= 0 && cursor < items.length) {
+    if (String(items[cursor]?.text ?? "").trim()) return cursor;
+    cursor += step;
+  }
+  return -1;
+}

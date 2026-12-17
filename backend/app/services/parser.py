@@ -33,6 +33,9 @@ class ParserError(ValueError):
 BLOCK_TYPES = (
     "heading",
     "paragraph",
+    "unordered_list",
+    "ordered_list",
+    "blockquote",
     "table",
     "header",
     "footer",
@@ -44,6 +47,81 @@ BLOCK_TYPES = (
 
 def _clean_inline(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+_INLINE_CODE = re.compile(r"`([^`]+)`")
+_INLINE_BOLD = re.compile(r"\*\*(.+?)\*\*|__(.+?)__")
+_INLINE_ITALIC = re.compile(
+    r"(?<![*_])\*(?!\s)([^*]+?)(?<!\s)\*(?![*_])|"
+    r"(?<![\w_])_(?!\s)([^_]+?)(?<!\s)_(?![\w_])"
+)
+
+
+def render_inline_markup(text: str) -> str:
+    """Escape text and render inline Markdown bold/italic/code as clean HTML."""
+    rendered = html.escape(str(text or ""))
+    rendered = _INLINE_CODE.sub(r"<code>\1</code>", rendered)
+    rendered = _INLINE_BOLD.sub(
+        lambda match: f"<strong>{match.group(1) or match.group(2)}</strong>",
+        rendered,
+    )
+    rendered = _INLINE_ITALIC.sub(
+        lambda match: f"<em>{match.group(1) or match.group(2)}</em>",
+        rendered,
+    )
+    return rendered
+
+
+def parse_markdown_inline(text: str) -> list[dict[str, object]]:
+    """Split inline Markdown into ``{text, bold, italic, code}`` runs."""
+    source = str(text or "")
+    tokens: list[dict[str, object]] = []
+    pattern = re.compile(
+        r"`([^`]+)`|\*\*(.+?)\*\*|__(.+?)__|"
+        r"(?<![*_])\*(?!\s)([^*]+?)(?<!\s)\*(?![*_])|"
+        r"(?<![\w_])_(?!\s)([^_]+?)(?<!\s)_(?![\w_])"
+    )
+    cursor = 0
+    for match in pattern.finditer(source):
+        if match.start() > cursor:
+            tokens.append(
+                {"text": source[cursor : match.start()], "bold": False, "italic": False, "code": False}
+            )
+        if match.group(1) is not None:
+            tokens.append({"text": match.group(1), "bold": False, "italic": False, "code": True})
+        elif match.group(2) is not None or match.group(3) is not None:
+            inner = match.group(2) if match.group(2) is not None else match.group(3)
+            tokens.append({"text": inner or "", "bold": True, "italic": False, "code": False})
+        else:
+            inner = match.group(4) if match.group(4) is not None else match.group(5)
+            tokens.append({"text": inner or "", "bold": False, "italic": True, "code": False})
+        cursor = match.end()
+    if cursor < len(source):
+        tokens.append({"text": source[cursor:], "bold": False, "italic": False, "code": False})
+    return tokens
+
+
+def strip_markdown_for_speech(text: str) -> str:
+    """Remove Markdown syntax while keeping the spoken words intact."""
+    plain = str(text or "")
+    plain = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", plain)
+    plain = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", plain)
+    plain = re.sub(r"`{1,3}([^`]*)`{1,3}", r"\1", plain)
+    plain = re.sub(r"\*\*(.+?)\*\*|__(.+?)__", lambda m: m.group(1) or m.group(2), plain)
+    plain = re.sub(r"(?<!\*)\*(?!\s)([^*]+?)(?<!\s)\*(?!\*)", r"\1", plain)
+    plain = re.sub(r"~~(.+?)~~", r"\1", plain)
+    plain = re.sub(r"^\s{0,3}#{1,6}\s+", "", plain, flags=re.MULTILINE)
+    plain = re.sub(r"^\s{0,3}>\s?", "", plain, flags=re.MULTILINE)
+    plain = re.sub(r"^\s{0,3}(?:[-*+]|\d+[.)])\s+", "", plain, flags=re.MULTILINE)
+    plain = re.sub(
+        r"^[ \t]*\|?[ \t]*:?-{2,}:?[ \t]*(?:\|[ \t]*:?-{2,}:?[ \t]*)+\|?[ \t]*$",
+        " ",
+        plain,
+        flags=re.MULTILINE,
+    )
+    plain = re.sub(r"\|", " ", plain)
+    plain = re.sub(r"\s+", " ", plain)
+    return plain.strip()
 
 
 def _table_html(rows: tuple[tuple[str, ...], ...]) -> str:
@@ -89,24 +167,47 @@ def _table_markdown(rows: tuple[tuple[str, ...], ...]) -> str:
     return "\n".join(lines)
 
 
+_LIST_MARKER = re.compile(r"^\s*(?:[-*+]\s+|\d+[.)]\s+)")
+_QUOTE_PREFIX = re.compile(r"^\s*>\s?", re.MULTILINE)
+
+
+def _list_items(text: str) -> list[str]:
+    items: list[str] = []
+    for line in str(text or "").split("\n"):
+        item = _LIST_MARKER.sub("", line).strip()
+        if item:
+            items.append(item)
+    return items
+
+
 def _block_html(block_type: str, text: str, level: int = 0, rows: tuple[tuple[str, ...], ...] = ()) -> str:
     escaped = html.escape(text).replace("\n", "<br />")
+    inline = render_inline_markup(text).replace("\n", "<br />")
     if block_type == "heading":
         tag = f"h{min(max(level or 1, 1), 3)}"
-        return f'<{tag} class="semantic-heading semantic-heading-{min(max(level or 1, 1), 3)}">{escaped}</{tag}>'
+        return f'<{tag} class="semantic-heading semantic-heading-{min(max(level or 1, 1), 3)}">{inline}</{tag}>'
     if block_type == "table":
         return _table_html(rows)
+    if block_type == "unordered_list":
+        items = "".join(f"<li>{render_inline_markup(item)}</li>" for item in _list_items(text))
+        return f'<ul class="semantic-list semantic-unordered-list">{items}</ul>'
+    if block_type == "ordered_list":
+        items = "".join(f"<li>{render_inline_markup(item)}</li>" for item in _list_items(text))
+        return f'<ol class="semantic-list semantic-ordered-list">{items}</ol>'
+    if block_type == "blockquote":
+        quote = render_inline_markup(_QUOTE_PREFIX.sub("", text)).replace("\n", "<br />")
+        return f'<blockquote class="semantic-blockquote">{quote}</blockquote>'
     if block_type == "header":
-        return f'<header class="semantic-header">{escaped}</header>'
+        return f'<header class="semantic-header">{inline}</header>'
     if block_type == "footer":
-        return f'<footer class="semantic-footer">{escaped}</footer>'
+        return f'<footer class="semantic-footer">{inline}</footer>'
     if block_type == "footnote":
-        return f'<aside class="semantic-footnote">{escaped}</aside>'
+        return f'<aside class="semantic-footnote">{inline}</aside>'
     if block_type == "formula":
         return f'<div class="semantic-formula"><code>{escaped}</code></div>'
     if block_type == "citation":
-        return f'<blockquote class="semantic-citation">{escaped}</blockquote>'
-    return f"<p>{escaped}</p>"
+        return f'<blockquote class="semantic-citation">{inline}</blockquote>'
+    return f"<p>{inline}</p>"
 
 
 def _block_markdown(block_type: str, text: str, level: int = 0, rows: tuple[tuple[str, ...], ...] = ()) -> str:
@@ -114,6 +215,13 @@ def _block_markdown(block_type: str, text: str, level: int = 0, rows: tuple[tupl
         return f"{'#' * min(max(level or 1, 1), 3)} {text}"
     if block_type == "table":
         return _table_markdown(rows)
+    if block_type == "unordered_list":
+        return "\n".join(f"- {item}" for item in _list_items(text))
+    if block_type == "ordered_list":
+        return "\n".join(f"{index}. {item}" for index, item in enumerate(_list_items(text), start=1))
+    if block_type == "blockquote":
+        body = _QUOTE_PREFIX.sub("", text)
+        return f"> {body}".replace("\n", "\n> ")
     if block_type in {"header", "footer", "footnote"}:
         return f"> {text}".replace("\n", "\n> ")
     if block_type == "formula":
@@ -299,6 +407,9 @@ _PAGE_NUMBER_PATTERN = re.compile(
 )
 _MARKDOWN_HEADING = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 _SETEXT_UNDERLINE = re.compile(r"^\s*(=+|-+)\s*$")
+_UNORDERED_LIST_LINE = re.compile(r"^\s{0,3}[-*+]\s+(.+)$")
+_ORDERED_LIST_LINE = re.compile(r"^\s{0,3}\d{1,4}[.)]\s+(.+)$")
+_BLOCKQUOTE_LINE = re.compile(r"^\s{0,3}>\s?(.*)$")
 _PIPE_SEPARATOR = re.compile(
     r"^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$"
 )
@@ -375,6 +486,40 @@ def _is_bold_span(span: dict[str, object]) -> bool:
         token in font
         for token in ("bold", "black", "heavy", "semibold", "demi", "title")
     )
+
+
+def _is_italic_span(span: dict[str, object]) -> bool:
+    try:
+        flags = int(span.get("flags") or 0)
+    except (TypeError, ValueError):
+        flags = 0
+    font = str(span.get("font") or "").lower()
+    return bool(flags & 2) or "italic" in font or "oblique" in font
+
+
+def _mark_span_text(text: str, bold: bool, italic: bool) -> str:
+    if not (bold or italic) or not text.strip():
+        return text
+    leading = text[: len(text) - len(text.lstrip())]
+    trailing = text[len(text.rstrip()) :]
+    core = text.strip()
+    if bold:
+        core = f"**{core}**"
+    if italic:
+        core = f"*{core}*"
+    return f"{leading}{core}{trailing}"
+
+
+def _strip_pdf_list_marker(text: str) -> str:
+    return re.sub(
+        r"^\s*(?:[•◦▪‣·●]\s*|[-*+]\s+|\d{1,4}[.)]\s+)",
+        "",
+        str(text or "").strip(),
+    ).strip()
+
+
+def _strip_pdf_quote_prefix(text: str) -> str:
+    return re.sub(r"^\s*(?:>\s?)+", "", str(text or "").strip()).strip()
 
 
 def _join_pdf_lines(lines: list[str]) -> str:
@@ -532,9 +677,15 @@ def _classify_pdf_text(
         return "formula", 0
     if _CITATION_BLOCK.match(stripped) or _CITATION_DOI.match(stripped):
         return "citation", 0
+    if re.match(r"^\s*(?:>\s?)+", stripped):
+        return "blockquote", 0
     is_heading, level = _looks_like_heading(stripped, max_size, bold, body_size)
     if is_heading:
         return "heading", level
+    if re.match(r"^\s*[•◦▪‣·●]\s*\S|^\s*[-*+]\s+\S", stripped):
+        return "unordered_list", 0
+    if re.match(r"^\s*\d{1,4}[.)]\s+\S", stripped):
+        return "ordered_list", 0
     return "paragraph", 0
 
 
@@ -597,15 +748,24 @@ def _extract_pdf_page_blocks(page: fitz.Page) -> list[tuple[float, SemanticBlock
     raw_blocks.sort(key=lambda item: (item[0][1], item[0][0]))
     for bbox, lines in raw_blocks:
         line_texts: list[str] = []
+        marked_texts: list[str] = []
         max_size = 0.0
         bold = False
         for line in lines:
             span_texts: list[str] = []
+            marked_spans: list[str] = []
             for span in line.get("spans") or []:
                 text = str(span.get("text") or "")
                 if not text:
                     continue
                 span_texts.append(text)
+                marked_spans.append(
+                    _mark_span_text(
+                        text,
+                        _is_bold_span(span),
+                        _is_italic_span(span),
+                    )
+                )
                 try:
                     size = float(span.get("size") or 0)
                 except (TypeError, ValueError):
@@ -617,6 +777,7 @@ def _extract_pdf_page_blocks(page: fitz.Page) -> list[tuple[float, SemanticBlock
             joined = _clean_inline("".join(span_texts))
             if joined:
                 line_texts.append(joined)
+                marked_texts.append(_clean_inline("".join(marked_spans)))
         if not line_texts:
             continue
         merged = _join_pdf_lines(line_texts)
@@ -632,9 +793,19 @@ def _extract_pdf_page_blocks(page: fitz.Page) -> list[tuple[float, SemanticBlock
             in_top_margin=in_top,
             in_bottom_margin=in_bottom,
         )
-        block_text = merged
+        has_inline_markup = any(
+            marked != plain
+            for marked, plain in zip(marked_texts, line_texts)
+        )
+        block_text = (
+            _join_pdf_lines(marked_texts) if has_inline_markup else merged
+        )
         if block_type == "heading":
-            block_text = re.sub(r"\s+", " ", merged).strip()
+            block_text = re.sub(r"\s+", " ", block_text).strip()
+        elif block_type in {"unordered_list", "ordered_list"}:
+            block_text = _strip_pdf_list_marker(block_text)
+        elif block_type == "blockquote":
+            block_text = _strip_pdf_quote_prefix(block_text)
         block = make_block(block_type, block_text, level=level)
         entries.append((bbox[1], block))
 
@@ -900,7 +1071,7 @@ def extract_paste_text(raw: str) -> ParsedDocument:
 
         if index + 1 < total and _SETEXT_UNDERLINE.match(lines[index + 1]) and stripped:
             underline = lines[index + 1].strip()
-            if not _MARKDOWN_HEADING.match(stripped) and not stripped.startswith(("|", "[")):
+            if not _MARKDOWN_HEADING.match(stripped) and not stripped.startswith(("|", "[", ">", "- ", "* ", "+ ")):
                 flush_paragraph()
                 blocks.append(
                     make_block(
@@ -911,6 +1082,51 @@ def extract_paste_text(raw: str) -> ParsedDocument:
                 )
                 index += 2
                 continue
+
+        if _BLOCKQUOTE_LINE.match(stripped):
+            flush_paragraph()
+            quote_lines: list[str] = []
+            while index < total:
+                match = _BLOCKQUOTE_LINE.match(lines[index].strip())
+                if not match:
+                    break
+                value = match.group(1).strip()
+                if value:
+                    quote_lines.append(value)
+                index += 1
+            if quote_lines:
+                blocks.append(make_block("blockquote", "\n".join(quote_lines)))
+            continue
+
+        if _UNORDERED_LIST_LINE.match(stripped):
+            flush_paragraph()
+            items: list[str] = []
+            while index < total:
+                match = _UNORDERED_LIST_LINE.match(lines[index].strip())
+                if not match:
+                    break
+                item = match.group(1).strip()
+                if item:
+                    items.append(item)
+                index += 1
+            if items:
+                blocks.append(make_block("unordered_list", "\n\n".join(items)))
+            continue
+
+        if _ORDERED_LIST_LINE.match(stripped):
+            flush_paragraph()
+            items = []
+            while index < total:
+                match = _ORDERED_LIST_LINE.match(lines[index].strip())
+                if not match:
+                    break
+                item = match.group(1).strip()
+                if item:
+                    items.append(item)
+                index += 1
+            if items:
+                blocks.append(make_block("ordered_list", "\n\n".join(items)))
+            continue
 
         table = _consume_table(lines, index)
         if table is not None:

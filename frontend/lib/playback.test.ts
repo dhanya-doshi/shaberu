@@ -6,11 +6,14 @@ import {
   clampPlaybackSpeed,
   enforcePlaybackSpeed,
   formatPlaybackPosition,
+  nextReadableSentenceIndex,
   PLAYBACK_SPEED_STORAGE_KEY,
   readResumePosition,
   readStoredPlaybackSpeed,
+  resolveNaturalEndAdvance,
   storePlaybackSpeed,
   writeResumePosition,
+  type PlaybackQueueItem,
   type SpeedableAudio,
   type StringStorage,
 } from "./playback";
@@ -162,5 +165,36 @@ describe("buildPlaybackQueue", () => {
       page: 1,
       sentence: 0,
     });
+  });
+
+  it("skips empty / non-readable items when advancing across pages", () => {
+    const queue: PlaybackQueueItem[] = [
+      { text: "First.", page: 1, sentence: 0 },
+      { text: "", page: 1, sentence: 1 },
+      { text: "   ", page: 2, sentence: 0 },
+      { text: "Next page.", page: 2, sentence: 1 },
+      { text: "Last.", page: 3, sentence: 0 },
+    ];
+    expect(nextReadableSentenceIndex(queue, 0, 1)).toBe(3);
+    expect(nextReadableSentenceIndex(queue, 3, 1)).toBe(4);
+    expect(nextReadableSentenceIndex(queue, 4, 1)).toBe(-1);
+    expect(nextReadableSentenceIndex(queue, 4, -1)).toBe(3);
+    expect(
+      nextReadableSentenceIndex(queue, 1, 1, { includeCurrent: true }),
+    ).toBe(3);
+    expect(
+      nextReadableSentenceIndex(queue, 0, 1, { includeCurrent: true }),
+    ).toBe(0);
+  });
+
+  it("guards natural-end advancing by the playback token and stops once at the end", () => {
+    const queue: PlaybackQueueItem[] = [
+      { text: "First.", page: 1, sentence: 0 },
+      { text: "", page: 1, sentence: 1 },
+      { text: "Second.", page: 2, sentence: 0 },
+    ];
+    expect(resolveNaturalEndAdvance(queue, 0, 5, 5)).toBe(2);
+    expect(resolveNaturalEndAdvance(queue, 0, 4, 5)).toBeNull();
+    expect(resolveNaturalEndAdvance(queue, 2, 5, 5)).toBeNull();
   });
 });

@@ -30,8 +30,10 @@ import {
   renameDocument,
 } from "@/lib/api";
 import {
+  aggregateUsageDashboard,
   formatUsageDuration,
   getUsageTimezoneOffsetMinutes,
+  readLocalUsageSessions,
 } from "@/lib/usage-analytics";
 import type { DocumentSummary, UsageDashboard } from "@/lib/types";
 import {
@@ -64,17 +66,28 @@ export default function LibraryPage() {
     null,
   );
   const [usageLoading, setUsageLoading] = useState(true);
+  const [usageError, setUsageError] = useState<string | null>(null);
   const appearance = useAppearance();
   const player = usePlayback();
 
-  const refreshUsage = useCallback(async () => {
+  const refreshUsage = useCallback(async (docs: DocumentSummary[] = []) => {
+    const offset = getUsageTimezoneOffsetMinutes();
     try {
-      const dashboard = await getUsageDashboard(
-        getUsageTimezoneOffsetMinutes(),
-      );
+      const dashboard = await getUsageDashboard(offset);
       setUsageDashboard(dashboard);
-    } catch {
-      setUsageDashboard(null);
+      setUsageError(null);
+    } catch (cause) {
+      // Remote analytics unavailable: aggregate the local heartbeat log so
+      // the dashboard cards still populate instead of going blank.
+      setUsageDashboard(
+        aggregateUsageDashboard(readLocalUsageSessions(), {
+          documents: docs,
+          tzOffsetMinutes: offset,
+        }),
+      );
+      setUsageError(
+        `Live usage statistics unavailable (${errorMessage(cause)}). Showing locally recorded activity.`,
+      );
     } finally {
       setUsageLoading(false);
     }
@@ -86,11 +99,12 @@ export default function LibraryPage() {
       setDocuments(data);
       writeLibraryCache(data);
       setError(null);
+      void refreshUsage(data);
     } catch (cause) {
       setError(errorMessage(cause));
+      void refreshUsage();
     } finally {
       setLoading(false);
-      void refreshUsage();
     }
   }, [refreshUsage]);
 
@@ -324,6 +338,12 @@ export default function LibraryPage() {
         </div>
       )}
 
+      {usageError && (
+        <p className="mt-8 rounded-xl border border-amber-400/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-100/80">
+          {usageError}
+        </p>
+      )}
+
       <section
         aria-label="Usage overview"
         className="mt-10 grid gap-3 sm:grid-cols-2"
@@ -341,7 +361,7 @@ export default function LibraryPage() {
             <ChartIcon className="h-4 w-4 shrink-0 text-accent" />
           </div>
           {usageDashboard ? (
-            <div className="mt-4 grid grid-cols-2 gap-3">
+            <div className="mt-4 grid grid-cols-1 gap-3 min-[420px]:grid-cols-2 sm:mt-4 sm:grid-cols-2">
               <div className="rounded-xl border border-accent/25 bg-accent/10 px-3 py-2.5">
                 <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-accent">
                   Today
