@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 from fastapi.responses import Response
 
 from app.config import get_settings
@@ -26,6 +27,7 @@ from app.schemas import (
     ProgressOut,
     ProgressUpdate,
     RenameRequest,
+    SemanticBlockOut,
     TextRequest,
     TextResponse,
     TocEntry,
@@ -33,6 +35,7 @@ from app.schemas import (
 )
 from app.services import parser
 from app.services.identity import Identity, get_identity
+from app.services.llm import LLMError, format_document, get_llm_service
 from app.services.memory import (
     AnnotationNotFoundError,
     DocumentNotFoundError,
@@ -55,6 +58,55 @@ UNPROCESSABLE_CONTENT = 422
 
 MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
 IdentityDep = Annotated[Identity, Depends(get_identity)]
+
+
+def _normalize_format_mode(value: str | None) -> str:
+    """Return ``ai`` only for explicit AI-Enhanced requests."""
+    cleaned = str(value or "").strip().lower().replace("_", "-")
+    return "ai" if cleaned in {"ai", "ai-enhanced", "ai-enhanced-formatting"} else "classic"
+
+
+def _apply_format_mode(document: ParsedDocument, *, title: str, mode: str) -> ParsedDocument:
+    """Run the AI formatting pass when requested, falling back to Classic.
+
+    Extraction must still succeed if the model is unavailable or the response
+    is unusable; the deterministic blocks are already complete.
+    """
+    if mode != "ai":
+        return document
+    try:
+        result = format_document(get_llm_service(), title=title, document=document)
+    except (LLMError, Exception) as exc:  # noqa: BLE001 - AI pass is best effort
+        logger.warning(
+            "AI-Enhanced formatting failed for %r; using deterministic extraction: %s",
+            title,
+            exc,
+        )
+        return document.with_pages(document.pages, format_mode="classic")
+    return result.document
+
+
+def _schema_page(page: ParsedPage) -> Page:
+    blocks = [
+        SemanticBlockOut(
+            block_type=block.block_type,
+            text=block.text,
+            level=block.level,
+            rows=[list(row) for row in block.rows],
+            html=block.html,
+            markdown=block.markdown,
+            source=block.source,
+        )
+        for block in page.blocks
+    ]
+    data: dict[str, object] = {"page": page.number, "text": page.text}
+    if blocks:
+        data["blocks"] = blocks
+    if page.clean_html:
+        data["clean_html"] = page.clean_html
+    if page.markdown:
+        data["markdown"] = page.markdown
+    return Page(**data)
 
 
 def _persist_document(
@@ -94,6 +146,7 @@ def _persist_document(
 async def upload_document(
     file: Annotated[UploadFile, File()],
     identity: IdentityDep,
+    format_mode: Annotated[str, Form()] = "classic",
 ) -> DocumentUploadResponse:
     filename = Path(file.filename or "upload").name
     suffix = Path(filename).suffix.lower()
@@ -124,6 +177,14 @@ async def upload_document(
             detail=str(exc),
         ) from exc
 
+    if suffix in TEXT_SUFFIXES and document.kind == "txt":
+        # Uploaded .txt/.md files are classified by the text parser; the
+        # response keeps the historical ``txt`` kind.
+        pass
+
+    mode = _normalize_format_mode(format_mode)
+    document = _apply_format_mode(document, title=filename, mode=mode)
+
     toc: list[dict[str, object]] = []
     pdf_bytes: bytes | None = None
     if suffix in PDF_SUFFIXES:
@@ -146,7 +207,7 @@ async def upload_document(
         filename=filename,
         kind=document.kind,
         page_count=document.page_count,
-        pages=[Page(page=page.number, text=page.text) for page in document.pages],
+        pages=[_schema_page(page) for page in document.pages],
         text=document.text,
         char_count=document.char_count,
         document_id=document_id,
@@ -161,15 +222,18 @@ async def upload_document(
     summary="Create a document from pasted text",
 )
 def create_text_document(payload: TextRequest, identity: IdentityDep) -> TextResponse:
-    text = parser.clean_text(payload.text)
-    if not text:
+    try:
+        parsed = parser.extract_paste_text(payload.text)
+    except parser.ParserError as exc:
         raise HTTPException(
             status_code=UNPROCESSABLE_CONTENT,
-            detail="The pasted text is empty.",
-        )
+            detail=str(exc) or "The pasted text is empty.",
+        ) from exc
 
     title = (payload.title or "").strip() or "Untitled note"
-    parsed = ParsedDocument(kind="txt", pages=(ParsedPage(number=1, text=text),))
+    mode = _normalize_format_mode(payload.format_mode)
+    parsed = _apply_format_mode(parsed, title=title, mode=mode)
+    text = parsed.text
     document_id = _persist_document(parsed, title=title, identity=identity)
 
     return TextResponse(
@@ -195,7 +259,20 @@ def ingest_url(payload: UrlRequest, identity: IdentityDep) -> ArticleResponse:
             detail=str(exc),
         ) from exc
 
-    parsed = ParsedDocument(kind="url", pages=(ParsedPage(number=1, text=article.text),))
+    try:
+        structured = parser.extract_paste_text(article.text)
+        parsed = ParsedDocument(kind="url", pages=structured.pages)
+    except parser.ParserError:
+        parsed = ParsedDocument(
+            kind="url",
+            pages=(ParsedPage(number=1, text=article.text),),
+        )
+    mode = _normalize_format_mode(payload.format_mode)
+    parsed = _apply_format_mode(
+        parsed,
+        title=article.title or "Untitled article",
+        mode=mode,
+    )
     document_id = _persist_document(
         parsed,
         title=article.title or "Untitled article",
@@ -245,6 +322,7 @@ def claim_documents(service: MemoryDep, identity: IdentityDep) -> ClaimResponse:
 @router.get(
     "/{document_id}",
     response_model=DocumentDetail,
+    response_model_exclude_unset=True,
     summary="Get a document with pages and reading progress",
 )
 def get_document(
@@ -481,6 +559,44 @@ def _safe_progress(progress: dict[str, object] | None) -> ProgressOut | None:
         return None
 
 
+def _parse_blocks(value: object) -> list[SemanticBlockOut]:
+    if isinstance(value, str):
+        try:
+            value = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(value, (list, tuple)):
+        return []
+    blocks: list[SemanticBlockOut] = []
+    for row in value:
+        if not isinstance(row, dict):
+            continue
+        block_type = str(row.get("block_type") or "paragraph")
+        text = str(row.get("text") or "")
+        rows_raw = row.get("rows")
+        rows: list[list[str]] = []
+        if isinstance(rows_raw, (list, tuple)):
+            for table_row in rows_raw:
+                if isinstance(table_row, (list, tuple)):
+                    rows.append([str(cell or "") for cell in table_row])
+        try:
+            level = int(row.get("level") or 0)
+        except (TypeError, ValueError):
+            level = 0
+        blocks.append(
+            SemanticBlockOut(
+                block_type=block_type,
+                text=text,
+                level=max(level, 0),
+                rows=rows,
+                html=str(row.get("html") or ""),
+                markdown=str(row.get("markdown") or ""),
+                source=str(row.get("source") or "deterministic"),
+            )
+        )
+    return blocks
+
+
 def _ordered_pages(rows: list[dict[str, object]] | None) -> list[Page]:
     """Map stored page rows to API pages, ordered by page number.
 
@@ -489,7 +605,7 @@ def _ordered_pages(rows: list[dict[str, object]] | None) -> list[Page]:
     missing a number, or stores its text under ``text`` instead of ``content``.
     ``None`` or malformed rows are treated as an empty page list.
     """
-    numbered: list[tuple[int, str]] = []
+    numbered: list[tuple[int, dict[str, object], str]] = []
     for index, row in enumerate(rows or [], start=1):
         if not isinstance(row, dict):
             continue
@@ -501,10 +617,23 @@ def _ordered_pages(rows: list[dict[str, object]] | None) -> list[Page]:
         if number < 1:
             number = index
         text = row.get("content") or row.get("text") or ""
-        numbered.append((number, str(text)))
+        numbered.append((number, row, str(text)))
 
     numbered.sort(key=lambda item: item[0])
-    return [Page(page=number, text=text) for number, text in numbered]
+    pages: list[Page] = []
+    for number, row, text in numbered:
+        blocks = _parse_blocks(row.get("blocks"))
+        clean_html = str(row.get("clean_html") or "")
+        markdown = str(row.get("markdown") or "")
+        data: dict[str, object] = {"page": number, "text": text}
+        if blocks:
+            data["blocks"] = blocks
+        if clean_html:
+            data["clean_html"] = clean_html
+        if markdown:
+            data["markdown"] = markdown
+        pages.append(Page(**data))
+    return pages
 
 
 def _save_progress(

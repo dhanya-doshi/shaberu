@@ -52,6 +52,7 @@ import {
 } from "@/lib/api";
 import {
   applyAutoSkip,
+  blockSentenceCount,
   buildSentenceSegments,
   DEFAULT_AUTO_SKIP_OVERRIDES,
   bookmarkForPage,
@@ -60,8 +61,11 @@ import {
   isLocalAnnotationId,
   normalizeBookPages,
   readAutoSkipOverrides,
+  removeAutoSkipOverrides,
   resolveHighlightIntervals,
   searchBook,
+  skippedBlockFlags,
+  splitAutoSkipSpans,
   writeAutoSkipOverrides,
 } from "@/lib/annotations";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
@@ -84,6 +88,7 @@ import type {
   Highlight,
   HighlightColor,
   Recap,
+  SemanticBlock,
   VoicePreset,
   VoiceProfile,
 } from "@/lib/types";
@@ -127,7 +132,169 @@ interface ParagraphChunkProps {
   fontSize: number;
   bold: boolean;
   activeWordColor: string;
+  autoSkipOverrides: AutoSkipOverrides;
+  skippedSentences?: boolean[];
   onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
+}
+
+interface SentenceSpansProps {
+  page: number;
+  sentence: string;
+  localIndex: number;
+  globalIndex: number;
+  isActive: boolean;
+  activeWordIndex: number;
+  highlights: Highlight[];
+  searchTerm: string;
+  isActiveSearch: boolean;
+  activeWordColor: string;
+  muted: boolean;
+  autoSkipOverrides: AutoSkipOverrides;
+  onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
+}
+
+function SentenceSpans({
+  page,
+  sentence,
+  localIndex,
+  globalIndex,
+  isActive,
+  activeWordIndex,
+  highlights,
+  searchTerm,
+  isActiveSearch,
+  activeWordColor,
+  muted,
+  autoSkipOverrides,
+  onSelectSentence,
+}: SentenceSpansProps) {
+  const sentenceHighlights = highlightsForSentence(
+    highlights,
+    page,
+    sentence,
+  );
+  const primaryColor = sentenceHighlights[0]?.color;
+  const segments = buildSentenceSegments(
+    sentence,
+    searchTerm,
+    sentenceHighlights,
+    localIndex,
+  );
+  const spans = splitAutoSkipSpans(sentence, autoSkipOverrides);
+  const className = `reader-sentence mr-1 inline align-baseline ${
+    isActive ? "reader-sentence-active" : ""
+  } ${isActiveSearch ? "ring-2 ring-yellow-300/70" : ""} ${
+    muted ? "reader-sentence-skipped" : ""
+  }`;
+
+  if (muted) {
+    return (
+      <span
+        data-page={page}
+        data-sentence={localIndex}
+        data-sentence-global={globalIndex}
+        data-highlight-color={primaryColor}
+        className={className}
+      >
+        {sentence}
+      </span>
+    );
+  }
+
+  let charOffset = 0;
+  let spokenWordCursor = 0;
+
+  return (
+    <span
+      data-page={page}
+      data-sentence={localIndex}
+      data-sentence-global={globalIndex}
+      data-highlight-color={primaryColor}
+      aria-current={isActive ? "true" : undefined}
+      onClick={() => {
+        if (window.getSelection()?.toString().trim()) return;
+        onSelectSentence(page, localIndex, 0);
+      }}
+      className={className}
+    >
+      {spans.map((span, spanIndex) => {
+        const spanStart = charOffset;
+        charOffset += span.text.length;
+        if (span.skipped) {
+          return (
+            <span
+              key={`skip-${spanIndex}`}
+              className="autoskip-inline"
+              data-autoskip="true"
+            >
+              {span.text}
+            </span>
+          );
+        }
+        const parts = tokenizeSentence(span.text);
+        return parts.map((part, partIndex) => {
+          if (part.type === "space") {
+            return (
+              <span key={`space-${spanIndex}-${partIndex}`}>{part.text}</span>
+            );
+          }
+          const wordIndex = spokenWordCursor;
+          spokenWordCursor += 1;
+          const activeWord = isActive && activeWordIndex === wordIndex;
+          const absoluteStart = spanStart + part.start;
+          const absoluteEnd = spanStart + part.end;
+          const pieces = sliceSegmentsForWord(
+            sentence,
+            absoluteStart,
+            absoluteEnd,
+            segments,
+          );
+          return (
+            <span
+              key={`word-${spanIndex}-${partIndex}`}
+              role="button"
+              tabIndex={0}
+              data-word-index={wordIndex}
+              aria-label={`Play from word ${part.text}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (window.getSelection()?.toString().trim()) return;
+                onSelectSentence(page, localIndex, wordIndex);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                event.stopPropagation();
+                onSelectSentence(page, localIndex, wordIndex);
+              }}
+              className={`reader-word ${
+                activeWord ? "reader-word-active" : ""
+              }`}
+              style={activeWord ? { color: activeWordColor } : undefined}
+            >
+              {pieces.map((piece, pieceIndex) => {
+                if (!piece.color && !piece.match) {
+                  return <span key={pieceIndex}>{piece.text}</span>;
+                }
+                return (
+                  <mark
+                    key={`${pieceIndex}-${piece.text}`}
+                    data-highlight-color={piece.color ?? undefined}
+                    data-search-match={piece.match ? "true" : undefined}
+                    className={`rounded-[2px] ${
+                      piece.match ? "ring-1 ring-yellow-300/80" : ""
+                    }`}
+                  >
+                    {piece.text}
+                  </mark>
+                );
+              })}
+            </span>
+          );
+        });
+      })}
+    </span>
+  );
 }
 
 /**
@@ -150,6 +317,8 @@ const ParagraphChunk = memo(
     fontSize,
     bold,
     activeWordColor,
+    autoSkipOverrides,
+    skippedSentences,
     onSelectSentence,
   }: ParagraphChunkProps) {
     const lineHeight = Math.round(fontSize * 1.75);
@@ -165,101 +334,23 @@ const ParagraphChunk = memo(
       >
         {sentences.map((sentence, sentenceIndex) => {
           const localIndex = firstLocal + sentenceIndex;
-          const globalIndex = firstGlobal + sentenceIndex;
-          const isActive = activeSentenceLocal === sentenceIndex;
-          const sentenceHighlights = highlightsForSentence(
-            highlights,
-            page,
-            sentence,
-          );
-          const primaryColor = sentenceHighlights[0]?.color;
-          const segments = buildSentenceSegments(
-            sentence,
-            searchTerm,
-            sentenceHighlights,
-            localIndex,
-          );
-          const isActiveSearch = activeSearchSentence === localIndex;
-          const parts = tokenizeSentence(sentence);
           return (
-            <span
+            <SentenceSpans
               key={sentenceIndex}
-              data-page={page}
-              data-sentence={localIndex}
-              data-sentence-global={globalIndex}
-              data-highlight-color={primaryColor}
-              aria-current={isActive ? "true" : undefined}
-              onClick={() => {
-                if (window.getSelection()?.toString().trim()) return;
-                onSelectSentence(page, localIndex, 0);
-              }}
-              className={`reader-sentence mr-1 inline align-baseline ${
-                isActive ? "reader-sentence-active" : ""
-              } ${isActiveSearch ? "ring-2 ring-yellow-300/70" : ""}`}
-            >
-              {parts.map((part, partIndex) => {
-                if (part.type === "space") {
-                  return <span key={`space-${partIndex}`}>{part.text}</span>;
-                }
-                const wordIndex = part.wordIndex;
-                const activeWord =
-                  isActive && activeWordIndex === wordIndex;
-                const pieces = sliceSegmentsForWord(
-                  sentence,
-                  part.start,
-                  part.end,
-                  segments,
-                );
-                return (
-                  <span
-                    key={`word-${partIndex}`}
-                    role="button"
-                    tabIndex={0}
-                    data-word-index={wordIndex}
-                    aria-label={`Play from word ${part.text}`}
-                    onClick={(event) => {
-                      event.stopPropagation();
-                      if (window.getSelection()?.toString().trim()) return;
-                      onSelectSentence(page, localIndex, wordIndex);
-                    }}
-                    onKeyDown={(event) => {
-                      if (event.key !== "Enter" && event.key !== " ") return;
-                      event.preventDefault();
-                      event.stopPropagation();
-                      onSelectSentence(page, localIndex, wordIndex);
-                    }}
-                    className={`reader-word ${
-                      activeWord ? "reader-word-active" : ""
-                    }`}
-                    style={
-                      activeWord ? { color: activeWordColor } : undefined
-                    }
-                  >
-                    {pieces.map((piece, pieceIndex) => {
-                      if (!piece.color && !piece.match) {
-                        return (
-                          <span key={pieceIndex}>{piece.text}</span>
-                        );
-                      }
-                      return (
-                        <mark
-                          key={`${pieceIndex}-${piece.text}`}
-                          data-highlight-color={piece.color ?? undefined}
-                          data-search-match={
-                            piece.match ? "true" : undefined
-                          }
-                          className={`rounded-[2px] ${
-                            piece.match ? "ring-1 ring-yellow-300/80" : ""
-                          }`}
-                        >
-                          {piece.text}
-                        </mark>
-                      );
-                    })}
-                  </span>
-                );
-              })}
-            </span>
+              page={page}
+              sentence={sentence}
+              localIndex={localIndex}
+              globalIndex={firstGlobal + sentenceIndex}
+              isActive={activeSentenceLocal === sentenceIndex}
+              activeWordIndex={activeWordIndex}
+              highlights={highlights}
+              searchTerm={searchTerm}
+              isActiveSearch={activeSearchSentence === localIndex}
+              activeWordColor={activeWordColor}
+              muted={Boolean(skippedSentences?.[localIndex])}
+              autoSkipOverrides={autoSkipOverrides}
+              onSelectSentence={onSelectSentence}
+            />
           );
         })}
       </p>
@@ -297,6 +388,278 @@ const ParagraphChunk = memo(
       return false;
     }
     if (previous.activeWordColor !== next.activeWordColor) return false;
+    if (previous.autoSkipOverrides !== next.autoSkipOverrides) return false;
+    if (previous.skippedSentences !== next.skippedSentences) return false;
+    return true;
+  },
+);
+
+interface SemanticBlockChunkProps {
+  block: SemanticBlock;
+  page: number;
+  firstLocal: number;
+  firstGlobal: number;
+  count: number;
+  pageSentences: string[];
+  activeSentenceLocal: number;
+  activeWordIndex: number;
+  muted: boolean;
+  skippedSentenceFlags?: boolean[];
+  highlights: Highlight[];
+  searchTerm: string;
+  activeSearchSentence: number;
+  fontFamily: string;
+  fontSize: number;
+  bold: boolean;
+  activeWordColor: string;
+  autoSkipOverrides: AutoSkipOverrides;
+  onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
+}
+
+const SemanticBlockChunk = memo(
+  function SemanticBlockChunk({
+    block,
+    page,
+    firstLocal,
+    firstGlobal,
+    count,
+    pageSentences,
+    activeSentenceLocal,
+    activeWordIndex,
+    muted,
+    skippedSentenceFlags,
+    highlights,
+    searchTerm,
+    activeSearchSentence,
+    fontFamily,
+    fontSize,
+    bold,
+    activeWordColor,
+    autoSkipOverrides,
+    onSelectSentence,
+  }: SemanticBlockChunkProps) {
+    const blockType = String(block.block_type || "paragraph");
+
+    if (blockType === "table" && block.rows && block.rows.length > 0) {
+      const [head, ...body] = block.rows;
+      return (
+        <div
+          className={`semantic-table-wrap ${muted ? "autoskip-block" : ""}`}
+          data-block-type="table"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          <table className="semantic-table">
+            <thead>
+              <tr>
+                {head.map((cell, cellIndex) => (
+                  <th key={cellIndex}>{cell}</th>
+                ))}
+              </tr>
+            </thead>
+            {body.length > 0 && (
+              <tbody>
+                {body.map((row, rowIndex) => (
+                  <tr key={rowIndex}>
+                    {row.map((cell, cellIndex) => (
+                      <td key={cellIndex}>{cell || "\u00a0"}</td>
+                    ))}
+                  </tr>
+                ))}
+              </tbody>
+            )}
+          </table>
+        </div>
+      );
+    }
+
+    const sentences = pageSentences.slice(firstLocal, firstLocal + count);
+    const level = Math.min(Math.max(block.level || 1, 1), 3);
+    const headingScale = [1.45, 1.25, 1.1][level - 1] ?? 1.1;
+    const scale =
+      blockType === "heading"
+        ? headingScale
+        : blockType === "header" ||
+            blockType === "footer" ||
+            blockType === "footnote" ||
+            blockType === "citation" ||
+            blockType === "formula"
+          ? 0.9
+          : 1;
+    const computedSize = Math.max(Math.round(fontSize * scale), 11);
+    const style = {
+      fontFamily:
+        blockType === "formula"
+          ? "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace"
+          : fontFamily,
+      fontSize: `${computedSize}px`,
+      lineHeight: `${Math.round(computedSize * 1.68)}px`,
+      fontWeight:
+        blockType === "heading"
+          ? 700
+          : blockType === "formula"
+            ? 500
+            : bold
+              ? 700
+              : 400,
+    };
+    const className = `semantic-block semantic-block-${blockType} ${
+      blockType === "heading"
+        ? `semantic-heading semantic-heading-${level}`
+        : ""
+    } ${muted ? "autoskip-block" : ""}`;
+    const content = sentences.map((sentence, sentenceIndex) => {
+      const localIndex = firstLocal + sentenceIndex;
+      return (
+        <SentenceSpans
+          key={localIndex}
+          page={page}
+          sentence={sentence}
+          localIndex={localIndex}
+          globalIndex={firstGlobal + sentenceIndex}
+          isActive={activeSentenceLocal === sentenceIndex}
+          activeWordIndex={activeWordIndex}
+          highlights={highlights}
+          searchTerm={searchTerm}
+          isActiveSearch={activeSearchSentence === localIndex}
+          activeWordColor={activeWordColor}
+          muted={muted || Boolean(skippedSentenceFlags?.[localIndex])}
+          autoSkipOverrides={autoSkipOverrides}
+          onSelectSentence={onSelectSentence}
+        />
+      );
+    });
+
+    if (blockType === "heading") {
+      const HeadingTag = `h${level}` as "h1" | "h2" | "h3";
+      return (
+        <HeadingTag
+          className={className}
+          style={style}
+          data-block-type="heading"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {content}
+        </HeadingTag>
+      );
+    }
+    if (blockType === "header") {
+      return (
+        <header
+          className={className}
+          style={style}
+          data-block-type="header"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {content}
+        </header>
+      );
+    }
+    if (blockType === "footer") {
+      return (
+        <footer
+          className={className}
+          style={style}
+          data-block-type="footer"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {content}
+        </footer>
+      );
+    }
+    if (blockType === "footnote") {
+      return (
+        <aside
+          className={className}
+          style={style}
+          data-block-type="footnote"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {content}
+        </aside>
+      );
+    }
+    if (blockType === "formula") {
+      return (
+        <div
+          className={className}
+          style={style}
+          data-block-type="formula"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          <code>{content}</code>
+        </div>
+      );
+    }
+    if (blockType === "citation") {
+      return (
+        <blockquote
+          className={className}
+          style={style}
+          data-block-type="citation"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {content}
+        </blockquote>
+      );
+    }
+    return (
+      <p
+        className={`${className} reader-paragraph`}
+        style={style}
+        data-block-type={blockType}
+        data-page={page}
+        data-sentence-global={firstGlobal}
+      >
+        {content}
+      </p>
+    );
+  },
+  function areSemanticBlockPropsEqual(
+    previous: SemanticBlockChunkProps,
+    next: SemanticBlockChunkProps,
+  ) {
+    if (previous.block !== next.block) return false;
+    if (
+      previous.page !== next.page ||
+      previous.firstLocal !== next.firstLocal ||
+      previous.firstGlobal !== next.firstGlobal ||
+      previous.count !== next.count
+    ) {
+      return false;
+    }
+    if (previous.activeSentenceLocal !== next.activeSentenceLocal) return false;
+    if (
+      next.activeSentenceLocal >= 0 &&
+      previous.activeWordIndex !== next.activeWordIndex
+    ) {
+      return false;
+    }
+    if (previous.muted !== next.muted) return false;
+    if (previous.pageSentences !== next.pageSentences) return false;
+    if (previous.skippedSentenceFlags !== next.skippedSentenceFlags) {
+      return false;
+    }
+    if (previous.highlights !== next.highlights) return false;
+    if (previous.searchTerm !== next.searchTerm) return false;
+    if (previous.activeSearchSentence !== next.activeSearchSentence) {
+      return false;
+    }
+    if (
+      previous.fontFamily !== next.fontFamily ||
+      previous.fontSize !== next.fontSize ||
+      previous.bold !== next.bold
+    ) {
+      return false;
+    }
+    if (previous.activeWordColor !== next.activeWordColor) return false;
+    if (previous.autoSkipOverrides !== next.autoSkipOverrides) return false;
     return true;
   },
 );
@@ -315,6 +678,11 @@ interface PageParagraphsProps {
   searchTerm: string;
   activeSearchPage: number;
   activeSearchSentence: number;
+  blocks?: SemanticBlock[];
+  pageSentences: string[];
+  blockSkips?: boolean[];
+  skippedSentenceFlags?: boolean[];
+  autoSkipOverrides: AutoSkipOverrides;
   onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
 }
 
@@ -328,6 +696,11 @@ const PageParagraphs = memo(function PageParagraphs({
   searchTerm,
   activeSearchPage,
   activeSearchSentence,
+  blocks: semanticBlocks,
+  pageSentences,
+  blockSkips,
+  skippedSentenceFlags,
+  autoSkipOverrides,
   onSelectSentence,
 }: PageParagraphsProps) {
   const { settings: appearance } = useAppearance();
@@ -335,6 +708,24 @@ const PageParagraphs = memo(function PageParagraphs({
   const fontSize = appearance.fontSize;
   const bold = appearance.bold;
   const activeWordColor = contrastTextColor(appearance.cursorColor);
+
+  const structured = useMemo(() => {
+    if (!semanticBlocks || semanticBlocks.length === 0) return null;
+    let cursor = 0;
+    const units = semanticBlocks.map((block, blockIndex) => {
+      const count = blockSentenceCount(block);
+      const firstLocal = cursor;
+      cursor += count;
+      return {
+        block,
+        blockIndex,
+        firstLocal,
+        count,
+        muted: Boolean(blockSkips?.[blockIndex]),
+      };
+    });
+    return { units, consumed: cursor };
+  }, [blockSkips, semanticBlocks]);
 
   const baseBlocks = useMemo(() => {
     let paragraphs: ReturnType<typeof buildParagraphs> = [];
@@ -379,6 +770,84 @@ const PageParagraphs = memo(function PageParagraphs({
     });
   }, [baseBlocks, highlights, page]);
 
+  if (structured) {
+    const { units, consumed } = structured;
+    const leftoverSentences = pageSentences.slice(consumed);
+    const leftoverFirstGlobal = offset + consumed;
+    const leftoverActiveLocal =
+      activeGlobal >= leftoverFirstGlobal
+        ? activeGlobal - leftoverFirstGlobal
+        : -1;
+    const activeSearchLocal =
+      activeSearchPage === page ? activeSearchSentence : -1;
+    return (
+      <div className="space-y-5">
+        {units.map((unit) => {
+          const firstGlobal = offset + unit.firstLocal;
+          const blockEnd = firstGlobal + unit.count;
+          const activeSentenceLocal =
+            activeGlobal >= firstGlobal && activeGlobal < blockEnd
+              ? activeGlobal - firstGlobal
+              : -1;
+          return (
+            <SemanticBlockChunk
+              key={`${page}-block-${unit.blockIndex}-${unit.firstLocal}`}
+              block={unit.block}
+              page={page}
+              firstLocal={unit.firstLocal}
+              firstGlobal={firstGlobal}
+              count={unit.count}
+              pageSentences={pageSentences}
+              activeSentenceLocal={activeSentenceLocal}
+              activeWordIndex={
+                activeSentenceLocal >= 0 ? activeWordIndex : -1
+              }
+              muted={unit.muted}
+              skippedSentenceFlags={skippedSentenceFlags}
+              highlights={highlights}
+              searchTerm={searchTerm}
+              activeSearchSentence={activeSearchLocal}
+              fontFamily={fontFamily}
+              fontSize={fontSize}
+              bold={bold}
+              activeWordColor={activeWordColor}
+              autoSkipOverrides={autoSkipOverrides}
+              onSelectSentence={onSelectSentence}
+            />
+          );
+        })}
+        {leftoverSentences.length > 0 && (
+          <ParagraphChunk
+            page={page}
+            sentences={leftoverSentences}
+            firstLocal={consumed}
+            firstGlobal={leftoverFirstGlobal}
+            activeSentenceLocal={leftoverActiveLocal}
+            activeWordIndex={
+              leftoverActiveLocal >= 0 ? activeWordIndex : -1
+            }
+            highlights={highlights}
+            highlightSignature={highlights
+              .map(
+                (highlight) =>
+                  `${highlight.id}:${highlight.color}:${highlight.text}`,
+              )
+              .join("|")}
+            searchTerm={searchTerm}
+            activeSearchSentence={activeSearchLocal}
+            fontFamily={fontFamily}
+            fontSize={fontSize}
+            bold={bold}
+            activeWordColor={activeWordColor}
+            autoSkipOverrides={autoSkipOverrides}
+            skippedSentences={skippedSentenceFlags}
+            onSelectSentence={onSelectSentence}
+          />
+        )}
+      </div>
+    );
+  }
+
   return (
     <div className="space-y-5">
       {blocks.map((block) => {
@@ -408,6 +877,8 @@ const PageParagraphs = memo(function PageParagraphs({
             fontSize={fontSize}
             bold={bold}
             activeWordColor={activeWordColor}
+            autoSkipOverrides={autoSkipOverrides}
+            skippedSentences={skippedSentenceFlags}
             onSelectSentence={onSelectSentence}
           />
         );
@@ -612,6 +1083,31 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const playbackPageLists = useMemo(
     () => applyAutoSkip(pageSentenceLists, autoSkipOverrides),
     [pageSentenceLists, autoSkipOverrides],
+  );
+
+  const structuredPageLists = useMemo(
+    () =>
+      pageSentenceLists.map((entry, index) => ({
+        ...entry,
+        blocks: pages[index]?.blocks,
+      })),
+    [pageSentenceLists, pages],
+  );
+  const blockSkipFlags = useMemo(
+    () => skippedBlockFlags(structuredPageLists, autoSkipOverrides),
+    [structuredPageLists, autoSkipOverrides],
+  );
+  const skippedSentenceFlags = useMemo(
+    () =>
+      playbackPageLists.map((entry, index) => {
+        const source = pageSentenceLists[index]?.sentences ?? [];
+        return source.map(
+          (sentence, sentenceIndex) =>
+            Boolean(sentence.trim()) &&
+            !String(entry.sentences[sentenceIndex] ?? "").trim(),
+        );
+      }),
+    [pageSentenceLists, playbackPageLists],
   );
 
   const searchMatches = useMemo(() => {
@@ -1346,6 +1842,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setAutoSkipOverrides(writeAutoSkipOverrides(book.id, next));
   };
 
+  const resetAutoSkipOverrides = () => {
+    setAutoSkipOverrides(removeAutoSkipOverrides(book.id));
+  };
+
   return (
     <div className="reader min-h-screen bg-black pb-48">
       <header className="sticky top-0 z-30 border-b border-line bg-black/95 backdrop-blur">
@@ -1578,6 +2078,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     activeSearchSentence={
                       ownsSearch ? activeMatch.sentence : -1
                     }
+                    blocks={entry.blocks}
+                    pageSentences={pageSentenceLists[index]?.sentences ?? []}
+                    blockSkips={blockSkipFlags[index]}
+                    skippedSentenceFlags={skippedSentenceFlags[index]}
+                    autoSkipOverrides={autoSkipOverrides}
                     onSelectSentence={jumpToSentence}
                   />
                 </div>
@@ -1639,6 +2144,22 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     ? activeMatch.sentence
                     : -1
                 }
+                blocks={page?.blocks}
+                pageSentences={
+                  pageSentenceLists[Math.max(displayPageIndex, 0)]
+                    ?.sentences ?? sentences
+                }
+                blockSkips={
+                  displayPageIndex >= 0
+                    ? blockSkipFlags[displayPageIndex]
+                    : undefined
+                }
+                skippedSentenceFlags={
+                  displayPageIndex >= 0
+                    ? skippedSentenceFlags[displayPageIndex]
+                    : undefined
+                }
+                autoSkipOverrides={autoSkipOverrides}
                 onSelectSentence={jumpToSentence}
               />
             </div>
@@ -1826,6 +2347,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onSelectMatch={selectSearchMatch}
         autoSkipOverrides={autoSkipOverrides}
         onAutoSkipChange={changeAutoSkipOverrides}
+        onAutoSkipReset={resetAutoSkipOverrides}
         onTitleChange={setTitle}
       />
 

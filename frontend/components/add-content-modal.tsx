@@ -12,6 +12,7 @@ import {
 import type { DocumentSummary } from "@/lib/types";
 
 type Mode = "pdf" | "document" | "url" | "paste";
+type FormatMode = "classic" | "ai";
 
 interface AddContentModalProps {
   open: boolean;
@@ -37,6 +38,7 @@ const MODES: Array<{
 
 export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps) {
   const [mode, setMode] = useState<Mode>("pdf");
+  const [formatMode, setFormatMode] = useState<FormatMode>("classic");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [url, setUrl] = useState("");
@@ -73,7 +75,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
     setBusy(true);
     setError(null);
     try {
-      const result = await uploadDocument(file);
+      const result = await uploadDocument(file, formatMode);
       if (!result.persisted) {
         setError(
           "Text was extracted but storage is not configured on the server. Add Supabase credentials to save documents.",
@@ -113,7 +115,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
     setBusy(true);
     setError(null);
     try {
-      const article = await ingestUrl(target);
+      const article = await ingestUrl(target, formatMode);
       if (!article.persisted) {
         setError("Article extracted, but persistent storage is not configured on the server.");
         return;
@@ -148,7 +150,11 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
     setBusy(true);
     setError(null);
     try {
-      const result = await ingestText(title.trim() || "Untitled note", text);
+      const result = await ingestText(
+        title.trim() || "Untitled note",
+        text,
+        formatMode,
+      );
       if (!result.persisted) {
         setError("Text parsed, but persistent storage is not configured on the server.");
         return;
@@ -234,6 +240,51 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               </button>
             );
           })}
+        </div>
+
+        <div className="mt-4 rounded-2xl border border-line bg-white/[0.02] p-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <p className="text-[11px] font-semibold text-white/75">
+                Extraction formatting
+              </p>
+              <p className="mt-0.5 text-[10px] leading-relaxed text-white/40">
+                {formatMode === "ai"
+                  ? "Repairs line wraps, tags headings, tables, appendices and citations with AI."
+                  : "Fast deterministic heading, table and margin detection on device."}
+              </p>
+            </div>
+            <div
+              className="grid grid-cols-2 gap-1 rounded-xl border border-line bg-black/40 p-1"
+              role="group"
+              aria-label="Extraction formatting mode"
+            >
+              <button
+                type="button"
+                aria-pressed={formatMode === "classic"}
+                onClick={() => setFormatMode("classic")}
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                  formatMode === "classic"
+                    ? "bg-accent text-white"
+                    : "text-white/55 hover:text-white"
+                }`}
+              >
+                Classic
+              </button>
+              <button
+                type="button"
+                aria-pressed={formatMode === "ai"}
+                onClick={() => setFormatMode("ai")}
+                className={`rounded-lg px-2.5 py-1.5 text-[11px] font-semibold transition ${
+                  formatMode === "ai"
+                    ? "bg-accent text-white"
+                    : "text-white/55 hover:text-white"
+                }`}
+              >
+                AI-Enhanced
+              </button>
+            </div>
+          </div>
         </div>
 
         <div className="mt-5 rounded-2xl border border-line p-5">

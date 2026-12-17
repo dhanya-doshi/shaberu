@@ -30,6 +30,7 @@ logger = logging.getLogger(__name__)
 
 MAX_HISTORY_MESSAGES = 20
 MAX_RECAP_CHARS = 60_000
+MAX_FORMAT_CHARS = 60_000
 
 RATE_LIMIT_MARKERS = (
     "429",
@@ -63,6 +64,40 @@ Return ONLY valid JSON with two string keys:
 }}
 
 Source text:
+{source_text}
+"""
+
+_STRUCTURED_FORMAT_PROMPT = """You repair and structure extracted document text for a reader.
+
+Document title: {title}
+
+Rules:
+- Keep every word of the source text verbatim except for repairing broken PDF
+  line wraps inside a sentence (join hyphenated or wrapped lines).
+- Split the content into semantic blocks. Allowed block types:
+  "heading", "paragraph", "table", "header", "footer", "footnote",
+  "formula", "citation".
+- Headings use level 1 (chapter/title), 2 (section) or 3 (subsection).
+- Reconstruct multi-column tables into "rows" as an array of arrays of strings
+  (first row is the header row). Use text for every non-table block.
+- Tag running headers/footers, appendix markers, footnotes, citations, and
+  displayed formulas with their block type instead of paragraph.
+
+Return ONLY valid JSON with this shape:
+{{
+  "pages": [
+    {{
+      "page": 1,
+      "blocks": [
+        {{"block_type": "heading", "text": "...", "level": 1}},
+        {{"block_type": "paragraph", "text": "..."}},
+        {{"block_type": "table", "rows": [["Col A", "Col B"], ["1", "2"]]}}
+      ]
+    }}
+  ]
+}}
+
+Source pages:
 {source_text}
 """
 
@@ -115,6 +150,15 @@ class ChatAnswer:
 
     answer: str
     citations: tuple[int, ...]
+    provider: str
+    model: str
+
+
+@dataclass(frozen=True)
+class StructuredFormatResult:
+    """AI-formatted structured document plus the provider that produced it."""
+
+    document: Any
     provider: str
     model: str
 
@@ -399,6 +443,129 @@ def generate_chat_answer(
     return ChatAnswer(
         answer=result.text,
         citations=tuple(citations),
+        provider=result.provider,
+        model=result.model,
+    )
+
+
+def parse_structured_pages(raw: str) -> dict[int, list[dict[str, Any]]]:
+    """Extract ``{page_number: [block dicts]}`` from a model JSON response."""
+    cleaned = strip_code_fences(raw)
+    start, end = cleaned.find("{"), cleaned.rfind("}")
+    if start == -1 or end <= start:
+        return {}
+    try:
+        payload = json.loads(cleaned[start : end + 1])
+    except json.JSONDecodeError:
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    pages = payload.get("pages")
+    if not isinstance(pages, list):
+        return {}
+    parsed: dict[int, list[dict[str, Any]]] = {}
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        try:
+            number = max(int(page.get("page")), 1)
+        except (TypeError, ValueError):
+            continue
+        blocks = page.get("blocks")
+        if not isinstance(blocks, list):
+            continue
+        valid: list[dict[str, Any]] = []
+        for block in blocks:
+            if not isinstance(block, dict):
+                continue
+            block_type = str(block.get("block_type") or "paragraph").strip().lower()
+            text = str(block.get("text") or "").strip()
+            rows_raw = block.get("rows")
+            rows: list[list[str]] = []
+            if isinstance(rows_raw, list):
+                for row in rows_raw:
+                    if isinstance(row, (list, tuple)):
+                        rows.append([str(cell or "").strip() for cell in row])
+            if block_type == "table":
+                if not rows and not text:
+                    continue
+            elif not text:
+                continue
+            try:
+                level = int(block.get("level") or 0)
+            except (TypeError, ValueError):
+                level = 0
+            valid.append(
+                {
+                    "block_type": block_type,
+                    "text": text,
+                    "level": level,
+                    "rows": rows,
+                }
+            )
+        if valid:
+            parsed[number] = valid
+    return parsed
+
+
+def format_document(
+    llm: LLMService,
+    *,
+    title: str,
+    document: Any,
+) -> StructuredFormatResult:
+    """Run the AI-Enhanced extraction formatting pass over parsed pages.
+
+    The deterministic pages are sent to the model and repaired into semantic
+    blocks with clean HTML/Markdown. Pages the model omits or returns invalidly
+    are kept with their deterministic extraction.
+    """
+    from app.services import parser as parser_service
+
+    source_pages: list[tuple[int, str]] = [
+        (page.number, page.text) for page in document.pages
+    ]
+    if not source_pages:
+        return StructuredFormatResult(
+            document=document,
+            provider="deterministic",
+            model="none",
+        )
+    prompt = _STRUCTURED_FORMAT_PROMPT.format(
+        title=title or "Untitled document",
+        source_text=_truncate(_render_pages(source_pages), MAX_FORMAT_CHARS),
+    )
+    result = llm.generate(prompt)
+    parsed_pages = parse_structured_pages(result.text)
+
+    rebuilt: list[Any] = []
+    for original in document.pages:
+        ai_blocks = parsed_pages.get(original.number)
+        if not ai_blocks:
+            rebuilt.append(original)
+            continue
+        blocks = []
+        for raw_block in ai_blocks:
+            block_type = str(raw_block.get("block_type") or "paragraph")
+            blocks.append(
+                parser_service.make_block(
+                    block_type,
+                    str(raw_block.get("text") or ""),
+                    level=int(raw_block.get("level") or 0),
+                    rows=raw_block.get("rows") or None,
+                    source="ai",
+                )
+            )
+        page = parser_service.build_page(original.number, blocks)
+        rebuilt.append(page if page.text else original)
+
+    rebuilt_pages = tuple(rebuilt)
+    return StructuredFormatResult(
+        document=parser_service.ParsedDocument(
+            kind=document.kind,
+            pages=rebuilt_pages,
+            format_mode="ai",
+        ),
         provider=result.provider,
         model=result.model,
     )

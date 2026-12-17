@@ -10,13 +10,15 @@ import {
   type ReactNode,
 } from "react";
 
-import { synthesizeSpeechTimed, updateProgress } from "@/lib/api";
+import { getDocument, synthesizeSpeechTimed, updateProgress } from "@/lib/api";
+import { applyAutoSkip, readAutoSkipOverrides } from "@/lib/annotations";
 import {
   applyPlaybackSpeed,
   buildPlaybackQueue,
   enforcePlaybackSpeed,
   formatPlaybackPosition,
   PLAYBACK_VOICE_STORAGE_KEY,
+  readResumePosition,
   readStoredPlaybackSpeed,
   storePlaybackSpeed,
   writeResumePosition,
@@ -55,6 +57,18 @@ export interface PlaybackDocument {
   title: string;
 }
 
+export interface PlaybackQueueEntry {
+  id: string;
+  documentId?: string;
+  title: string;
+  text?: string;
+  sourceType?: string;
+}
+
+export type PlaybackQueueInput = Omit<PlaybackQueueEntry, "id"> & {
+  id?: string;
+};
+
 export interface PlaybackTrack {
   document: PlaybackDocument;
   /** Per-page sentence lists, already split by the reader. */
@@ -68,6 +82,8 @@ export interface PlaybackTrack {
   voiceId?: string;
   /** Optional per-sentence voice resolver (auto language detection). */
   resolveVoice?: (sentence: string) => string | undefined;
+  /** Multi-document queue entry that owns this track, when playing a queue. */
+  queueEntryId?: string;
 }
 
 interface PlayTextOptions {
@@ -100,6 +116,17 @@ export interface PlaybackApi {
   activeDocument: PlaybackDocument | null;
   /** True when previous/next sentence can navigate a live queue. */
   hasQueue: boolean;
+  /** Multi-document/text playback queue. */
+  queue: PlaybackQueueEntry[];
+  queueOpen: boolean;
+  activeQueueEntryId: string | null;
+  openQueue: () => void;
+  closeQueue: () => void;
+  addToQueue: (entry: PlaybackQueueInput) => boolean;
+  removeFromQueue: (entryId: string) => void;
+  moveQueueItem: (entryId: string, direction: -1 | 1) => void;
+  clearQueue: () => void;
+  playQueueEntry: (entryId: string) => Promise<void>;
   label: string | null;
   /** 0-based word index inside the active spoken sentence (-1 when idle). */
   activeWordIndex: number;
@@ -188,6 +215,14 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const activeWordIndexRef = useRef(-1);
   const sleepTimerOptionRef = useRef<SleepTimerOptionId>("off");
   const sleepTimerAnchorPageRef = useRef(1);
+  const queueEntriesRef = useRef<PlaybackQueueEntry[]>([]);
+  const advanceQueueRef = useRef<(currentDocumentId?: string | null) => void>(
+    () => undefined,
+  );
+  const playQueueEntryRef = useRef<(entryId: string) => Promise<void>>(
+    async () => undefined,
+  );
+  const activeQueueEntryIdRef = useRef<string | null>(null);
 
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -209,6 +244,20 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const [sleepTimerRemainingMs, setSleepTimerRemainingMs] = useState<
     number | null
   >(null);
+  const [queue, setQueue] = useState<PlaybackQueueEntry[]>([]);
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [activeQueueEntryId, setActiveQueueEntryId] = useState<string | null>(
+    null,
+  );
+
+  const updateQueue = useCallback(
+    (updater: (current: PlaybackQueueEntry[]) => PlaybackQueueEntry[]) => {
+      const next = updater(queueEntriesRef.current);
+      queueEntriesRef.current = next;
+      setQueue(next);
+    },
+    [],
+  );
 
   /** Write the position locally on every change; sync remotely when it moves. */
   const syncPosition = useCallback(
@@ -786,6 +835,14 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           remember(positionRef.current.page, positionRef.current.sentence, {
             immediate: true,
           });
+          const finishedEntryId = activeQueueEntryIdRef.current;
+          activeQueueEntryIdRef.current = null;
+          setActiveQueueEntryId(null);
+          if (finishedEntryId && typeof window !== "undefined") {
+            window.setTimeout(() => {
+              advanceQueueRef.current?.(finishedEntryId);
+            }, 0);
+          }
         }
       } finally {
         if (token === sessionRef.current) {
@@ -850,6 +907,16 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       indexRef.current = 0;
       activeDocumentRef.current = track.document;
       setActiveDocument(track.document);
+      const matchedEntryId =
+        track.queueEntryId ??
+        queueEntriesRef.current.find(
+          (entry) =>
+            Boolean(entry.documentId) &&
+            entry.documentId === track.document.id,
+        )?.id ??
+        null;
+      activeQueueEntryIdRef.current = matchedEntryId;
+      setActiveQueueEntryId(matchedEntryId);
       setHasQueue(true);
       setSentenceCount(items.length);
       setSentenceIndex(-1);
@@ -888,6 +955,165 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     [applyMediaSession, cancelPending, runQueue],
   );
 
+  const playQueueEntry = useCallback(
+    async (entryId: string) => {
+      const entry = queueEntriesRef.current.find((item) => item.id === entryId);
+      if (!entry) return;
+
+      if (entry.documentId) {
+        const detail = await getDocument(entry.documentId);
+        const basePages: PlaybackPageSentences[] = detail.pages.map((page) => ({
+          page: page.page,
+          sentences: flattenParagraphs(
+            buildParagraphs(String(page.text ?? "")),
+          ),
+          ...(page.blocks && page.blocks.length > 0
+            ? { blocks: page.blocks }
+            : {}),
+        }));
+        const overrides = readAutoSkipOverrides(detail.id);
+        const playbackPages = applyAutoSkip(basePages, overrides);
+        const hasSpoken = playbackPages.some((page) =>
+          page.sentences.some((sentence) => sentence.trim().length > 0),
+        );
+        if (!hasSpoken) return;
+        const resume = readResumePosition(detail.id);
+        const startPage =
+          resume && playbackPages.some((page) => page.page === resume.page)
+            ? resume.page
+            : (playbackPages[0]?.page ?? 1);
+        const startSentence =
+          resume && resume.page === startPage ? Math.max(resume.sentence, 0) : 0;
+        await playTrack({
+          document: { id: detail.id, title: detail.title || entry.title },
+          pages: playbackPages,
+          startPage,
+          startSentence,
+          voiceId: voiceRef.current,
+          queueEntryId: entry.id,
+        });
+        return;
+      }
+
+      const rawText = String(entry.text ?? "");
+      if (!rawText.trim()) return;
+      const basePages: PlaybackPageSentences[] = [
+        {
+          page: 1,
+          sentences: flattenParagraphs(buildParagraphs(rawText)),
+        },
+      ];
+      const playbackPages = applyAutoSkip(
+        basePages,
+        readAutoSkipOverrides(entry.id),
+      );
+      if (
+        !playbackPages.some((page) =>
+          page.sentences.some((sentence) => sentence.trim().length > 0),
+        )
+      ) {
+        return;
+      }
+      await playTrack({
+        document: { id: "", title: entry.title },
+        pages: playbackPages,
+        startPage: 1,
+        startSentence: 0,
+        voiceId: voiceRef.current,
+        queueEntryId: entry.id,
+      });
+    },
+    [playTrack],
+  );
+
+  const openQueue = useCallback(() => setQueueOpen(true), []);
+  const closeQueue = useCallback(() => setQueueOpen(false), []);
+
+  const addToQueue = useCallback(
+    (input: PlaybackQueueInput): boolean => {
+      const documentId = input.documentId?.trim() || undefined;
+      const id =
+        input.id?.trim() ||
+        (documentId
+          ? `document:${documentId}`
+          : `text:${Date.now()}-${Math.random().toString(36).slice(2, 10)}`);
+      const alreadyQueued = queueEntriesRef.current.some(
+        (entry) =>
+          entry.id === id ||
+          (Boolean(documentId) && entry.documentId === documentId),
+      );
+      if (alreadyQueued) return false;
+      const entry: PlaybackQueueEntry = {
+        id,
+        title: String(input.title ?? "").trim() || "Untitled",
+      };
+      if (documentId) entry.documentId = documentId;
+      if (typeof input.text === "string" && input.text.trim()) {
+        entry.text = input.text;
+      }
+      if (input.sourceType) entry.sourceType = input.sourceType;
+      updateQueue((current) => [...current, entry]);
+      return true;
+    },
+    [updateQueue],
+  );
+
+  const removeFromQueue = useCallback(
+    (entryId: string) => {
+      updateQueue((current) =>
+        current.filter((entry) => entry.id !== entryId),
+      );
+      if (activeQueueEntryIdRef.current === entryId) {
+        activeQueueEntryIdRef.current = null;
+        setActiveQueueEntryId(null);
+      }
+    },
+    [updateQueue],
+  );
+
+  const moveQueueItem = useCallback(
+    (entryId: string, direction: -1 | 1) => {
+      updateQueue((current) => {
+        const index = current.findIndex((entry) => entry.id === entryId);
+        if (index < 0) return current;
+        const target = index + direction;
+        if (target < 0 || target >= current.length) return current;
+        const next = [...current];
+        [next[index], next[target]] = [next[target], next[index]];
+        return next;
+      });
+    },
+    [updateQueue],
+  );
+
+  const clearQueue = useCallback(() => {
+    updateQueue(() => []);
+    activeQueueEntryIdRef.current = null;
+    setActiveQueueEntryId(null);
+  }, [updateQueue]);
+
+  useEffect(() => {
+    playQueueEntryRef.current = playQueueEntry;
+  }, [playQueueEntry]);
+
+  useEffect(() => {
+    advanceQueueRef.current = (finishedEntryId) => {
+      if (!finishedEntryId) return;
+      const entries = queueEntriesRef.current;
+      const index = entries.findIndex((entry) => entry.id === finishedEntryId);
+      if (index < 0) return;
+      const next = entries[index + 1];
+      if (next) {
+        void playQueueEntryRef.current(next.id).catch((cause) => {
+          console.error("[shaberu] queue advance failed", cause);
+        });
+      }
+    };
+    return () => {
+      advanceQueueRef.current = () => undefined;
+    };
+  }, []);
+
   const playText = useCallback(
     async (text: string, options?: PlayTextOptions) => {
       const sentences = flattenParagraphs(buildParagraphs(text));
@@ -911,6 +1137,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       queueRef.current = { items, voices };
       indexRef.current = 0;
       activeDocumentRef.current = null;
+      activeQueueEntryIdRef.current = null;
+      setActiveQueueEntryId(null);
       setActiveDocument(null);
       setHasQueue(true);
       setSentenceCount(items.length);
@@ -931,6 +1159,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       cancelPending();
       queueRef.current = null;
       queueModeRef.current = false;
+      activeQueueEntryIdRef.current = null;
+      setActiveQueueEntryId(null);
       setHasQueue(false);
 
       const audio = getAudio();
@@ -1111,6 +1341,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     queueModeRef.current = false;
     sentencesRef.current = [];
     activeDocumentRef.current = null;
+    activeQueueEntryIdRef.current = null;
+    setActiveQueueEntryId(null);
     setActiveDocument(null);
     setHasQueue(false);
 
@@ -1282,6 +1514,16 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     currentSentenceIndex,
     activeDocument,
     hasQueue,
+    queue,
+    queueOpen,
+    activeQueueEntryId,
+    openQueue,
+    closeQueue,
+    addToQueue,
+    removeFromQueue,
+    moveQueueItem,
+    clearQueue,
+    playQueueEntry,
     label,
     activeWordIndex,
     sleepTimerOption,

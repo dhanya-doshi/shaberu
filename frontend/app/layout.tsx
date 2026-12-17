@@ -6,6 +6,7 @@ import { AuthModal } from "@/components/auth-modal";
 import { AuthProvider } from "@/components/auth-provider";
 import { MiniPlayer } from "@/components/mini-player";
 import { PlaybackProvider } from "@/components/playback-provider";
+import { PlaybackQueueDrawer } from "@/components/playback-queue-drawer";
 import { ServiceWorkerRegistrar } from "@/components/service-worker-registrar";
 
 import "./globals.css";
@@ -60,6 +61,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
               <ServiceWorkerRegistrar />
               {children}
               <MiniPlayer />
+              <PlaybackQueueDrawer />
               <AuthModal />
             </PlaybackProvider>
           </AuthProvider>

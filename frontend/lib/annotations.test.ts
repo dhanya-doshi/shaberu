@@ -20,11 +20,16 @@ import {
   normalizeBookPages,
   pageTextOf,
   readAutoSkipOverrides,
+  readGlobalAutoSkipOverrides,
   readLocalBookmarks,
   readLocalHighlights,
+  removeAutoSkipOverrides,
   resolveHighlightIntervals,
   searchBook,
+  skippedBlockFlags,
+  splitAutoSkipSpans,
   writeAutoSkipOverrides,
+  writeGlobalAutoSkipOverrides,
   writeLocalBookmarks,
   writeLocalHighlights,
 } from "./annotations";
@@ -405,5 +410,202 @@ describe("auto-skip overrides", () => {
       frontMatterPages: 1,
     });
     expect(result).toEqual(pages);
+  });
+
+  it("filters every classic category and keeps sentence positions", () => {
+    const pages = [
+      {
+        page: 1,
+        sentences: [
+          "Running Header",
+          "Body sentence.",
+          "$x^2 + y^2 = z^2$",
+          "| A | B |\n| --- | --- |\n| 1 | 2 |",
+          "* A footnote.",
+          "doi:10.1000/xyz",
+        ],
+      },
+      {
+        page: 2,
+        sentences: ["Running Header", "12", "Second body."],
+      },
+    ];
+    const result = applyAutoSkip(pages, {
+      mode: "classic",
+      skipHeaders: true,
+      skipFooters: true,
+      skipFootnotes: true,
+      skipTables: true,
+      skipFormulas: true,
+      skipCitations: true,
+      skipPageNumbers: true,
+      skipRepeatedHeadersFooters: true,
+      skipFrontMatter: false,
+      frontMatterPages: 1,
+    });
+    expect(result[0].sentences).toEqual([
+      "",
+      "Body sentence.",
+      "",
+      "",
+      "",
+      "",
+    ]);
+    expect(result[1].sentences).toEqual(["", "", "Second body."]);
+  });
+
+  it("honors each category toggle independently", () => {
+    const pages = [
+      {
+        page: 1,
+        sentences: ["E = mc^2", "doi:10.1000/xyz", "* Note."],
+      },
+    ];
+    const result = applyAutoSkip(pages, {
+      mode: "classic",
+      skipFormulas: false,
+      skipCitations: false,
+      skipFootnotes: true,
+      skipTables: false,
+      skipHeaders: false,
+      skipFooters: false,
+      skipUrls: false,
+      skipParentheses: false,
+      skipBrackets: false,
+      skipBraces: false,
+      skipPageNumbers: false,
+      skipRepeatedHeadersFooters: false,
+      skipFrontMatter: false,
+    });
+    expect(result[0].sentences).toEqual([
+      "E = mc^2",
+      "doi:10.1000/xyz",
+      "",
+    ]);
+  });
+
+  it("skips inline spans while keeping them visible in split spans", () => {
+    const sentence =
+      "Read this (aside) [ref] {note} https://example.com/x now.";
+    const spans = splitAutoSkipSpans(sentence, DEFAULT_AUTO_SKIP_OVERRIDES);
+    expect(spans.filter((span) => span.skipped).map((span) => span.text)).toEqual([
+      "(aside)",
+      "[ref]",
+      "{note}",
+      "https://example.com/x",
+    ]);
+    const result = applyAutoSkip(
+      [{ page: 1, sentences: [sentence] }],
+      DEFAULT_AUTO_SKIP_OVERRIDES,
+    );
+    expect(result[0].sentences).toEqual(["Read this now."]);
+  });
+
+  it("uses semantic blocks in AI mode and respects muted block flags", () => {
+    const blocks = [
+      { block_type: "header", text: "Running Header" },
+      { block_type: "paragraph", text: "Body sentence." },
+      {
+        block_type: "table",
+        text: "A | B\n1 | 2",
+        rows: [
+          ["A", "B"],
+          ["1", "2"],
+        ],
+      },
+      { block_type: "footnote", text: "* Footnote text." },
+      { block_type: "formula", text: "E = mc^2" },
+      { block_type: "citation", text: "[1] Smith." },
+    ];
+    const pages = [
+      {
+        page: 1,
+        blocks,
+        sentences: [
+          "Running Header",
+          "Body sentence.",
+          "A | B 1 | 2",
+          "* Footnote text.",
+          "E = mc^2",
+          "[1] Smith.",
+        ],
+      },
+    ];
+    const overrides = { ...DEFAULT_AUTO_SKIP_OVERRIDES, mode: "ai" as const };
+    const flags = skippedBlockFlags(pages, overrides);
+    expect(flags).toEqual([[true, false, true, true, true, true]]);
+    const result = applyAutoSkip(pages, overrides);
+    expect(result[0].sentences).toEqual([
+      "",
+      "Body sentence.",
+      "",
+      "",
+      "",
+      "",
+    ]);
+  });
+
+  it("AI mode ignores untagged classic pattern matches", () => {
+    const pages = [
+      { page: 1, sentences: ["* Footnote-like sentence.", "Body."] },
+    ];
+    const result = applyAutoSkip(pages, {
+      ...DEFAULT_AUTO_SKIP_OVERRIDES,
+      mode: "ai",
+    });
+    expect(result[0].sentences).toEqual(["* Footnote-like sentence.", "Body."]);
+  });
+
+  it("persists global defaults and falls back for books without overrides", () => {
+    const storage = new MemoryStorage();
+    const global = writeGlobalAutoSkipOverrides(
+      { mode: "ai", skipTables: false },
+      storage,
+    );
+    expect(global.mode).toBe("ai");
+    expect(global.skipTables).toBe(false);
+    expect(readGlobalAutoSkipOverrides(storage)).toEqual(global);
+    expect(readAutoSkipOverrides("book-a", storage)).toEqual(global);
+
+    writeAutoSkipOverrides(
+      "book-a",
+      { ...DEFAULT_AUTO_SKIP_OVERRIDES, mode: "classic", skipTables: true },
+      storage,
+    );
+    expect(readAutoSkipOverrides("book-a", storage)).toMatchObject({
+      mode: "classic",
+      skipTables: true,
+    });
+    removeAutoSkipOverrides("book-a", storage);
+    expect(readAutoSkipOverrides("book-a", storage)).toEqual(global);
+  });
+
+  it("keeps structured blocks, clean HTML and Markdown on normalized pages", () => {
+    const pages = normalizeBookPages([
+      {
+        page: 1,
+        text: "Heading\n\nBody.",
+        blocks: [
+          {
+            block_type: "heading",
+            text: "Heading",
+            level: 2,
+            html: "<h2>Heading</h2>",
+            markdown: "## Heading",
+          },
+          { block_type: "paragraph", text: "Body." },
+        ],
+        clean_html: "<h2>Heading</h2><p>Body.</p>",
+        markdown: "## Heading\n\nBody.",
+      },
+    ]);
+    expect(pages[0].blocks).toHaveLength(2);
+    expect(pages[0].blocks?.[0]).toMatchObject({
+      block_type: "heading",
+      level: 2,
+      html: "<h2>Heading</h2>",
+    });
+    expect(pages[0].clean_html).toContain("<h2>Heading</h2>");
+    expect(pages[0].markdown).toBe("## Heading\n\nBody.");
   });
 });

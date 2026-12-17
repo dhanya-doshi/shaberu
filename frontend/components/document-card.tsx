@@ -3,7 +3,8 @@
 import Link from "next/link";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 
-import { XIcon } from "@/components/icons";
+import { CheckIcon, ListIcon, XIcon } from "@/components/icons";
+import { usePlayback } from "@/components/playback-provider";
 import { errorMessage } from "@/lib/api";
 import type { DocumentSummary } from "@/lib/types";
 
@@ -40,6 +41,7 @@ interface DocumentCardProps {
 }
 
 export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps) {
+  const player = usePlayback();
   const [menuOpen, setMenuOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [deleteOpen, setDeleteOpen] = useState(false);
@@ -51,6 +53,22 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
   // can never be sent to ``/api/documents/`` (which answers with 405).
   const docId = document.id || document.document_id;
   const readHref = docId ? `/read/${docId}` : "#";
+  const queued =
+    Boolean(docId) &&
+    player.queue.some((entry) => entry.documentId === docId);
+
+  const addToQueue = () => {
+    if (!docId) return;
+    if (queued) {
+      player.openQueue();
+      return;
+    }
+    player.addToQueue({
+      documentId: docId,
+      title: document.title,
+      sourceType: document.source_type,
+    });
+  };
 
   useEffect(() => {
     if (!menuOpen) return;
@@ -160,34 +178,66 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
 
       <div className="pointer-events-none relative z-10 mt-6 flex items-center justify-between text-xs text-white/35">
         <span>{dateLabel(document.created_at)}</span>
-        <div ref={menuRef} className="pointer-events-auto relative">
+        <div className="flex items-center gap-1">
           <button
             type="button"
-            aria-label={`Actions for ${document.title}`}
-            aria-expanded={menuOpen}
-            className="flex h-8 w-8 items-center justify-center rounded-lg text-lg leading-none text-white/45 transition hover:bg-white/10 hover:text-white"
-            onClick={() => setMenuOpen((open) => !open)}
+            className={`pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/10 hover:text-white ${
+              queued ? "text-accent" : "text-white/45"
+            }`}
+            aria-label={
+              queued
+                ? `Open playback queue with ${document.title}`
+                : `Add ${document.title} to playback queue`
+            }
+            title={queued ? "In playback queue — open queue" : "Add to Queue"}
+            disabled={!docId}
+            onClick={addToQueue}
           >
-            ⋮
+            {queued ? (
+              <CheckIcon className="h-3.5 w-3.5" />
+            ) : (
+              <ListIcon className="h-3.5 w-3.5" />
+            )}
           </button>
-          {menuOpen && (
-            <div className="absolute bottom-9 right-0 w-36 overflow-hidden rounded-xl border border-line bg-black py-1 text-xs shadow-xl">
-              <button
-                type="button"
-                className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
-                onClick={openRename}
-              >
-                Rename
-              </button>
-              <button
-                type="button"
-                className="block w-full px-3 py-2 text-left text-red-300 transition hover:bg-red-400/10"
-                onClick={openDelete}
-              >
-                Delete
-              </button>
-            </div>
-          )}
+          <div ref={menuRef} className="pointer-events-auto relative">
+            <button
+              type="button"
+              aria-label={`Actions for ${document.title}`}
+              aria-expanded={menuOpen}
+              className="flex h-8 w-8 items-center justify-center rounded-lg text-lg leading-none text-white/45 transition hover:bg-white/10 hover:text-white"
+              onClick={() => setMenuOpen((open) => !open)}
+            >
+              ⋮
+            </button>
+            {menuOpen && (
+              <div className="absolute bottom-9 right-0 w-44 overflow-hidden rounded-xl border border-line bg-black py-1 text-xs shadow-xl">
+                <button
+                  type="button"
+                  className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
+                  onClick={() => {
+                    setMenuOpen(false);
+                    addToQueue();
+                  }}
+                >
+                  {queued ? "Open Queue" : "Add to Queue"}
+                </button>
+                <button
+                  type="button"
+                  className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
+                  onClick={openRename}
+                >
+                  Rename
+                </button>
+                <button
+                  type="button"
+                  className="block w-full px-3 py-2 text-left text-red-300 transition hover:bg-red-400/10"
+                  onClick={openDelete}
+                >
+                  Delete
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 

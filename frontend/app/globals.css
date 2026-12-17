@@ -130,6 +130,117 @@ html[data-theme="warm"] .btn-primary {
     0 0 0 1px rgb(0 0 0 / 0.08);
 }
 
+/* ---------------------------------------------------------------------
+ * Structured semantic blocks and auto-skip muted styling
+ * ------------------------------------------------------------------- */
+.autoskip-block,
+.reader-sentence-skipped {
+  opacity: 0.42;
+  filter: saturate(0.72);
+}
+
+.autoskip-inline {
+  opacity: 0.46;
+  -webkit-box-decoration-break: clone;
+  box-decoration-break: clone;
+}
+
+.semantic-block {
+  color: rgb(var(--shaberu-ink-rgb) / 0.86);
+  transition: color 160ms ease, opacity 160ms ease;
+  scroll-margin-top: 6rem;
+}
+
+.semantic-heading {
+  color: rgb(var(--shaberu-ink-rgb));
+  font-weight: 700;
+  letter-spacing: -0.012em;
+  margin-top: 0.9em;
+  margin-bottom: 0.15em;
+}
+
+.semantic-heading-1 {
+  border-bottom: 1px solid rgb(var(--shaberu-ink-rgb) / 0.12);
+  padding-bottom: 0.2em;
+}
+
+.semantic-heading-2 {
+  padding-top: 0.1em;
+}
+
+.semantic-block-paragraph {
+  margin: 0;
+}
+
+.semantic-block-header,
+.semantic-block-footer {
+  color: rgb(var(--shaberu-ink-rgb) / 0.6);
+}
+
+.semantic-block-footnote {
+  border-left: 3px solid rgb(var(--shaberu-ink-rgb) / 0.16);
+  padding-left: 0.85rem;
+  color: rgb(var(--shaberu-ink-rgb) / 0.66);
+}
+
+.semantic-block-citation {
+  border-left: 3px solid rgb(var(--shaberu-ink-rgb) / 0.22);
+  margin: 0;
+  padding-left: 0.9rem;
+  font-style: italic;
+  color: rgb(var(--shaberu-ink-rgb) / 0.74);
+}
+
+.semantic-block-formula {
+  overflow-x: auto;
+  border-radius: 0.75rem;
+  border: 1px solid rgb(var(--shaberu-ink-rgb) / 0.12);
+  background-color: rgb(var(--shaberu-ink-rgb) / 0.04);
+  padding: 0.75rem 0.9rem;
+}
+
+.semantic-block-formula code {
+  white-space: pre-wrap;
+  font-family: inherit;
+}
+
+.semantic-table-wrap {
+  width: 100%;
+  overflow-x: auto;
+  margin: 0.35rem 0;
+  border: 1px solid rgb(var(--shaberu-ink-rgb) / 0.14);
+  border-radius: 0.85rem;
+  background-color: rgb(var(--shaberu-ink-rgb) / 0.02);
+  -webkit-overflow-scrolling: touch;
+}
+
+.semantic-table {
+  width: 100%;
+  min-width: 28rem;
+  border-collapse: collapse;
+  font-size: 0.9em;
+  line-height: 1.55;
+  color: rgb(var(--shaberu-ink-rgb) / 0.86);
+}
+
+.semantic-table th,
+.semantic-table td {
+  padding: 0.6rem 0.8rem;
+  text-align: left;
+  vertical-align: top;
+  border-bottom: 1px solid rgb(var(--shaberu-ink-rgb) / 0.1);
+}
+
+.semantic-table th {
+  font-weight: 700;
+  background-color: rgb(var(--shaberu-ink-rgb) / 0.06);
+  white-space: nowrap;
+}
+
+.semantic-table tbody tr:last-child td {
+  border-bottom: 0;
+}
+
 /* Non-intrusive floating "Live Reading" pill shown while browsing away. */
 .live-reading-pulse span {
   display: block;

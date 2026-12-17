@@ -10,6 +10,7 @@ import type {
   PageText,
   Progress,
   Recap,
+  SemanticBlock,
   TextIngestResponse,
   TimedSpeech,
   TocEntry,
@@ -131,6 +132,36 @@ function firstBoolean(...values: unknown[]): boolean | undefined {
   return undefined;
 }
 
+function normalizeBlocks(value: unknown): SemanticBlock[] {
+  if (!Array.isArray(value)) return [];
+  const blocks: SemanticBlock[] = [];
+  for (const entry of value) {
+    const row = asRecord(entry);
+    if (!row) continue;
+    const blockType = firstString(row.block_type, row.blockType) ?? "paragraph";
+    const text = firstString(row.text, row.content) ?? "";
+    const rows: string[][] = [];
+    if (Array.isArray(row.rows)) {
+      for (const tableRow of row.rows) {
+        if (Array.isArray(tableRow)) {
+          rows.push(tableRow.map((cell) => String(cell ?? "")));
+        }
+      }
+    }
+    if (blockType === "table" ? rows.length === 0 && !text : !text) continue;
+    blocks.push({
+      block_type: blockType,
+      text,
+      level: firstNumber(row.level) ?? 0,
+      rows,
+      html: firstString(row.html) ?? "",
+      markdown: firstString(row.markdown) ?? "",
+      source: firstString(row.source) ?? "deterministic",
+    });
+  }
+  return blocks;
+}
+
 function normalizePages(value: unknown): PageText[] {
   if (!Array.isArray(value)) return [];
   const pages: PageText[] = [];
@@ -143,7 +174,14 @@ function normalizePages(value: unknown): PageText[] {
     if (!row) return;
     const page = firstNumber(row.page, row.page_number, row.number) ?? index + 1;
     const text = firstString(row.text, row.content, row.body) ?? "";
-    pages.push({ page, text });
+    const blocks = normalizeBlocks(row.blocks);
+    const cleanHtml = firstString(row.clean_html, row.cleanHtml) ?? "";
+    const markdown = firstString(row.markdown) ?? "";
+    const normalized: PageText = { page, text };
+    if (blocks.length > 0) normalized.blocks = blocks;
+    if (cleanHtml) normalized.clean_html = cleanHtml;
+    if (markdown) normalized.markdown = markdown;
+    pages.push(normalized);
   });
   return pages.sort((left, right) => left.page - right.page);
 }
@@ -369,16 +407,20 @@ export async function warmUpApi(): Promise<void> {
   }
 }
 
-function uploadForm(file: File): FormData {
+function uploadForm(file: File, formatMode: "classic" | "ai" = "classic"): FormData {
   const form = new FormData();
   form.append("file", file);
+  form.append("format_mode", formatMode === "ai" ? "ai" : "classic");
   return form;
 }
 
-function sendUpload(file: File): Promise<unknown> {
+function sendUpload(
+  file: File,
+  formatMode: "classic" | "ai" = "classic",
+): Promise<unknown> {
   return request<unknown>("/api/documents/upload", {
     method: "POST",
-    body: uploadForm(file),
+    body: uploadForm(file, formatMode),
   });
 }
 
@@ -438,7 +480,10 @@ export function updateProgress(
   });
 }
 
-export async function uploadDocument(file: File): Promise<UploadResponse> {
+export async function uploadDocument(
+  file: File,
+  formatMode: "classic" | "ai" = "classic",
+): Promise<UploadResponse> {
   // Warm the backend first; a failed ping is non-fatal, so still try upload.
   await warmUpApi().catch((cause) => {
     console.warn(
@@ -448,7 +493,7 @@ export async function uploadDocument(file: File): Promise<UploadResponse> {
   });
 
   try {
-    return normalizeUploadResponse(await sendUpload(file));
+    return normalizeUploadResponse(await sendUpload(file, formatMode));
   } catch (cause) {
     if (!isTransientError(cause)) throw cause;
     console.warn(
@@ -456,20 +501,30 @@ export async function uploadDocument(file: File): Promise<UploadResponse> {
       cause,
     );
     await sleep(UPLOAD_RETRY_DELAY_MS);
-    return normalizeUploadResponse(await sendUpload(file));
+    return normalizeUploadResponse(await sendUpload(file, formatMode));
   }
 }
 
-export async function ingestUrl(url: string): Promise<ArticleResponse> {
-  const payload = await request<unknown>("/api/documents/url", jsonInit({ url }));
+export async function ingestUrl(
+  url: string,
+  formatMode: "classic" | "ai" = "classic",
+): Promise<ArticleResponse> {
+  const payload = await request<unknown>(
+    "/api/documents/url",
+    jsonInit({ url, format_mode: formatMode }),
+  );
   return normalizeArticleResponse(payload);
 }
 
 export function ingestText(
   title: string,
   text: string,
+  formatMode: "classic" | "ai" = "classic",
 ): Promise<TextIngestResponse> {
-  return request<TextIngestResponse>("/api/documents/text", jsonInit({ title, text }));
+  return request<TextIngestResponse>(
+    "/api/documents/text",
+    jsonInit({ title, text, format_mode: formatMode }),
+  );
 }
 
 export function renameDocument(
