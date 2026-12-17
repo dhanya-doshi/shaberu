@@ -315,3 +315,22 @@ export function ChartIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function ReportIssueIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M5 21V4.5" />
+      <path d="M5 5c3.2-1.7 6.2 1.8 9.5 0 2-.9 3.8-.4 4.5.2v8.3c-1.3.9-3 .7-5 0-3-.7-5.5-1.7-9 0" />
+      <path d="M4.5 21h5" />
+    </svg>
+  );
+}
+
+export function CompassIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <circle cx="12" cy="12" r="9" />
+      <path d="m15.5 8.5-2 5-5 2 2-5 5-2Z" />
+    </svg>
+  );
+}

@@ -440,3 +440,65 @@ class UsageStatisticsResponse(BaseModel):
     monthly: UsageBreakdownOut
     yearly: UsageBreakdownOut
     books: list[BookUsageStatsOut] = Field(default_factory=list)
+
+
+SupportReportCategory = Literal["bug", "feature", "audio"]
+
+
+class SupportReportRequest(BaseModel):
+    """User-submitted bug, feature request or audio issue report."""
+
+    category: SupportReportCategory
+    description: str = Field(..., min_length=5, max_length=4000)
+    email: str | None = Field(default=None, max_length=254)
+    metadata: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("description")
+    @classmethod
+    def _clean_description(cls, value: str) -> str:
+        cleaned = value.strip()
+        if len(cleaned) < 5:
+            raise ValueError("Description must be at least 5 characters.")
+        return cleaned
+
+    @field_validator("email")
+    @classmethod
+    def _clean_email(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        cleaned = value.strip()
+        if not cleaned:
+            return None
+        local, separator, domain = cleaned.partition("@")
+        if (
+            not separator
+            or not local
+            or "." not in domain
+            or domain.startswith(".")
+            or domain.endswith(".")
+            or " " in cleaned
+        ):
+            raise ValueError("Enter a valid email address or leave it blank.")
+        return cleaned
+
+    @field_validator("metadata")
+    @classmethod
+    def _clean_metadata(cls, value: dict[str, str]) -> dict[str, str]:
+        cleaned: dict[str, str] = {}
+        for index, (key, item) in enumerate(value.items()):
+            if index >= 25:
+                break
+            clean_key = str(key).strip()[:64]
+            if not clean_key:
+                continue
+            cleaned[clean_key] = str(item).strip()[:500]
+        return cleaned
+
+
+class SupportReportResponse(BaseModel):
+    """Delivery result for a submitted issue report."""
+
+    delivered: bool
+    delivery: Literal["resend", "smtp", "mailto"]
+    message: str
+    mailto_url: str | None = None

@@ -6,11 +6,14 @@ import { useAppearance } from "@/components/appearance-provider";
 import { AutoSkipSettingsPanel } from "@/components/auto-skip-settings";
 import {
   CheckIcon,
+  CompassIcon,
   MinusIcon,
   PaletteIcon,
   PlusIcon,
   XIcon,
 } from "@/components/icons";
+import { useOnboarding } from "@/components/onboarding";
+import { ReportIssueButton } from "@/components/report-issue";
 import {
   DEFAULT_AUTO_SKIP_OVERRIDES,
   readGlobalAutoSkipOverrides,
@@ -29,8 +32,13 @@ import {
   THEME_OPTIONS,
 } from "@/lib/appearance";
 
-export function AppearanceSettingsPanel() {
+export function AppearanceSettingsPanel({
+  onReplayGuide,
+}: {
+  onReplayGuide?: () => void;
+} = {}) {
   const { settings, updateSettings, resetSettings } = useAppearance();
+  const { startTour } = useOnboarding();
   const [colorDraft, setColorDraft] = useState(settings.cursorColor);
   const [autoSkipDefaults, setAutoSkipDefaults] = useState<AutoSkipOverrides>(
     () => ({ ...DEFAULT_AUTO_SKIP_OVERRIDES }),
@@ -313,6 +321,31 @@ export function AppearanceSettingsPanel() {
         </div>
       </section>
 
+      <section aria-label="Help and Guide" className="border-t border-line pt-4">
+        <h3 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45">
+          Help &amp; Guide
+        </h3>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-white/45">
+          Take the interactive walkthrough again, or send a bug, feature idea, or
+          audio issue directly to the Shaberu team.
+        </p>
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            data-tour="replay-guide"
+            className="btn-ghost px-3 py-2 text-xs"
+            onClick={() => {
+              onReplayGuide?.();
+              startTour();
+            }}
+          >
+            <CompassIcon className="h-3.5 w-3.5" />
+            Replay Guide
+          </button>
+          <ReportIssueButton />
+        </div>
+      </section>
+
       <div className="flex justify-end border-t border-line pt-3">
         <button
           type="button"
@@ -372,7 +405,7 @@ export function AppearanceSettingsModal({
             <XIcon className="h-4 w-4" />
           </button>
         </header>
-        <AppearanceSettingsPanel />
+        <AppearanceSettingsPanel onReplayGuide={onClose} />
       </div>
     </div>
   );

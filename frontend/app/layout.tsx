@@ -5,8 +5,10 @@ import { AppearanceProvider } from "@/components/appearance-provider";
 import { AuthModal } from "@/components/auth-modal";
 import { AuthProvider } from "@/components/auth-provider";
 import { MiniPlayer } from "@/components/mini-player";
+import { OnboardingProvider } from "@/components/onboarding";
 import { PlaybackProvider } from "@/components/playback-provider";
 import { PlaybackQueueDrawer } from "@/components/playback-queue-drawer";
+import { ReportIssueModalHost } from "@/components/report-issue";
 import { ServiceWorkerRegistrar } from "@/components/service-worker-registrar";
 
 import "./globals.css";
@@ -58,11 +60,14 @@ export default function RootLayout({ children }: { children: ReactNode }) {
         <AppearanceProvider>
           <AuthProvider>
             <PlaybackProvider>
-              <ServiceWorkerRegistrar />
-              {children}
-              <MiniPlayer />
-              <PlaybackQueueDrawer />
-              <AuthModal />
+              <OnboardingProvider>
+                <ServiceWorkerRegistrar />
+                {children}
+                <MiniPlayer />
+                <PlaybackQueueDrawer />
+                <AuthModal />
+                <ReportIssueModalHost />
+              </OnboardingProvider>
             </PlaybackProvider>
           </AuthProvider>
         </AppearanceProvider>

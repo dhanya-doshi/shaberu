@@ -20,6 +20,7 @@ import {
 } from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
 import { InstallPrompt } from "@/components/install-prompt";
+import { ReportIssueButton } from "@/components/report-issue";
 import {
   ApiError,
   deleteDocument,
@@ -232,6 +233,7 @@ export default function LibraryPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            data-tour="playback-queue"
             className="icon-button relative h-10 w-10"
             aria-label={`Open playback queue (${player.queue.length})`}
             title="Playback queue"
@@ -254,6 +256,7 @@ export default function LibraryPage() {
           </Link>
           <button
             type="button"
+            data-tour="appearance-settings"
             className="icon-button h-10 w-10"
             aria-label="Appearance Settings"
             title={`Theme: ${appearance.settings.theme === "warm" ? "Warm" : "Black & Blue"}`}
@@ -261,6 +264,7 @@ export default function LibraryPage() {
           >
             <PaletteIcon className="h-4 w-4" />
           </button>
+          <ReportIssueButton compact className="hidden sm:inline-flex" />
           <AuthButton />
           <InstallPrompt compact />
         </div>
@@ -279,7 +283,12 @@ export default function LibraryPage() {
           your place.
         </p>
         <div className="mt-7 flex flex-wrap items-center gap-3">
-          <button type="button" className="btn-primary" onClick={() => setAddOpen(true)}>
+          <button
+            type="button"
+            data-tour="add-content"
+            className="btn-primary"
+            onClick={() => setAddOpen(true)}
+          >
             <PlusIcon className="h-4 w-4" />
             Add Content
           </button>
@@ -517,7 +526,12 @@ export default function LibraryPage() {
             <p className="mt-1 max-w-xs text-xs text-white/40">
               Add a PDF, document, article, or a few pasted paragraphs to start listening.
             </p>
-            <button type="button" className="btn-primary mt-6" onClick={() => setAddOpen(true)}>
+            <button
+              type="button"
+              data-tour="add-content"
+              className="btn-primary mt-6"
+              onClick={() => setAddOpen(true)}
+            >
               <PlusIcon className="h-4 w-4" />
               Add your first item
             </button>

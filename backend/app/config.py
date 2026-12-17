@@ -41,6 +41,14 @@ class Settings:
     gemini_model_secondary: str
     groq_model: str
     llm_timeout_seconds: float
+    owner_report_email: str | None
+    resend_api_key: str | None
+    resend_from_email: str
+    smtp_host: str | None
+    smtp_port: int
+    smtp_username: str | None
+    smtp_password: str | None
+    smtp_from_email: str | None
 
     @property
     def allow_credentials(self) -> bool:
@@ -53,6 +61,10 @@ def get_settings() -> Settings:
     """Return cached settings derived from the environment."""
     origins = _split_csv(os.getenv("ALLOWED_ORIGINS")) or DEFAULT_ORIGINS
     max_upload_mb = int(os.getenv("MAX_UPLOAD_MB", "25"))
+    try:
+        smtp_port = int(os.getenv("SMTP_PORT", "587"))
+    except ValueError:
+        smtp_port = 587
     return Settings(
         service_name=os.getenv("SERVICE_NAME", "shaberu-backend"),
         version=os.getenv("SERVICE_VERSION", "0.1.0"),
@@ -76,4 +88,17 @@ def get_settings() -> Settings:
         gemini_model_secondary=os.getenv("GEMINI_MODEL_SECONDARY", "gemini-3.5-flash-lite"),
         groq_model=os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile"),
         llm_timeout_seconds=float(os.getenv("LLM_TIMEOUT_SECONDS", "30")),
+        owner_report_email=(
+            os.getenv("OWNER_REPORT_EMAIL") or ""
+        ).strip()
+        or None,
+        resend_api_key=(os.getenv("RESEND_API_KEY") or "").strip() or None,
+        resend_from_email=(
+            os.getenv("RESEND_FROM_EMAIL") or "Shaberu <onboarding@resend.dev>"
+        ).strip(),
+        smtp_host=(os.getenv("SMTP_HOST") or "").strip() or None,
+        smtp_port=smtp_port,
+        smtp_username=(os.getenv("SMTP_USERNAME") or "").strip() or None,
+        smtp_password=os.getenv("SMTP_PASSWORD") or None,
+        smtp_from_email=(os.getenv("SMTP_FROM_EMAIL") or "").strip() or None,
     )

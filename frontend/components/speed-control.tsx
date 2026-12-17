@@ -108,7 +108,7 @@ export function SpeedControl({
   }, [open]);
 
   return (
-    <div ref={container} className="fixed bottom-4 right-3 z-50">
+    <div ref={container} data-tour="speed-control" className="fixed bottom-4 right-3 z-50">
       {open && (
         <SpeedPopover
           rate={rate}

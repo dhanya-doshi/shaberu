@@ -617,7 +617,7 @@ export function ReaderMoreDrawer({
           </section>
 
           {/* Auto-skip overrides */}
-          <section aria-label="Book Auto-Skip Overrides">
+          <section aria-label="Book Auto-Skip Overrides" data-tour="auto-skip-settings">
             <SectionHeading title="Book Auto-Skip Overrides" />
             <p className="mb-2 text-[11px] leading-relaxed text-white/40">
               Override global narration auto-skip rules for this book. Skipped
@@ -658,7 +658,7 @@ export function ReaderMoreDrawer({
           {/* Appearance settings */}
           <section aria-label="Appearance Settings">
             <SectionHeading title="Appearance Settings" />
-            <AppearanceSettingsPanel />
+            <AppearanceSettingsPanel onReplayGuide={onClose} />
           </section>
 
           {/* Rename book */}
