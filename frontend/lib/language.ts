@@ -27,9 +27,9 @@ export function preferredVoiceForScript(
 ): string | undefined {
   const pick = (languages: string[]): string | undefined => {
     for (const language of languages) {
-      const match = voices.find(
-        (voice) => voice.language === language && voice.engine === "edge-tts",
-      );
+      // Prefer the catalog's Kokoro-mapped preset for the language; any
+      // engine (including on-device Web Speech extras) is acceptable.
+      const match = voices.find((voice) => voice.language === language);
       if (match) return match.id;
     }
     return undefined;
@@ -41,7 +41,7 @@ export function preferredVoiceForScript(
     case "devanagari":
       return pick(["sa-IN", "hi-IN"]);
     case "han":
-      return pick(["zh-CN", "zh-TW", "zh-HK"]);
+      return pick(["zh-CN", "zh-HK", "zh-TW"]);
     default:
       return undefined;
   }

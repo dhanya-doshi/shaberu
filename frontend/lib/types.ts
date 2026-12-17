@@ -126,6 +126,15 @@ export interface Recap {
   model: string;
 }
 
+export type VoiceKokoroSupport = "full" | "device";
+
+/**
+ * A curated, copyright-clean Shaberu voice.
+ *
+ * `voice_id` is the underlying engine voice: a Kokoro-82M voice id
+ * (Apache-2.0) for `engine: "kokoro"`, or a BCP-47 locale for on-device Web
+ * Speech presets.
+ */
 export interface VoicePreset {
   id: string;
   name: string;
@@ -135,8 +144,14 @@ export interface VoicePreset {
   description: string;
   engine: string;
   category?: string;
-  rate?: string;
-  pitch?: string;
+  /** Style badge shown in the voice picker, e.g. "Warm". */
+  style?: string;
+  /** License tag shown in the voice picker, e.g. "Apache-2.0". */
+  license?: string;
+  /** Whether in-browser Kokoro-82M can narrate this locale directly. */
+  kokoro_support?: VoiceKokoroSupport;
+  /** Locales tried on the native Web Speech engine as a fallback. */
+  web_speech_locales?: string[];
 }
 
 export interface VoiceProfile {
@@ -147,7 +162,6 @@ export interface VoiceProfile {
   language: string;
   sample_url: string;
   preview_url: string;
-  used_fallback: boolean;
 }
 
 export interface WordBoundary {
@@ -155,23 +169,6 @@ export interface WordBoundary {
   /** Word start in milliseconds from the beginning of the audio clip. */
   offset_ms: number;
   duration_ms: number;
-}
-
-export interface TimedSpeechResponse {
-  audio_base64: string;
-  audio_format: string;
-  voice: string;
-  rate: string;
-  pitch: string;
-  cache_hit: boolean;
-  duration_ms: number;
-  word_boundaries: WordBoundary[];
-}
-
-export interface TimedSpeech {
-  blob: Blob;
-  wordBoundaries: WordBoundary[];
-  durationMs: number | null;
 }
 
 export interface Passage {

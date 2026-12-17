@@ -7,27 +7,9 @@ import { usePlayer } from "@/components/player-provider";
 import { cloneVoice, errorMessage } from "@/lib/api";
 import type { VoicePreset, VoiceProfile } from "@/lib/types";
 
-const CATEGORY_ORDER = [
-  "US English",
-  "UK English",
-  "Indian English & Hindi",
-  "Sanskrit / Devanagari",
-  "Japanese",
-  "Mandarin",
-  "Cantonese",
-];
+import { LANGUAGE_LABELS, VOICE_CATEGORIES, voiceLanguageLabel } from "@/lib/voices";
 
-const LANGUAGE_LABELS: Record<string, string> = {
-  "en-US": "US English",
-  "en-GB": "UK English",
-  "en-IN": "Indian English & Hindi",
-  "hi-IN": "Indian English & Hindi",
-  "sa-IN": "Sanskrit / Devanagari",
-  "ja-JP": "Japanese",
-  "zh-CN": "Mandarin",
-  "zh-TW": "Mandarin",
-  "zh-HK": "Cantonese",
-};
+const CATEGORY_ORDER: string[] = [...VOICE_CATEGORIES];
 
 function categoryOf(voice: VoicePreset): string {
   return voice.category ?? LANGUAGE_LABELS[voice.language] ?? voice.language;
@@ -125,6 +107,9 @@ export function VoiceStudioModal({
           <div>
             <p className="text-[10px] uppercase tracking-[0.22em] text-accent">Voice studio</p>
             <h2 className="mt-1 text-base font-semibold">Choose a narrator</h2>
+            <p className="mt-0.5 text-[10px] text-white/40">
+              Apache-2.0 Kokoro-82M neural voices, with on-device fallbacks.
+            </p>
           </div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close">
             <XIcon className="h-4 w-4" />
@@ -136,7 +121,7 @@ export function VoiceStudioModal({
             <div className="min-w-0">
               <p className="text-xs font-semibold">Auto-Detect Language</p>
               <p className="mt-0.5 text-[11px] text-white/45">
-                Switch to a Japanese or Devanagari voice when the script changes.
+                Switch to a Japanese, Hindi, or Mandarin voice when the script changes.
               </p>
             </div>
             <button
@@ -188,9 +173,7 @@ export function VoiceStudioModal({
               <div className="mt-3 grid gap-2 sm:grid-cols-2">
                 {visibleVoices.map((voice) => {
                   const active = voice.id === selectedId;
-                  const persona =
-                    (voice.pitch && voice.pitch !== "+0Hz") ||
-                    (voice.rate && voice.rate !== "+0%");
+                  const license = voice.license ?? "Apache-2.0";
                   return (
                     <button
                       key={voice.id}
@@ -202,15 +185,35 @@ export function VoiceStudioModal({
                           : "border-line text-white/80 hover:border-accent/50"
                       }`}
                     >
-                      <span className="block text-xs font-semibold">{voice.name}</span>
-                      <span className="mt-1 block text-[10px] uppercase tracking-wide opacity-60">
-                        {voice.gender} · {voice.language}
+                      <span className="flex items-center justify-between gap-2">
+                        <span className="block text-xs font-semibold">{voice.name}</span>
+                        {voice.style && (
+                          <span
+                            className={`shrink-0 rounded-full border px-2 py-0.5 text-[9px] font-semibold uppercase tracking-wide ${
+                              active
+                                ? "border-accent/50 text-accent"
+                                : "border-line text-white/50"
+                            }`}
+                          >
+                            {voice.style}
+                          </span>
+                        )}
                       </span>
-                      {persona && (
-                        <span className="mt-1 block text-[10px] text-accent/80">
-                          Pitch {voice.pitch} · Rate {voice.rate}
-                        </span>
-                      )}
+                      <span className="mt-1 block text-[10px] uppercase tracking-wide opacity-60">
+                        {voice.gender} · {voiceLanguageLabel(voice)}
+                      </span>
+                      <span className="mt-1.5 block text-[10px] leading-relaxed opacity-70">
+                        {voice.description}
+                      </span>
+                      <span
+                        className={`mt-1.5 inline-block rounded-md border px-1.5 py-0.5 font-mono text-[9px] ${
+                          license === "Apache-2.0"
+                            ? "border-emerald-400/40 text-emerald-300/90"
+                            : "border-line text-white/40"
+                        }`}
+                      >
+                        {license}
+                      </span>
                     </button>
                   );
                 })}
@@ -224,13 +227,14 @@ export function VoiceStudioModal({
               <h3 className="text-sm font-semibold">Clone a character voice</h3>
             </div>
             <p className="mt-1 text-xs text-white/40">
-              Upload a 10–30 second WAV or MP3 sample. Jarvis, a narrator, anyone.
+              Upload a 10–30 second WAV or MP3 sample. A narrator, a mentor,
+              anyone — previewed through your configured cloning Space.
             </p>
 
             <form onSubmit={handleClone} className="mt-4 space-y-3">
               <input
                 className="input"
-                placeholder="Voice name (e.g. Jarvis)"
+                placeholder="Voice name (e.g. Sage)"
                 value={name}
                 disabled={busy}
                 onChange={(event) => setName(event.target.value)}
@@ -243,9 +247,12 @@ export function VoiceStudioModal({
               >
                 <option value="en">English</option>
                 <option value="hi">Hindi</option>
-                <option value="sa">Sanskrit / Devanagari</option>
                 <option value="ja">Japanese</option>
                 <option value="zh">Mandarin / Cantonese</option>
+                <option value="es">Spanish</option>
+                <option value="fr">French</option>
+                <option value="it">Italian</option>
+                <option value="pt">Portuguese</option>
               </select>
               <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-line px-4 py-3 text-xs text-white/60 transition hover:border-accent/60">
                 <input
@@ -272,9 +279,7 @@ export function VoiceStudioModal({
                   {cloned.name} saved
                 </p>
                 <p className="mt-1 text-[11px] text-white/50">
-                  {cloned.used_fallback
-                    ? "The cloning Space was busy, so the preview uses the closest neural voice."
-                    : "Zero-shot preview generated from your reference clip."}
+                  Zero-shot preview generated from your reference clip.
                 </p>
                 <button
                   type="button"

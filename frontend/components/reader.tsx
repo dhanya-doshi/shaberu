@@ -47,10 +47,13 @@ import {
   getRecap,
   listBookmarks,
   listHighlights,
-  listVoices,
   recordUsageSession,
-  synthesizeSpeech,
 } from "@/lib/api";
+import {
+  ensureLocalTts,
+  synthesizeChapter,
+} from "@/lib/local-tts";
+import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
 import {
   applyAutoSkip,
   blockSentenceCount,
@@ -98,7 +101,6 @@ import type {
   Recap,
   SemanticBlock,
   VoicePreset,
-  VoiceProfile,
 } from "@/lib/types";
 
 const PdfViewer = dynamic(
@@ -930,7 +932,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   const [mode, setMode] = useState<"clean" | "page">(book.pdf_url ? "page" : "clean");
   const [currentPage, setCurrentPage] = useState(resumePage > 0 ? resumePage : 1);
-  const [voices, setVoices] = useState<VoicePreset[]>([]);
+  // The curated catalog ships with the app, so the voice picker is instant
+  // and works offline; /api/voices mirrors the same copyright-clean list.
+  const [voices] = useState<VoicePreset[]>(SHABERU_VOICE_CATALOG);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [autoDetect, setAutoDetect] = useState(true);
   const [companionOpen, setCompanionOpen] = useState(false);
@@ -1211,9 +1215,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   useEffect(() => {
     void refreshOffline();
-    void listVoices()
-      .then(setVoices)
-      .catch(() => setVoices([]));
+    // Start the Apache-2.0 Kokoro-82M download in the background so the
+    // neural voice is ready (or nearly) by the time playback begins; the
+    // native Web Speech engine narrates instantly until it lands.
+    void ensureLocalTts().catch(() => undefined);
     const savedAutoDetect = window.localStorage.getItem("shaberu.autodetect");
     if (savedAutoDetect !== null) setAutoDetect(savedAutoDetect === "true");
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
@@ -1666,7 +1671,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setDownloading(true);
     setError(null);
     try {
-      const blob = await synthesizeSpeech(pageText, voiceId);
+      const blob = await synthesizeChapter(sentences, voiceId);
       await saveOfflineChapter(book.id, displayPage, blob, title);
       await refreshOffline();
     } catch (cause) {
@@ -1707,10 +1712,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   };
 
-  const handleCloned = (profile: VoiceProfile) => {
-    if (/Neural$/.test(profile.voice_id)) {
-      selectVoice(profile.voice_id);
-    }
+  const handleCloned = () => {
+    // Cloned voices are preview-only for now: narration runs on the
+    // copyright-clean Kokoro catalog and on-device voices.
   };
 
   const goToLocation = (targetPage: number, sentenceIndex?: number) => {
