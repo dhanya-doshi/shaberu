@@ -11,6 +11,8 @@ npm run dev
 - `NEXT_PUBLIC_API_URL` points at the FastAPI backend (default `http://localhost:8000`).
 - Installable on Android via Chrome's "Add to Home Screen" (manifest + service worker).
 - Lock-screen playback uses the Media Session API with 15-second skip actions.
-- "Download Chapter for Offline" stores chapter MP3s in IndexedDB for zero-data playback.
-- The player splits pages into sentences, synthesises the current one while prefetching the next three in parallel, and caches blobs per `voice + sentence` to remove gaps between sentences.
-- The Voice Studio groups presets by accent/language tabs, exposes an "Auto-Detect Language" switch (Japanese kana, Devanagari, Han), and includes the instant "Jarvis (British AI)" persona.
+- "Download Chapter for Offline" stores chapter audio in IndexedDB for zero-data playback (synthesized locally by the Kokoro engine).
+- Neural narration runs 100% client-side on the Apache-2.0 [Kokoro-82M](https://huggingface.co/hexgrad/Kokoro-82M) model inside a dedicated Web Worker (`src/workers/ttsWorker.ts`), with automatic WebGPU detection, WebAssembly fallback, and model weights cached in browser storage after the first load. See `docs/THIRD_PARTY_NOTICES.md`.
+- The native Web Speech API is an instant zero-download fallback while Kokoro initializes, and covers locales Kokoro does not ship (Cantonese `zh-HK`, Indian English `en-IN`).
+- The player splits pages into sentences, pre-buffers the next sentence in the worker while the current one plays, and re-applies playback speed on every sentence transition for gapless, pitch-preserving playback.
+- The Voice Studio groups the curated, copyright-clean catalog by language tabs (American/British English, Japanese, Mandarin, Hindi, French, Spanish, device voices), shows each voice's style badge and Apache-2.0 license tag, and exposes an "Auto-Detect Language" switch (Japanese kana, Devanagari, Han).

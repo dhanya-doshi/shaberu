@@ -18,7 +18,6 @@ import type {
   SupportReportInput,
   SupportReportResponse,
   TextIngestResponse,
-  TimedSpeech,
   TocEntry,
   UploadResponse,
   UsageBreakdown,
@@ -29,7 +28,6 @@ import type {
   UsageStatistics,
   VoicePreset,
   VoiceProfile,
-  WordBoundary,
 } from "./types";
 import {
   createLocalAnnotationId,
@@ -42,10 +40,6 @@ import {
   writeLocalHighlights,
 } from "./annotations";
 import { getRequestHeaders } from "./identity";
-import {
-  estimateSentenceDurationMs,
-  makeProportionalWordBoundaries,
-} from "./words";
 
 const DEFAULT_API_URL = "http://localhost:8000";
 const HEALTH_TIMEOUT_MS = 60_000;
@@ -843,149 +837,6 @@ export async function cloneVoice(
     method: "POST",
     body: form,
   });
-}
-
-function speechRequestBody(
-  text: string,
-  voiceId: string,
-  options?: { rate?: string; pitch?: string },
-): Record<string, string> {
-  const body: Record<string, string> = { text, voice_id: voiceId };
-  if (options?.rate) body.rate = options.rate;
-  if (options?.pitch) body.pitch = options.pitch;
-  return body;
-}
-
-async function postSpeech(
-  path: string,
-  body: Record<string, string>,
-): Promise<Response> {
-  const headers = new Headers(jsonInit(body).headers);
-  for (const [name, value] of Object.entries(getRequestHeaders())) {
-    headers.set(name, value);
-  }
-
-  let response: Response;
-  try {
-    response = await fetch(`${API_URL}${path}`, {
-      ...jsonInit(body),
-      headers,
-    });
-  } catch (cause) {
-    const detail = describeFetchError(cause);
-    console.error(`[shaberu] POST ${path} network error: ${detail}`, cause);
-    throw new ApiError(
-      `Could not reach the Shaberu API at ${API_URL} (POST ${path}). ${detail}`,
-      0,
-    );
-  }
-
-  if (!response.ok) {
-    const detail = await readError(response);
-    const status = `HTTP ${response.status}`;
-    const message = detail.includes(status)
-      ? `POST ${path} → ${detail}`
-      : `POST ${path} → ${status}: ${detail}`;
-    console.error(`[shaberu] POST ${path} failed with ${response.status}`, detail);
-    throw new ApiError(message, response.status);
-  }
-
-  return response;
-}
-
-export async function synthesizeSpeech(
-  text: string,
-  voiceId: string,
-  options?: { rate?: string; pitch?: string },
-): Promise<Blob> {
-  const response = await postSpeech(
-    "/api/tts/speak",
-    speechRequestBody(text, voiceId, options),
-  );
-  return response.blob();
-}
-
-function decodeBase64ToBytes(encoded: string): Uint8Array<ArrayBuffer> {
-  const normalized = String(encoded ?? "").replace(/\s+/g, "");
-  if (!normalized) return new Uint8Array(new ArrayBuffer(0));
-  const binary = atob(normalized);
-  const bytes = new Uint8Array(new ArrayBuffer(binary.length));
-  for (let index = 0; index < binary.length; index += 1) {
-    bytes[index] = binary.charCodeAt(index);
-  }
-  return bytes;
-}
-
-export function normalizeTimedSpeechResponse(payload: unknown): TimedSpeech {
-  const root = asRecord(payload) ?? {};
-  const rawWords = Array.isArray(root.word_boundaries)
-    ? root.word_boundaries
-    : [];
-  const wordBoundaries: WordBoundary[] = [];
-  for (const entry of rawWords) {
-    const row = asRecord(entry);
-    if (!row) continue;
-    const text = firstString(row.text);
-    const offset = firstNumber(row.offset_ms, row.offset);
-    const duration = firstNumber(row.duration_ms, row.duration);
-    if (!text || offset === undefined || duration === undefined) continue;
-    wordBoundaries.push({
-      text,
-      offset_ms: Math.max(Math.round(offset), 0),
-      duration_ms: Math.max(Math.round(duration), 1),
-    });
-  }
-  const audioBase64 = firstString(root.audio_base64, root.audio);
-  if (!audioBase64) {
-    throw new ApiError("The speech response did not include audio.", 502);
-  }
-  return {
-    blob: new Blob([decodeBase64ToBytes(audioBase64)], { type: "audio/mpeg" }),
-    wordBoundaries,
-    durationMs: firstNumber(root.duration_ms) ?? null,
-  };
-}
-
-export async function synthesizeSpeechTimed(
-  text: string,
-  voiceId: string,
-  options?: { rate?: string; pitch?: string },
-): Promise<TimedSpeech> {
-  try {
-    const response = await postSpeech(
-      "/api/tts/speak/timed",
-      speechRequestBody(text, voiceId, options),
-    );
-    let payload: unknown;
-    try {
-      payload = await response.json();
-    } catch (cause) {
-      console.error(
-        `[shaberu] POST /api/tts/speak/timed returned invalid JSON`,
-        cause,
-      );
-      throw new ApiError(
-        `POST /api/tts/speak/timed → HTTP ${response.status}: The server returned an unreadable response.`,
-        response.status,
-      );
-    }
-    return normalizeTimedSpeechResponse(payload);
-  } catch (cause) {
-    // Older or partially deployed backends may not expose the timed endpoint
-    // (or may fail to produce word boundaries). Fall back to the streaming
-    // MP3 endpoint and synthesize proportional timings so playback still works.
-    console.warn(
-      `[shaberu] Timed speech unavailable; falling back to /api/tts/speak: ${errorMessage(cause)}`,
-      cause,
-    );
-    const blob = await synthesizeSpeech(text, voiceId, options);
-    const durationMs = estimateSentenceDurationMs(text);
-    return {
-      blob,
-      wordBoundaries: makeProportionalWordBoundaries(text, durationMs),
-      durationMs,
-    };
-  }
 }
 
 // ---------------------------------------------------------------------------

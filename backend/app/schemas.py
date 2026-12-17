@@ -257,48 +257,13 @@ class ChatMessage(BaseModel):
     created_at: datetime | None = None
 
 
-class TTSRequest(BaseModel):
-    """Payload for streaming text-to-speech."""
-
-    text: str = Field(..., min_length=1, max_length=5000)
-    voice_id: str = Field(..., min_length=1, max_length=200, examples=["us-aria"])
-    rate: str | None = Field(
-        default=None,
-        max_length=10,
-        examples=["+0%"],
-        description="Edge-tts rate. Preset persona defaults apply when omitted.",
-    )
-    pitch: str | None = Field(
-        default=None,
-        max_length=10,
-        examples=["-8Hz"],
-        description="Edge-tts pitch. Preset persona defaults apply when omitted.",
-    )
-
-
-class WordBoundaryOut(BaseModel):
-    """A spoken word's offset and duration inside synthesized audio."""
-
-    text: str
-    offset_ms: int = Field(..., ge=0)
-    duration_ms: int = Field(..., ge=1)
-
-
-class TimedSpeechResponse(BaseModel):
-    """Complete MP3 audio plus word-level timing metadata (base64 encoded)."""
-
-    audio_base64: str
-    audio_format: str
-    voice: str
-    rate: str
-    pitch: str
-    cache_hit: bool
-    duration_ms: int = Field(..., ge=0)
-    word_boundaries: list[WordBoundaryOut]
-
-
 class VoicePresetOut(BaseModel):
-    """A curated neural voice or instant persona."""
+    """A curated, copyright-clean Shaberu voice preset.
+
+    ``voice_id`` is the underlying engine voice: a Kokoro-82M voice id
+    (Apache-2.0) for ``engine="kokoro"`` presets, or a BCP-47 locale for
+    on-device Web Speech presets.
+    """
 
     id: str
     name: str
@@ -308,8 +273,10 @@ class VoicePresetOut(BaseModel):
     description: str
     engine: str
     category: str
-    rate: str
-    pitch: str
+    style: str = ""
+    license: str = "Apache-2.0"
+    kokoro_support: str = "full"
+    web_speech_locales: list[str] = Field(default_factory=list)
 
 
 class VoiceCloneResponse(BaseModel):
@@ -322,7 +289,6 @@ class VoiceCloneResponse(BaseModel):
     language: str
     sample_url: str
     preview_url: str
-    used_fallback: bool
 
 
 class RecapResponse(BaseModel):
