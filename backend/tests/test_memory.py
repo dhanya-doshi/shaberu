@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import uuid
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -2080,3 +2080,353 @@ class TestGlobalExceptionHandler:
         assert response.json() == {"detail": "Internal server error."}
         assert response.headers["access-control-allow-origin"] == "http://localhost:3000"
         assert "origin" in response.headers.get("vary", "").lower()
+
+
+# ---------------------------------------------------------------------------
+# Usage analytics
+# ---------------------------------------------------------------------------
+class TestUsageAnalytics:
+    @staticmethod
+    def _set_created_at(
+        service: MemoryService,
+        db: FakeSupabase,
+        document_id: str,
+        value: datetime,
+    ) -> None:
+        iso = value.astimezone(UTC).isoformat()
+        service._local_documents[document_id]["created_at"] = iso
+        for row in db.tables["documents"]:
+            if row["id"] == document_id:
+                row["created_at"] = iso
+
+    def test_records_owned_usage_and_book_stats(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        guest = Identity(guest_id=GUEST_A)
+        other = Identity(guest_id=GUEST_B)
+        document_id = service.ingest_document(
+            make_document("alpha beta gamma"), title="Tracked", identity=guest
+        )
+        other_document = service.ingest_document(
+            make_document("other body"), title="Other", identity=other
+        )
+        stamp = datetime(2026, 12, 17, 10, 0, tzinfo=UTC)
+
+        active = service.record_usage(
+            document_id=document_id,
+            mode="active",
+            seconds=60,
+            words_processed=200,
+            identity=guest,
+            recorded_at=stamp,
+        )
+        service.record_usage(
+            document_id=document_id,
+            mode="passive",
+            seconds=30,
+            words_processed=50,
+            identity=guest,
+            recorded_at=stamp + timedelta(minutes=1),
+        )
+        service.record_usage(
+            mode="passive",
+            seconds=15,
+            words_processed=25,
+            identity=guest,
+            recorded_at=stamp + timedelta(minutes=2),
+        )
+
+        assert active["mode"] == "active"
+        assert active["seconds"] == 60
+        assert active["recorded_at"] == stamp.isoformat()
+        stored = db.tables["usage_sessions"]
+        assert len(stored) == 3
+        assert stored[0]["guest_id"] == GUEST_A
+        assert stored[0]["user_id"] is None
+        assert stored[0]["document_id"] == document_id
+
+        stats = service.book_usage_stats(document_id, guest)
+        assert stats == {
+            "document_id": document_id,
+            "title": "Tracked",
+            "active_seconds": 60.0,
+            "passive_seconds": 30.0,
+            "total_seconds": 90.0,
+            "active_words": 200.0,
+            "passive_words": 50.0,
+        }
+
+        with pytest.raises(DocumentNotFoundError):
+            service.record_usage(
+                document_id=document_id,
+                mode="active",
+                seconds=15,
+                identity=other,
+            )
+        with pytest.raises(DocumentNotFoundError):
+            service.book_usage_stats(other_document, guest)
+
+        # Anonymous document-less intervals still count toward timeframes.
+        statistics = service.usage_statistics(
+            guest, now=stamp + timedelta(minutes=5)
+        )
+        assert statistics["daily"]["passive_seconds"] == 45.0
+        assert [book["document_id"] for book in statistics["books"]] == [
+            document_id
+        ]
+
+        with pytest.raises(MemoryError):
+            service.record_usage(mode="sleep", seconds=15, identity=guest)
+        with pytest.raises(MemoryError):
+            service.record_usage(mode="active", seconds=0, identity=guest)
+
+    def test_dashboard_compares_today_to_previous_days_and_picks_highlight(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        guest = Identity(guest_id=GUEST_A)
+        now = datetime(2026, 12, 17, 15, 0, tzinfo=UTC)
+        today_one = service.ingest_document(
+            make_document("one two"), title="Today One", identity=guest
+        )
+        today_two = service.ingest_document(
+            make_document("one two three four"), title="Today Two", identity=guest
+        )
+        previous_one = service.ingest_document(
+            make_document("old words here"), title="Previous One", identity=guest
+        )
+        previous_two = service.ingest_document(
+            make_document("really old"), title="Previous Two", identity=guest
+        )
+        self._set_created_at(service, db, today_one, now - timedelta(hours=1))
+        self._set_created_at(service, db, today_two, now - timedelta(hours=2))
+        self._set_created_at(
+            service, db, previous_one, now - timedelta(days=2)
+        )
+        self._set_created_at(
+            service, db, previous_two, now - timedelta(days=10)
+        )
+
+        service.record_usage(
+            document_id=today_one,
+            mode="active",
+            seconds=60,
+            words_processed=100,
+            identity=guest,
+            recorded_at=now - timedelta(hours=1),
+        )
+        service.record_usage(
+            document_id=today_one,
+            mode="passive",
+            seconds=50,
+            words_processed=20,
+            identity=guest,
+            recorded_at=now - timedelta(hours=1),
+        )
+        service.record_usage(
+            document_id=today_two,
+            mode="active",
+            seconds=50,
+            words_processed=30,
+            identity=guest,
+            recorded_at=now - timedelta(hours=2),
+        )
+        service.record_usage(
+            document_id=previous_one,
+            mode="active",
+            seconds=40,
+            words_processed=10,
+            identity=guest,
+            recorded_at=now - timedelta(days=2),
+        )
+        service.record_usage(
+            document_id=previous_one,
+            mode="passive",
+            seconds=500,
+            words_processed=10,
+            identity=guest,
+            recorded_at=now - timedelta(days=8),
+        )
+
+        dashboard = service.usage_dashboard(guest, now=now)
+
+        assert dashboard["today_input"]["today"] == {
+            "documents": 2,
+            "words": 6,
+        }
+        assert dashboard["today_input"]["previous"] == {
+            "documents": 2,
+            "words": 5,
+        }
+        assert dashboard["highlight_of_week"] == {
+            "document_id": today_one,
+            "title": "Today One",
+            "total_seconds": 110,
+            "active_seconds": 60,
+            "passive_seconds": 50,
+        }
+
+        # Another guest sees none of this visitor's input or highlight.
+        other_dashboard = service.usage_dashboard(
+            Identity(guest_id=GUEST_B), now=now
+        )
+        assert other_dashboard["today_input"]["today"] == {
+            "documents": 0,
+            "words": 0,
+        }
+        assert other_dashboard["highlight_of_week"] is None
+
+    def test_dashboard_respects_client_timezone_for_today(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        guest = Identity(guest_id=GUEST_A)
+        now = datetime(2026, 12, 18, 0, 30, tzinfo=UTC)
+        document_id = service.ingest_document(
+            make_document("late night words"), title="Late", identity=guest
+        )
+        created = datetime(2026, 12, 17, 23, 30, tzinfo=UTC)
+        self._set_created_at(service, db, document_id, created)
+
+        utc_dashboard = service.usage_dashboard(guest, now=now, tz_offset_minutes=0)
+        shifted = service.usage_dashboard(
+            guest, now=now, tz_offset_minutes=120
+        )
+
+        assert utc_dashboard["today_input"]["today"]["documents"] == 0
+        assert utc_dashboard["today_input"]["previous"]["documents"] == 1
+        assert shifted["today_input"]["today"]["documents"] == 1
+        assert shifted["today_input"]["prev" "ious"]["documents"] == 0
+
+    def test_statistics_breakdowns_weekly_average_and_per_book_totals(
+        self, service: MemoryService
+    ) -> None:
+        guest = Identity(guest_id=GUEST_A)
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+        document_id = service.ingest_document(
+            make_document("ten words in this small stats book"),
+            title="Stats Book",
+            identity=guest,
+        )
+        sessions = [
+            ("active", 60, 100, now - timedelta(hours=1)),
+            ("passive", 30, 20, now - timedelta(hours=2)),
+            ("active", 10, 5, datetime(2026, 12, 14, 8, 0, tzinfo=UTC)),
+            ("passive", 40, 8, datetime(2026, 12, 2, 9, 0, tzinfo=UTC)),
+            ("active", 20, 4, datetime(2026, 3, 15, 9, 0, tzinfo=UTC)),
+            ("passive", 100, 10, datetime(2025, 12, 31, 9, 0, tzinfo=UTC)),
+        ]
+        for mode, seconds, words, stamp in sessions:
+            service.record_usage(
+                document_id=document_id,
+                mode=mode,
+                seconds=seconds,
+                words_processed=words,
+                identity=guest,
+                recorded_at=stamp,
+            )
+
+        stats = service.usage_statistics(guest, now=now)
+
+        assert stats["daily"]["active_seconds"] == 60.0
+        assert stats["daily"]["passive_seconds"] == 30.0
+        assert stats["daily"]["total_seconds"] == 90.0
+        assert stats["daily"]["active_words"] == 100.0
+        assert stats["daily"]["passive_words"] == 20.0
+        assert stats["daily"]["active_percent"] == pytest.approx(66.7, abs=0.1)
+
+        # Weekly is a seven-day total divided by seven (average per day).
+        assert stats["weekly"]["active_seconds"] == 10.0
+        assert stats["weekly"]["passive_seconds"] == pytest.approx(30 / 7, abs=0.01)
+        assert stats["weekly"]["total_seconds"] == pytest.approx(100 / 7, abs=0.01)
+        assert stats["weekly"]["active_words"] == 15.0
+        assert stats["weekly"]["passive_words"] == pytest.approx(20 / 7, abs=0.01)
+
+        assert stats["monthly"]["active_seconds"] == 70.0
+        assert stats["monthly"]["passive_seconds"] == 70.0
+        assert stats["monthly"]["total_seconds"] == 140.0
+        assert stats["monthly"]["active_words"] == 105.0
+        assert stats["monthly"]["passive_words"] == 28.0
+
+        assert stats["yearly"]["active_seconds"] == 90.0
+        assert stats["yearly"]["passive_seconds"] == 70.0
+        assert stats["yearly"]["total_seconds"] == 160.0
+        assert stats["yearly"]["active_words"] == 109.0
+        assert stats["yearly"]["passive_words"] == 28.0
+
+        assert stats["books"] == [
+            {
+                "document_id": document_id,
+                "title": "Stats Book",
+                "active_seconds": 90.0,
+                "passive_seconds": 170.0,
+                "total_seconds": 260.0,
+                "active_words": 109.0,
+                "passive_words": 38.0,
+            }
+        ]
+
+        other_stats = service.usage_statistics(
+            Identity(guest_id=GUEST_B), now=now
+        )
+        assert other_stats["daily"]["total_seconds"] == 0.0
+        assert other_stats["weekly"]["total_seconds"] == 0.0
+        assert other_stats["books"] == []
+
+    def test_missing_usage_table_falls_back_to_local_mirror(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        guest = Identity(guest_id=GUEST_A)
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+        document_id = service.ingest_document(
+            make_document("fallback words"), title="Fallback", identity=guest
+        )
+        db.missing_tables = {"usage_sessions"}
+
+        recorded = service.record_usage(
+            document_id=document_id,
+            mode="active",
+            seconds=15,
+            words_processed=25,
+            identity=guest,
+            recorded_at=now,
+        )
+
+        assert recorded["seconds"] == 15
+        assert db.tables.get("usage_sessions") == []
+        stats = service.usage_statistics(guest, now=now)
+        assert stats["daily"]["active_seconds"] == 15.0
+        assert stats["books"][0]["title"] == "Fallback"
+        dashboard = service.usage_dashboard(guest, now=now)
+        assert dashboard["highlight_of_week"]["title"] == "Fallback"
+
+    def test_claim_migrates_guest_usage_to_user(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        guest = Identity(guest_id=GUEST_A)
+        now = datetime(2026, 12, 17, 12, 0, tzinfo=UTC)
+        document_id = service.ingest_document(
+            make_document("claim me"), title="Claimed", identity=guest
+        )
+        service.record_usage(
+            document_id=document_id,
+            mode="active",
+            seconds=30,
+            words_processed=10,
+            identity=guest,
+            recorded_at=now,
+        )
+
+        claimed = service.claim_guest_documents(
+            guest_id=GUEST_A, user_id=USER_ONE
+        )
+
+        assert claimed == 1
+        row = db.tables["usage_sessions"][0]
+        assert row["user_id"] == USER_ONE
+        assert row["guest_id"] is None
+        owner_stats = service.usage_statistics(
+            Identity(user_id=USER_ONE), now=now
+        )
+        assert owner_stats["daily"]["active_seconds"] == 30.0
+        assert service.book_usage_stats(
+            document_id, Identity(user_id=USER_ONE)
+        )["active_seconds"] == 30.0

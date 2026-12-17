@@ -220,3 +220,73 @@ export interface AutoSkipOverrides {
   skipFrontMatter: boolean;
   frontMatterPages: number;
 }
+
+export type UsageMode = "active" | "passive";
+
+export interface UsageSessionInput {
+  document_id?: string | null;
+  mode: UsageMode;
+  seconds: number;
+  words_processed: number;
+  recorded_at?: string;
+}
+
+export interface UsageSession {
+  id: string;
+  document_id: string | null;
+  mode: UsageMode;
+  seconds: number;
+  words_processed: number;
+  recorded_at: string;
+}
+
+export interface InputStats {
+  documents: number;
+  words: number;
+}
+
+export interface InputComparison {
+  today: InputStats;
+  previous: InputStats;
+}
+
+export interface HighlightBook {
+  document_id: string;
+  title: string;
+  total_seconds: number;
+  active_seconds: number;
+  passive_seconds: number;
+}
+
+export interface UsageDashboard {
+  today_input: InputComparison;
+  highlight_of_week: HighlightBook | null;
+}
+
+export interface UsageBreakdown {
+  active_seconds: number;
+  passive_seconds: number;
+  total_seconds: number;
+  active_words: number;
+  passive_words: number;
+  active_percent: number;
+  passive_percent: number;
+}
+
+export interface BookUsageStats {
+  document_id: string;
+  title: string;
+  active_seconds: number;
+  passive_seconds: number;
+  total_seconds: number;
+  active_words: number;
+  passive_words: number;
+}
+
+export interface UsageStatistics {
+  daily: UsageBreakdown;
+  weekly: UsageBreakdown;
+  monthly: UsageBreakdown;
+  yearly: UsageBreakdown;
+  books: BookUsageStats[];
+}

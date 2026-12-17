@@ -9,16 +9,30 @@ import { useAppearance } from "@/components/appearance-provider";
 import { AuthButton } from "@/components/auth-button";
 import { LIBRARY_CHANGED_EVENT } from "@/components/auth-provider";
 import { DocumentCard } from "@/components/document-card";
-import { BookIcon, CheckIcon, ListIcon, PaletteIcon, PlusIcon } from "@/components/icons";
+import {
+  BookIcon,
+  ChartIcon,
+  CheckIcon,
+  HeadphonesIcon,
+  ListIcon,
+  PaletteIcon,
+  PlusIcon,
+} from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
 import { InstallPrompt } from "@/components/install-prompt";
 import {
   ApiError,
   deleteDocument,
   errorMessage,
+  getUsageDashboard,
   listDocuments,
   renameDocument,
 } from "@/lib/api";
+import {
+  formatUsageDuration,
+  getUsageTimezoneOffsetMinutes,
+} from "@/lib/usage-analytics";
+import type { DocumentSummary, UsageDashboard } from "@/lib/types";
 import {
   readLibraryCache,
   removeCachedDocument,
@@ -26,7 +40,6 @@ import {
   upsertCachedDocument,
   writeLibraryCache,
 } from "@/lib/library-cache";
-import type { DocumentSummary } from "@/lib/types";
 
 function recentDocuments(documents: DocumentSummary[]): DocumentSummary[] {
   return documents
@@ -46,8 +59,25 @@ export default function LibraryPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
+  const [usageDashboard, setUsageDashboard] = useState<UsageDashboard | null>(
+    null,
+  );
+  const [usageLoading, setUsageLoading] = useState(true);
   const appearance = useAppearance();
   const player = usePlayback();
+
+  const refreshUsage = useCallback(async () => {
+    try {
+      const dashboard = await getUsageDashboard(
+        getUsageTimezoneOffsetMinutes(),
+      );
+      setUsageDashboard(dashboard);
+    } catch {
+      setUsageDashboard(null);
+    } finally {
+      setUsageLoading(false);
+    }
+  }, []);
 
   const refresh = useCallback(async () => {
     try {
@@ -59,8 +89,9 @@ export default function LibraryPage() {
       setError(errorMessage(cause));
     } finally {
       setLoading(false);
+      void refreshUsage();
     }
-  }, []);
+  }, [refreshUsage]);
 
   useEffect(() => {
     // Paint the last known library immediately, then revalidate silently.
@@ -213,6 +244,14 @@ export default function LibraryPage() {
               </span>
             )}
           </button>
+          <Link
+            href="/statistics"
+            className="icon-button h-10 w-10"
+            aria-label="Statistics"
+            title="Statistics"
+          >
+            <ChartIcon className="h-4 w-4" />
+          </Link>
           <button
             type="button"
             className="icon-button h-10 w-10"
@@ -244,6 +283,10 @@ export default function LibraryPage() {
             <PlusIcon className="h-4 w-4" />
             Add Content
           </button>
+          <Link href="/statistics" className="btn-ghost">
+            <ChartIcon className="h-4 w-4" />
+            Statistics
+          </Link>
           <span className="text-xs text-white/40">
             PDF · Word · text · article URL · pasted text
           </span>
@@ -271,6 +314,117 @@ export default function LibraryPage() {
           )}
         </div>
       )}
+
+      <section
+        aria-label="Usage overview"
+        className="mt-10 grid gap-3 sm:grid-cols-2"
+      >
+        <article className="rounded-2xl border border-line bg-white/[0.02] p-4">
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">
+                Today&apos;s Input vs. Previous Input
+              </h2>
+              <p className="mt-0.5 text-[11px] text-white/40">
+                Documents and words added by day
+              </p>
+            </div>
+            <ChartIcon className="h-4 w-4 shrink-0 text-accent" />
+          </div>
+          {usageDashboard ? (
+            <div className="mt-4 grid grid-cols-2 gap-3">
+              <div className="rounded-xl border border-accent/25 bg-accent/10 px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-accent">
+                  Today
+                </p>
+                <p className="mt-1.5 text-2xl font-semibold leading-none tracking-tight">
+                  {usageDashboard.today_input.today.documents}
+                </p>
+                <p className="mt-1 text-[11px] text-white/50">
+                  {usageDashboard.today_input.today.documents === 1
+                    ? "document"
+                    : "documents"}
+                </p>
+                <p className="mt-1 text-[11px] text-white/60">
+                  {usageDashboard.today_input.today.words.toLocaleString()}{" "}
+                  words
+                </p>
+              </div>
+              <div className="rounded-xl border border-line bg-black/40 px-3 py-2.5">
+                <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-white/45">
+                  Previous days
+                </p>
+                <p className="mt-1.5 text-2xl font-semibold leading-none tracking-tight">
+                  {usageDashboard.today_input.previous.documents}
+                </p>
+                <p className="mt-1 text-[11px] text-white/50">
+                  {usageDashboard.today_input.previous.documents === 1
+                    ? "document"
+                    : "documents"}
+                </p>
+                <p className="mt-1 text-[11px] text-white/60">
+                  {usageDashboard.today_input.previous.words.toLocaleString()}{" "}
+                  words
+                </p>
+              </div>
+            </div>
+          ) : (
+            <p className="mt-4 text-xs text-white/40">
+              {usageLoading ? "Loading input stats…" : "Input stats unavailable."}
+            </p>
+          )}
+        </article>
+
+        <article
+          aria-label="Highlight of the Week"
+          className="rounded-2xl border border-line bg-white/[0.02] p-4"
+        >
+          <div className="flex items-start justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold">Highlight of the Week</h2>
+              <p className="mt-0.5 text-[11px] text-white/40">
+                Most listening and reading time over the last 7 days
+              </p>
+            </div>
+            <HeadphonesIcon className="h-4 w-4 shrink-0 text-accent" />
+          </div>
+          {usageDashboard?.highlight_of_week ? (
+            <Link
+              href={`/read/${usageDashboard.highlight_of_week.document_id}`}
+              className="mt-4 block rounded-xl border border-accent/30 bg-accent/10 px-3 py-3 transition hover:border-accent/60"
+            >
+              <div className="flex items-start justify-between gap-2">
+                <p className="line-clamp-2 text-sm font-semibold leading-snug">
+                  {usageDashboard.highlight_of_week.title}
+                </p>
+                <span className="shrink-0 text-sm font-semibold text-accent">
+                  {formatUsageDuration(
+                    usageDashboard.highlight_of_week.total_seconds,
+                  )}
+                </span>
+              </div>
+              <p className="mt-2 text-[11px] text-white/50">
+                Active{" "}
+                {formatUsageDuration(
+                  usageDashboard.highlight_of_week.active_seconds,
+                )}{" "}
+                · Passive{" "}
+                {formatUsageDuration(
+                  usageDashboard.highlight_of_week.passive_seconds,
+                )}
+              </p>
+            </Link>
+          ) : (
+            <p className="mt-4 rounded-xl border border-dashed border-line px-3 py-4 text-xs text-white/40">
+              {usageLoading
+                ? "Loading weekly highlight…"
+                : usageDashboard
+                  ? "No listening or reading time in the last 7 days yet."
+                  : "Weekly highlight unavailable."}
+            </p>
+          )}
+        </article>
+      </section>
 
       {recent.length > 0 && (
         <section className="mt-10">

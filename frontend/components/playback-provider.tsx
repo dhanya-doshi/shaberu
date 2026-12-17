@@ -10,7 +10,12 @@ import {
   type ReactNode,
 } from "react";
 
-import { getDocument, synthesizeSpeechTimed, updateProgress } from "@/lib/api";
+import {
+  getDocument,
+  recordUsageSession,
+  synthesizeSpeechTimed,
+  updateProgress,
+} from "@/lib/api";
 import { applyAutoSkip, readAutoSkipOverrides } from "@/lib/annotations";
 import {
   applyPlaybackSpeed,
@@ -34,6 +39,12 @@ import {
   type SleepTimerOptionId,
 } from "@/lib/sleep-timer";
 import type { TimedSpeech, WordBoundary } from "@/lib/types";
+import {
+  USAGE_HEARTBEAT_INTERVAL_MS,
+  USAGE_HEARTBEAT_SECONDS,
+  classifyUsageMode,
+  estimateUsageWords,
+} from "@/lib/usage-analytics";
 import {
   findActiveWordIndex,
   normalizeWordBoundaries,
@@ -1502,6 +1513,35 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       spareRef.current?.pause();
     };
   }, []);
+
+  // Emit an active/passive heartbeat every 15 seconds while audio is playing.
+  // Background tabs and locked-phone playback remain playing, so they keep
+  // counting as passive intervals; foreground focused playback is active.
+  useEffect(() => {
+    if (!playing) return;
+    const documentId = activeDocument?.id?.trim() || null;
+    const sendHeartbeat = () => {
+      const mode = classifyUsageMode({
+        visibilityState: document.visibilityState,
+        hasFocus:
+          typeof document.hasFocus === "function"
+            ? document.hasFocus()
+            : document.visibilityState === "visible",
+      });
+      void recordUsageSession({
+        document_id: documentId,
+        mode,
+        seconds: USAGE_HEARTBEAT_SECONDS,
+        words_processed: estimateUsageWords(USAGE_HEARTBEAT_SECONDS),
+        recorded_at: new Date().toISOString(),
+      }).catch(() => undefined);
+    };
+    const timer = window.setInterval(
+      sendHeartbeat,
+      USAGE_HEARTBEAT_INTERVAL_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, [activeDocument?.id, playing]);
 
   const value: PlaybackApi = {
     playing,

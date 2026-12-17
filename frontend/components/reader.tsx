@@ -48,6 +48,7 @@ import {
   listBookmarks,
   listHighlights,
   listVoices,
+  recordUsageSession,
   synthesizeSpeech,
 } from "@/lib/api";
 import {
@@ -81,6 +82,13 @@ import {
   type PlaybackPageSentences,
 } from "@/lib/playback";
 import { sliceSegmentsForWord, tokenizeSentence } from "@/lib/words";
+import {
+  USAGE_HEARTBEAT_INTERVAL_MS,
+  USAGE_HEARTBEAT_SECONDS,
+  classifyUsageMode,
+  estimateUsageWords,
+  isActiveReadingSession,
+} from "@/lib/usage-analytics";
 import type {
   AutoSkipOverrides,
   Bookmark,
@@ -960,6 +968,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const toastTimerRef = useRef<number | null>(null);
   const selectionTimerRef = useRef<number | null>(null);
   const isUserBrowsingRef = useRef(false);
+  const lastReadingActivityRef = useRef(Date.now());
 
   const setBrowsing = useCallback((next: boolean) => {
     isUserBrowsingRef.current = next;
@@ -1210,6 +1219,70 @@ export function Reader({ book }: { book: DocumentDetail }) {
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
     if (savedAutoScroll !== null) setAutoScroll(savedAutoScroll !== "false");
   }, [refreshOffline]);
+
+  useEffect(() => {
+    lastReadingActivityRef.current = Date.now();
+    const markActive = () => {
+      lastReadingActivityRef.current = Date.now();
+    };
+    const events = [
+      "pointerdown",
+      "pointermove",
+      "keydown",
+      "wheel",
+      "touchstart",
+      "scroll",
+    ] as const;
+    for (const event of events) {
+      window.addEventListener(event, markActive, {
+        passive: true,
+        capture: true,
+      });
+    }
+    return () => {
+      for (const event of events) {
+        window.removeEventListener(event, markActive, true);
+      }
+    };
+  }, [book.id]);
+
+  // Heartbeat the open book while it is being actively read (visible, focused,
+  // and recently interacted with). Audio playback heartbeats are emitted by
+  // PlaybackProvider so the two sources never double-count the same interval.
+  useEffect(() => {
+    if (!resumeReady || player.playing) return;
+    const sendReadingHeartbeat = () => {
+      const focus = {
+        visibilityState: document.visibilityState,
+        hasFocus:
+          typeof document.hasFocus === "function"
+            ? document.hasFocus()
+            : document.visibilityState === "visible",
+      };
+      const now = Date.now();
+      if (
+        !isActiveReadingSession({
+          ...focus,
+          lastActivityAt: lastReadingActivityRef.current,
+          now,
+        })
+      ) {
+        return;
+      }
+      void recordUsageSession({
+        document_id: book.id,
+        mode: classifyUsageMode(focus),
+        seconds: USAGE_HEARTBEAT_SECONDS,
+        words_processed: estimateUsageWords(USAGE_HEARTBEAT_SECONDS),
+        recorded_at: new Date(now).toISOString(),
+      }).catch(() => undefined);
+    };
+    const timer = window.setInterval(
+      sendReadingHeartbeat,
+      USAGE_HEARTBEAT_INTERVAL_MS,
+    );
+    return () => window.clearInterval(timer);
+  }, [book.id, player.playing, resumeReady]);
 
   useEffect(() => {
     setTitle(book.title);

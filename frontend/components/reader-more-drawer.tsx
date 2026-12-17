@@ -11,6 +11,7 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  HeadphonesIcon,
   HighlightIcon,
   ListIcon,
   MoreIcon,
@@ -31,14 +32,20 @@ import {
   ApiError,
   deleteDocument,
   errorMessage,
+  getBookUsageStats,
   renameDocument,
 } from "@/lib/api";
+import {
+  formatUsageDuration,
+  formatUsageWords,
+} from "@/lib/usage-analytics";
 import {
   removeCachedDocument,
   updateCachedDocument,
 } from "@/lib/library-cache";
 import type {
   AutoSkipOverrides,
+  BookUsageStats,
   Bookmark,
   Highlight,
   HighlightColor,
@@ -155,6 +162,32 @@ export function ReaderMoreDrawer({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [bookStats, setBookStats] = useState<BookUsageStats | null>(null);
+  const [bookStatsLoading, setBookStatsLoading] = useState(false);
+  const [bookStatsError, setBookStatsError] = useState<string | null>(null);
+  const [bookStatsReloadKey, setBookStatsReloadKey] = useState(0);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setBookStatsLoading(true);
+    setBookStatsError(null);
+    void getBookUsageStats(bookId)
+      .then((stats) => {
+        if (!cancelled) setBookStats(stats);
+      })
+      .catch((cause) => {
+        if (cancelled) return;
+        setBookStats(null);
+        setBookStatsError(errorMessage(cause));
+      })
+      .finally(() => {
+        if (!cancelled) setBookStatsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [bookId, bookStatsReloadKey, open]);
 
   useEffect(() => {
     setTitleDraft(title);
@@ -381,6 +414,64 @@ export function ReaderMoreDrawer({
                 <p className="text-[10px] text-accent">{queueNotice}</p>
               )}
             </div>
+          </section>
+
+          {/* Book Stats */}
+          <section aria-label="Book Stats">
+            <SectionHeading
+              icon={<HeadphonesIcon className="h-3.5 w-3.5" />}
+              title="Book Stats"
+              count={
+                bookStats
+                  ? `${formatUsageDuration(bookStats.total_seconds)} total`
+                  : undefined
+              }
+            />
+            {bookStatsLoading && !bookStats ? (
+              <p className="rounded-xl border border-line bg-white/[0.02] px-3 py-4 text-xs text-white/45">
+                Loading book stats…
+              </p>
+            ) : bookStatsError ? (
+              <div className="rounded-xl border border-line bg-white/[0.02] px-3 py-3 text-xs text-white/55">
+                <p>{bookStatsError}</p>
+                <button
+                  type="button"
+                  className="mt-2 text-[11px] font-medium text-accent underline-offset-2 hover:underline"
+                  onClick={() => setBookStatsReloadKey((key) => key + 1)}
+                >
+                  Retry
+                </button>
+              </div>
+            ) : bookStats ? (
+              <div className="grid grid-cols-2 gap-2">
+                <div className="rounded-xl border border-accent/30 bg-accent/10 px-3 py-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-accent">
+                    Active Time
+                  </p>
+                  <p className="mt-1.5 text-lg font-semibold tracking-tight">
+                    {formatUsageDuration(bookStats.active_seconds)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-white/40">
+                    {formatUsageWords(bookStats.active_words)} words
+                  </p>
+                </div>
+                <div className="rounded-xl border border-line bg-white/[0.02] px-3 py-3">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.16em] text-white/50">
+                    Passive Time
+                  </p>
+                  <p className="mt-1.5 text-lg font-semibold tracking-tight">
+                    {formatUsageDuration(bookStats.passive_seconds)}
+                  </p>
+                  <p className="mt-0.5 text-[10px] text-white/40">
+                    {formatUsageWords(bookStats.passive_words)} words
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <p className="rounded-xl border border-dashed border-line px-3 py-4 text-center text-xs text-white/35">
+                Start listening or reading to build this book&apos;s stats.
+              </p>
+            )}
           </section>
 
           {/* Highlights */}

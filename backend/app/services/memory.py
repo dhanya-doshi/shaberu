@@ -17,7 +17,7 @@ import logging
 import re
 import uuid
 from collections.abc import Callable, Sequence
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import lru_cache
 from typing import Any
 
@@ -125,6 +125,76 @@ Embedder = Callable[[Sequence[str], str], list[list[float]]]
 
 def _now_iso() -> str:
     return datetime.now(UTC).isoformat()
+
+
+def _coerce_datetime(value: Any) -> datetime | None:
+    """Normalise Supabase ISO strings/datetimes into aware UTC values."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        cleaned = value.strip()
+        if cleaned.endswith("Z"):
+            cleaned = f"{cleaned[:-1]}+00:00"
+        try:
+            parsed = datetime.fromisoformat(cleaned)
+        except ValueError:
+            return None
+    else:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return parsed.astimezone(UTC)
+
+
+def _usage_breakdown(
+    rows: Sequence[dict[str, Any]],
+    *,
+    divisor: float = 1.0,
+) -> dict[str, float]:
+    """Sum active/passive seconds and words, optionally as a per-day average."""
+    active_seconds = sum(
+        max(int(row.get("seconds") or 0), 0)
+        for row in rows
+        if row.get("mode") == "active"
+    )
+    passive_seconds = sum(
+        max(int(row.get("seconds") or 0), 0)
+        for row in rows
+        if row.get("mode") == "passive"
+    )
+    active_words = sum(
+        max(int(row.get("words_processed") or 0), 0)
+        for row in rows
+        if row.get("mode") == "active"
+    )
+    passive_words = sum(
+        max(int(row.get("words_processed") or 0), 0)
+        for row in rows
+        if row.get("mode") == "passive"
+    )
+    safe_divisor = divisor if divisor > 0 else 1.0
+    active_seconds_value = round(active_seconds / safe_divisor, 2)
+    passive_seconds_value = round(passive_seconds / safe_divisor, 2)
+    active_words_value = round(active_words / safe_divisor, 2)
+    passive_words_value = round(passive_words / safe_divisor, 2)
+    total_seconds = round(active_seconds_value + passive_seconds_value, 2)
+    active_percent = (
+        round(active_seconds_value / total_seconds * 100, 1)
+        if total_seconds > 0
+        else 0.0
+    )
+    passive_percent = (
+        round(100.0 - active_percent, 1) if total_seconds > 0 else 0.0
+    )
+    return {
+        "active_seconds": active_seconds_value,
+        "passive_seconds": passive_seconds_value,
+        "total_seconds": total_seconds,
+        "active_words": active_words_value,
+        "passive_words": passive_words_value,
+        "active_percent": active_percent,
+        "passive_percent": passive_percent,
+    }
 
 
 def normalize_toc(value: Any) -> list[dict[str, Any]]:
@@ -309,6 +379,7 @@ class MemoryService:
         self._local_chats: dict[str, list[dict[str, Any]]] = {}
         self._local_highlights: dict[str, list[dict[str, Any]]] = {}
         self._local_bookmarks: dict[str, list[dict[str, Any]]] = {}
+        self._local_usage: list[dict[str, Any]] = []
         # Original PDF bytes for the API proxy. Kept even when Supabase Storage
         # holds a copy so the reader works during a storage outage.
         self._local_pdfs: dict[str, bytes] = {}
@@ -494,6 +565,11 @@ class MemoryService:
         self._local_highlights.pop(document_id, None)
         self._local_bookmarks.pop(document_id, None)
         self._local_pdfs.pop(document_id, None)
+        for usage_row in self._local_usage:
+            if usage_row.get("document_id") == document_id:
+                # Mirror ``on delete set null`` so lifetime totals survive but
+                # deleted books disappear from per-book and highlight listings.
+                usage_row["document_id"] = None
         return True
 
     def _search_local(
@@ -1796,12 +1872,18 @@ class MemoryService:
                     f"Document {document_id} was not found."
                 ) from exc
 
-    def claim_guest_documents(self, *, guest_id: str, user_id: str) -> int:
-        """Move a guest's documents onto a signed-in Supabase user.
+    def _claim_local_usage(self, *, guest_id: str, user_id: str) -> None:
+        for row in self._local_usage:
+            if row.get("guest_id") == guest_id and not row.get("user_id"):
+                row["user_id"] = user_id
+                row["guest_id"] = None
 
-        Runs after sign-in so a reader never loses the library they built
-        before creating an account. Already-claimed rows no longer carry the
-        guest id and are left untouched.
+    def claim_guest_documents(self, *, guest_id: str, user_id: str) -> int:
+        """Move a guest's documents and usage history onto a signed-in user.
+
+        Runs after sign-in so a reader never loses the library (or analytics)
+        they built before creating an account. Already-claimed rows no longer
+        carry the guest id and are left untouched.
         """
         if self._use_memory_store():
             claimed = 0
@@ -1810,8 +1892,10 @@ class MemoryService:
                     row["user_id"] = user_id
                     row["guest_id"] = None
                     claimed += 1
+            self._claim_local_usage(guest_id=guest_id, user_id=user_id)
             return claimed
 
+        claimed = 0
         try:
             response = self._run(
                 self.client.table("documents")
@@ -1820,14 +1904,12 @@ class MemoryService:
                 "find guest documents",
             )
             rows = response.data or []
-            if not rows:
-                return 0
-
-            update = self.client.table("documents").update(
-                {"user_id": user_id, "guest_id": None}
-            )
-            self._run(update.eq("guest_id", guest_id), "claim guest documents")
-            return len(rows)
+            if rows:
+                update = self.client.table("documents").update(
+                    {"user_id": user_id, "guest_id": None}
+                )
+                self._run(update.eq("guest_id", guest_id), "claim guest documents")
+                claimed = len(rows)
         except MemoryError as exc:
             logger.warning(
                 "Supabase claim failed; claiming from the in-memory store: %s", exc
@@ -1838,7 +1920,377 @@ class MemoryService:
                     row["user_id"] = user_id
                     row["guest_id"] = None
                     claimed += 1
+            self._claim_local_usage(guest_id=guest_id, user_id=user_id)
             return claimed
+
+        self._claim_local_usage(guest_id=guest_id, user_id=user_id)
+        try:
+            usage_update = self.client.table("usage_sessions").update(
+                {"user_id": user_id, "guest_id": None}
+            )
+            self._run(usage_update.eq("guest_id", guest_id), "claim guest usage")
+        except MemoryError as exc:
+            logger.warning(
+                "Could not migrate guest usage sessions (is migration 009 applied?): %s",
+                exc,
+            )
+        return claimed
+
+    # -- usage analytics ----------------------------------------------------
+    def _document_accessible(
+        self, document_id: str, identity: Identity | None
+    ) -> bool:
+        local_row = self._local_documents.get(document_id)
+        if local_row is not None:
+            return self._owns(local_row, identity)
+        if self._use_memory_store():
+            return False
+        try:
+            return self._fetch_document(document_id, identity) is not None
+        except MemoryError as exc:
+            logger.warning(
+                "Could not verify document %s for usage: %s", document_id, exc
+            )
+            return False
+
+    def _select_usage_rows(
+        self, scope: tuple[str, str] | str | None
+    ) -> list[dict[str, Any]]:
+        query = self.client.table("usage_sessions").select(
+            "id,document_id,user_id,guest_id,mode,seconds,words_processed,recorded_at"
+        )
+        if isinstance(scope, tuple):
+            query = query.eq(scope[0], scope[1])
+        elif scope == "legacy":
+            query = query.is_("user_id", "null").is_("guest_id", "null")
+        response = self._run(
+            query.order("recorded_at", desc=True), "list usage sessions"
+        )
+        return [row for row in (response.data or []) if isinstance(row, dict)]
+
+    def _list_usage_rows(
+        self, identity: Identity | None = None
+    ) -> list[dict[str, Any]]:
+        """Return every usage interval visible to this identity.
+
+        Supabase rows and the in-memory mirror are merged by id so a missing
+        migration never hides local telemetry and a slow write is reconciled.
+        """
+        merged: dict[str, dict[str, Any]] = {}
+        for row in self._local_usage:
+            if self._owns(row, identity):
+                row_id = str(row.get("id") or "")
+                if row_id:
+                    merged[row_id] = dict(row)
+        if self._use_memory_store():
+            return sorted(
+                merged.values(),
+                key=lambda row: str(row.get("recorded_at") or ""),
+            )
+
+        for scope in self._document_scopes(identity):
+            try:
+                rows = self._select_usage_rows(scope)
+            except MemoryError as exc:
+                logger.warning(
+                    "Supabase usage read failed; using the in-memory store "
+                    "(apply supabase/migrations/009_usage_analytics.sql): %s",
+                    exc,
+                )
+                break
+            for row in rows:
+                if not self._owns(row, identity):
+                    continue
+                row_id = str(row.get("id") or "")
+                if row_id:
+                    merged[row_id] = dict(row)
+        return sorted(
+            merged.values(),
+            key=lambda row: str(row.get("recorded_at") or ""),
+        )
+
+    def record_usage(
+        self,
+        *,
+        mode: str,
+        seconds: int,
+        words_processed: int = 0,
+        document_id: str | None = None,
+        identity: Identity | None = None,
+        recorded_at: datetime | str | None = None,
+    ) -> dict[str, Any]:
+        """Persist one active/passive heartbeat interval."""
+        if mode not in {"active", "passive"}:
+            raise MemoryError(f"Unsupported usage mode: {mode!r}.")
+        if seconds <= 0:
+            raise MemoryError("Usage interval seconds must be positive.")
+        if words_processed < 0:
+            raise MemoryError("words_processed must not be negative.")
+        clean_document_id = (document_id or "").strip() or None
+        if clean_document_id and not self._document_accessible(
+            clean_document_id, identity
+        ):
+            raise DocumentNotFoundError(
+                f"Document {clean_document_id} was not found."
+            )
+        recorded = _coerce_datetime(recorded_at) or datetime.now(UTC)
+        row: dict[str, Any] = {
+            "id": str(uuid.uuid4()),
+            "document_id": clean_document_id,
+            **self._owner_columns(identity),
+            "mode": mode,
+            "seconds": int(seconds),
+            "words_processed": int(words_processed),
+            "recorded_at": recorded.isoformat(),
+        }
+        if self._use_memory_store():
+            self._local_usage.append(row)
+            return dict(row)
+        try:
+            created = self._insert("usage_sessions", [row])
+            result = created[0] if created else row
+            self._local_usage.append(row)
+            return dict(result)
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase usage write failed; using the in-memory store: %s", exc
+            )
+            self._local_usage.append(row)
+            return dict(row)
+
+    def _usage_input_stats(
+        self, identity: Identity | None, *, start_today_utc: datetime
+    ) -> dict[str, dict[str, int]]:
+        today_documents = today_words = 0
+        previous_documents = previous_words = 0
+        for document in self.list_documents(identity):
+            try:
+                words = max(int(document.get("word_count") or 0), 0)
+            except (TypeError, ValueError):
+                words = 0
+            created = _coerce_datetime(document.get("created_at"))
+            if created is not None and created >= start_today_utc:
+                today_documents += 1
+                today_words += words
+            else:
+                previous_documents += 1
+                previous_words += words
+        return {
+            "today": {"documents": today_documents, "words": today_words},
+            "previous": {
+                "documents": previous_documents,
+                "words": previous_words,
+            },
+        }
+
+    def usage_dashboard(
+        self,
+        identity: Identity | None = None,
+        *,
+        now: datetime | str | None = None,
+        tz_offset_minutes: int = 0,
+    ) -> dict[str, Any]:
+        """Return dashboard input comparison and the weekly highlight book."""
+        now_utc = _coerce_datetime(now) or datetime.now(UTC)
+        offset = timedelta(minutes=tz_offset_minutes)
+        local_now = now_utc + offset
+        start_today_utc = (
+            datetime.combine(local_now.date(), datetime.min.time(), tzinfo=UTC)
+            - offset
+        )
+        today_input = self._usage_input_stats(
+            identity, start_today_utc=start_today_utc
+        )
+
+        documents = {
+            str(row.get("id")): row
+            for row in self.list_documents(identity)
+            if row.get("id")
+        }
+        week_start = now_utc - timedelta(days=7)
+        totals: dict[str, dict[str, int]] = {}
+        latest: dict[str, datetime] = {}
+        for row in self._list_usage_rows(identity):
+            document_id = str(row.get("document_id") or "")
+            if not document_id or document_id not in documents:
+                continue
+            stamp = _coerce_datetime(row.get("recorded_at"))
+            if stamp is None or stamp < week_start:
+                continue
+            seconds = max(int(row.get("seconds") or 0), 0)
+            bucket = totals.setdefault(
+                document_id,
+                {"total_seconds": 0, "active_seconds": 0, "passive_seconds": 0},
+            )
+            bucket["total_seconds"] += seconds
+            if row.get("mode") == "active":
+                bucket["active_seconds"] += seconds
+            else:
+                bucket["passive_seconds"] += seconds
+            if document_id not in latest or stamp > latest[document_id]:
+                latest[document_id] = stamp
+
+        highlight: dict[str, Any] | None = None
+        if totals:
+            best_id = min(
+                totals,
+                key=lambda document_id: (
+                    -totals[document_id]["total_seconds"],
+                    -latest[document_id].timestamp(),
+                    str(documents[document_id].get("title") or ""),
+                    document_id,
+                ),
+            )
+            bucket = totals[best_id]
+            highlight = {
+                "document_id": best_id,
+                "title": str(
+                    documents[best_id].get("title") or "Untitled document"
+                ),
+                "total_seconds": bucket["total_seconds"],
+                "active_seconds": bucket["active_seconds"],
+                "passive_seconds": bucket["passive_seconds"],
+            }
+
+        return {
+            "today_input": today_input,
+            "highlight_of_week": highlight,
+        }
+
+    def _usage_books(
+        self, rows: Sequence[dict[str, Any]], identity: Identity | None
+    ) -> list[dict[str, Any]]:
+        documents = {
+            str(row.get("id")): row
+            for row in self.list_documents(identity)
+            if row.get("id")
+        }
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for row in rows:
+            document_id = str(row.get("document_id") or "")
+            if document_id and document_id in documents:
+                grouped.setdefault(document_id, []).append(row)
+        books: list[dict[str, Any]] = []
+        for document_id, book_rows in grouped.items():
+            breakdown = _usage_breakdown(book_rows)
+            books.append(
+                {
+                    "document_id": document_id,
+                    "title": str(
+                        documents[document_id].get("title")
+                        or "Untitled document"
+                    ),
+                    "active_seconds": breakdown["active_seconds"],
+                    "passive_seconds": breakdown["passive_seconds"],
+                    "total_seconds": breakdown["total_seconds"],
+                    "active_words": breakdown["active_words"],
+                    "passive_words": breakdown["passive_words"],
+                }
+            )
+        books.sort(
+            key=lambda row: (
+                -float(row["total_seconds"]),
+                str(row["title"]),
+                row["document_id"],
+            )
+        )
+        return books
+
+    def usage_statistics(
+        self,
+        identity: Identity | None = None,
+        *,
+        now: datetime | str | None = None,
+        tz_offset_minutes: int = 0,
+    ) -> dict[str, Any]:
+        """Return active/passive breakdowns for every timeframe and per book."""
+        now_utc = _coerce_datetime(now) or datetime.now(UTC)
+        offset = timedelta(minutes=tz_offset_minutes)
+        local_now = now_utc + offset
+        start_today_utc = (
+            datetime.combine(local_now.date(), datetime.min.time(), tzinfo=UTC)
+            - offset
+        )
+        # A rolling seven-day window inclusive of today; weekly values are the
+        # average per day across those seven days.
+        week_start_utc = start_today_utc - timedelta(days=6)
+        month_start_local = local_now.date().replace(day=1)
+        start_month_utc = (
+            datetime.combine(
+                month_start_local, datetime.min.time(), tzinfo=UTC
+            )
+            - offset
+        )
+        year_start_local = local_now.date().replace(month=1, day=1)
+        start_year_utc = (
+            datetime.combine(year_start_local, datetime.min.time(), tzinfo=UTC)
+            - offset
+        )
+
+        rows = self._list_usage_rows(identity)
+        daily_rows: list[dict[str, Any]] = []
+        weekly_rows: list[dict[str, Any]] = []
+        monthly_rows: list[dict[str, Any]] = []
+        yearly_rows: list[dict[str, Any]] = []
+        for row in rows:
+            stamp = _coerce_datetime(row.get("recorded_at"))
+            if stamp is None:
+                continue
+            if stamp >= start_today_utc:
+                daily_rows.append(row)
+            if stamp >= week_start_utc:
+                weekly_rows.append(row)
+            if stamp >= start_month_utc:
+                monthly_rows.append(row)
+            if stamp >= start_year_utc:
+                yearly_rows.append(row)
+
+        return {
+            "daily": _usage_breakdown(daily_rows),
+            "weekly": _usage_breakdown(weekly_rows, divisor=7.0),
+            "monthly": _usage_breakdown(monthly_rows),
+            "yearly": _usage_breakdown(yearly_rows),
+            "books": self._usage_books(rows, identity),
+        }
+
+    def book_usage_stats(
+        self,
+        document_id: str,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """Return lifetime active/passive totals for one owned book."""
+        local_row = self._local_documents.get(document_id)
+        document: dict[str, Any] | None = None
+        if local_row is not None and self._owns(local_row, identity):
+            document = dict(local_row)
+        if document is None and not self._use_memory_store():
+            try:
+                document = self._fetch_document(document_id, identity)
+            except MemoryError as exc:
+                logger.warning(
+                    "Could not fetch document %s for usage stats: %s",
+                    document_id,
+                    exc,
+                )
+                document = None
+        if document is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        rows = [
+            row
+            for row in self._list_usage_rows(identity)
+            if str(row.get("document_id") or "") == document_id
+        ]
+        breakdown = _usage_breakdown(rows)
+        return {
+            "document_id": document_id,
+            "title": str(document.get("title") or "Untitled document"),
+            "active_seconds": breakdown["active_seconds"],
+            "passive_seconds": breakdown["passive_seconds"],
+            "total_seconds": breakdown["total_seconds"],
+            "active_words": breakdown["active_words"],
+            "passive_words": breakdown["passive_words"],
+        }
 
     def list_chat_messages(
         self, document_id: str, identity: Identity | None = None

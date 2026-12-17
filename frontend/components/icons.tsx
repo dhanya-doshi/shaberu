@@ -303,3 +303,15 @@ export function TimerIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function ChartIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M4 20V4" />
+      <path d="M4 20h16" />
+      <path d="M8 16v-5" />
+      <path d="M12.5 16V8" />
+      <path d="M17 16v-8.5" />
+    </svg>
+  );
+}
