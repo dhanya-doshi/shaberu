@@ -22,6 +22,7 @@
  */
 
 import { KokoroTTS, type GenerateOptions } from "kokoro-js";
+import { env } from "@huggingface/transformers";
 import { phonemize } from "phonemizer";
 
 import {
@@ -29,6 +30,7 @@ import {
   KOKORO_MODEL_ID,
   findVoice,
 } from "../../lib/voices";
+import { stripMarkdownForSpeech } from "../../lib/formatting";
 import type { VoicePreset } from "../../lib/types";
 
 // The project tsconfig ships the DOM lib, not the webworker lib, so type the
@@ -75,10 +77,50 @@ interface PreparedAudio {
 /** Sentences synthesized ahead of playback are cached here. */
 const PREPARED_CACHE_LIMIT = 12;
 const prepared = new Map<string, PreparedAudio>();
+/** Request ids cancelled by the client (skip/seek/new track). */
+const cancelledRequests = new Set<number>();
 
 let tts: KokoroTTS | null = null;
 let initPromise: Promise<void> | null = null;
 let activeDevice: KokoroDevice | null = null;
+
+/**
+ * Keep WASM thread usage conservative on mobile and low-memory (<= 8 GB)
+ * devices; spawning the maximum thread pool can freeze the UI and stutter
+ * playback on phones.
+ */
+function configureWasmThreads(): void {
+  try {
+    const nav = self as unknown as {
+      hardwareConcurrency?: number;
+      deviceMemory?: number;
+      userAgent?: string;
+    };
+    const cores = Number.isFinite(nav.hardwareConcurrency)
+      ? Number(nav.hardwareConcurrency)
+      : 4;
+    const memory = Number.isFinite(nav.deviceMemory)
+      ? Number(nav.deviceMemory)
+      : undefined;
+    const ua = String(nav.userAgent ?? "");
+    const mobile = /Android|iPhone|iPad|iPod|Mobile/i.test(ua);
+    const lowMemory =
+      (memory !== undefined && memory <= 8) ||
+      mobile ||
+      cores <= 4;
+    const threads = lowMemory
+      ? 1
+      : Math.min(Math.max(cores - 1, 1), 4);
+    const wasm = (
+      env as unknown as {
+        backends?: { onnx?: { wasm?: { numThreads?: number } } };
+      }
+    )?.backends?.onnx?.wasm;
+    if (wasm) wasm.numThreads = threads;
+  } catch {
+    // Thread tuning is an optimization; defaults remain safe.
+  }
+}
 
 /** espeak-ng languages for Kokoro voices that ship an espeak fallback. */
 const ESPEAK_LANG_BY_LETTER: Record<string, string> = {
@@ -150,6 +192,7 @@ function progressCallback(item: {
 }
 
 async function loadModel(modelId: string, dtype: "q8" | "fp32"): Promise<void> {
+  configureWasmThreads();
   activeDevice = await detectDevice();
   try {
     tts = await KokoroTTS.from_pretrained(modelId, {
@@ -303,7 +346,11 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
     });
     return;
   }
-  const text = String(message.text ?? "").trim();
+  if (cancelledRequests.has(message.requestId)) {
+    cancelledRequests.delete(message.requestId);
+    return;
+  }
+  const text = stripMarkdownForSpeech(String(message.text ?? "")) || String(message.text ?? "").trim();
   if (!text) {
     scope.postMessage({
       type: "error",
@@ -323,9 +370,11 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
     }
     try {
       const result = await synthesize(text, message.voice, speed);
+      if (cancelledRequests.delete(message.requestId)) return;
       cachePrepared(key, result);
       scope.postMessage({ type: "prepared", requestId: message.requestId });
     } catch {
+      cancelledRequests.delete(message.requestId);
       // Pre-buffering is best-effort; the client synthesizes on demand.
       scope.postMessage({ type: "prepared", requestId: message.requestId });
     }
@@ -334,6 +383,7 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
 
   const cached = prepared.get(key);
   if (cached) {
+    if (cancelledRequests.delete(message.requestId)) return;
     scope.postMessage(
       {
         type: "result",
@@ -349,6 +399,7 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
 
   try {
     const result = await synthesize(text, message.voice, speed);
+    if (cancelledRequests.delete(message.requestId)) return;
     cachePrepared(key, result);
     scope.postMessage(
       {
@@ -361,6 +412,7 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
       [result.audio.buffer],
     );
   } catch (cause) {
+    cancelledRequests.delete(message.requestId);
     if (cause instanceof UnsupportedLanguageError) {
       scope.postMessage({
         type: "error",
@@ -394,8 +446,13 @@ scope.addEventListener("message", (event) => {
           await handleSynthesis(message);
           break;
         case "cancel":
-          // Inference cannot be aborted mid-flight; stale results are ignored
-          // by the client via request ids.
+          // Inference cannot be aborted mid-flight; mark the request stale so
+          // its result is skipped and never enters the prepared cache.
+          cancelledRequests.add(message.requestId);
+          if (cancelledRequests.size > 256) {
+            const oldest = cancelledRequests.values().next();
+            if (!oldest.done) cancelledRequests.delete(oldest.value);
+          }
           break;
       }
     } catch (cause) {

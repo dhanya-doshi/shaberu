@@ -5,6 +5,7 @@ import {
   useCallback,
   useContext,
   useEffect,
+  useMemo,
   useRef,
   useState,
   type ReactNode,
@@ -16,34 +17,29 @@ import {
   updateProgress,
 } from "@/lib/api";
 import {
-  getLocalTtsStatus,
-  prepareSentence,
-  resolveSentenceEngine,
   synthesizeForPlayback,
-  synthesizeKokoro,
   type LocalDeviceSpeech,
-  type LocalKokoroSpeech,
+  cancelPendingSynthesis,
 } from "@/lib/local-tts";
 import {
   cancelWebSpeech,
   createWebSpeechUtterance,
   pauseWebSpeech,
   resumeWebSpeech,
+  startWebSpeechWatchdog,
 } from "@/lib/web-speech";
-import {
-  DEFAULT_SHABERU_VOICE_ID,
-  findVoice,
-  isKnownVoice,
-} from "@/lib/voices";
+import { DEFAULT_SHABERU_VOICE_ID, isKnownVoice } from "@/lib/voices";
 import { applyAutoSkip, readAutoSkipOverrides } from "@/lib/annotations";
 import {
   applyPlaybackSpeed,
   buildPlaybackQueue,
   enforcePlaybackSpeed,
   formatPlaybackPosition,
+  nextReadableSentenceIndex,
   PLAYBACK_VOICE_STORAGE_KEY,
   readResumePosition,
   readStoredPlaybackSpeed,
+  resolveNaturalEndAdvance,
   storePlaybackSpeed,
   writeResumePosition,
   type PlaybackPageSentences,
@@ -61,6 +57,7 @@ import type { WordBoundary } from "@/lib/types";
 import {
   USAGE_HEARTBEAT_INTERVAL_MS,
   USAGE_HEARTBEAT_SECONDS,
+  appendLocalUsageSession,
   classifyUsageMode,
   estimateUsageWords,
 } from "@/lib/usage-analytics";
@@ -71,12 +68,17 @@ import {
   splitWordTokens,
 } from "@/lib/words";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
+import { stripMarkdownForSpeech } from "@/lib/formatting";
+import { clearActiveWord, publishActiveWord } from "@/lib/word-highlight";
 
 /** Default narrator: the highest-graded American English Kokoro-82M voice. */
 export const DEFAULT_VOICE_ID = DEFAULT_SHABERU_VOICE_ID;
 
-/** Sentences synthesised ahead of the one currently playing. */
-export const LOOKAHEAD_SENTENCES = 3;
+/** Sentences pre-buffered ahead of the one currently playing (single next). */
+export const LOOKAHEAD_SENTENCES = 1;
+
+/** Minimum spacing between localStorage/API progress writes. */
+const POSITION_WRITE_INTERVAL_MS = 1500;
 
 /** A sentence prepared for playback: Kokoro audio or device speech. */
 type PrimedSentence =
@@ -173,8 +175,6 @@ export interface PlaybackApi {
   clearQueue: () => void;
   playQueueEntry: (entryId: string) => Promise<void>;
   label: string | null;
-  /** 0-based word index inside the active spoken sentence (-1 when idle). */
-  activeWordIndex: number;
   /** Active sleep-timer preset (or ``"off"``). */
   sleepTimerOption: SleepTimerOptionId;
   /** Remaining milliseconds for minute presets (null for off/end-of-page). */
@@ -215,10 +215,6 @@ export function usePlayback(): PlaybackApi {
 export const usePlayer = usePlayback;
 export const PlayerProvider = PlaybackProvider;
 
-function clamp(value: number, minimum: number, maximum: number): number {
-  return Math.min(Math.max(value, minimum), maximum);
-}
-
 function safeLocalStorage(): Storage | null {
   if (typeof window === "undefined") return null;
   try {
@@ -239,17 +235,20 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const activeUrlRef = useRef<string | null>(null);
   const spareUrlRef = useRef<string | null>(null);
   const activePrimedIndexRef = useRef(-1);
-  const speedRef = useRef(1);
+  const playbackSpeedRef = useRef(1);
   const voiceRef = useRef(DEFAULT_VOICE_ID);
-  const playingRef = useRef(false);
+  const isPlayingRef = useRef(false);
+  /** True only when the listener explicitly paused (vs. a sentence ending). */
+  const userPausedRef = useRef(false);
+  /** True after the last queue sentence finished naturally. */
+  const completedRef = useRef(false);
   const labelPrefixRef = useRef<string | null>(null);
   const queueRef = useRef<Queue | null>(null);
   const queueModeRef = useRef(false);
   const sentencesRef = useRef<string[]>([]);
   const indexRef = useRef(0);
-  const sessionRef = useRef(0);
+  const playbackTokenRef = useRef(0);
   const pendingResolveRef = useRef<(() => void) | null>(null);
-  const synthesisCacheRef = useRef(new Map<string, Promise<LocalKokoroSpeech>>());
   const primedRef = useRef<PrimedSentence | null>(null);
   const activeSpeechRef = useRef<ActiveSpeech | null>(null);
   const speechEndResolveRef = useRef<(() => void) | null>(null);
@@ -257,9 +256,15 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const speechWordTimerRef = useRef<number | null>(null);
   const activeDocumentRef = useRef<PlaybackDocument | null>(null);
   const positionRef = useRef({ page: 1, sentence: 0 });
-  const lastSyncRef = useRef<{ page: number; sentence: number; at: number } | null>(
-    null,
-  );
+  const currentPageRef = useRef(1);
+  const currentSentenceIndexRef = useRef(0);
+  const pendingPositionRef = useRef<{
+    documentId: string;
+    page: number;
+    sentence: number;
+  } | null>(null);
+  const positionWriteTimerRef = useRef<number | null>(null);
+  const lastPositionWriteRef = useRef(0);
   const audioBoundariesRef = useRef(new WeakMap<HTMLAudioElement, WordBoundary[]>());
   const audioSentenceRef = useRef(new WeakMap<HTMLAudioElement, string>());
   const activeWordIndexRef = useRef(-1);
@@ -287,7 +292,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   );
   const [hasQueue, setHasQueue] = useState(false);
   const [label, setLabel] = useState<string | null>(null);
-  const [activeWordIndex, setActiveWordIndexState] = useState(-1);
   const [sleepTimerOption, setSleepTimerOption] =
     useState<SleepTimerOptionId>("off");
   const [sleepTimerEndsAt, setSleepTimerEndsAt] = useState<number | null>(null);
@@ -309,7 +313,35 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     [],
   );
 
-  /** Write the position locally on every change; sync remotely when it moves. */
+  /**
+   * Persist pending progress (localStorage + API) immediately. Callers other
+   * than the throttle scheduler use this on hide/stop/unmount.
+   */
+  const flushPositionNow = useCallback(() => {
+    const pending = pendingPositionRef.current;
+    if (positionWriteTimerRef.current !== null) {
+      window.clearTimeout(positionWriteTimerRef.current);
+      positionWriteTimerRef.current = null;
+    }
+    if (!pending) return;
+    pendingPositionRef.current = null;
+    lastPositionWriteRef.current = Date.now();
+    writeResumePosition(pending.documentId, {
+      page: pending.page,
+      sentence: pending.sentence,
+    });
+    void updateProgress(
+      pending.documentId,
+      pending.page,
+      0,
+      pending.sentence,
+    ).catch(() => undefined);
+  }, []);
+
+  /**
+   * Queue a position write for the filter. Both localStorage and the API are
+   * written at most once per 1500 ms (never per word tick / sentence tick).
+   */
   const syncPosition = useCallback(
     (
       documentId: string,
@@ -319,26 +351,29 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     ) => {
       const nextPage = Math.max(Math.trunc(page) || 1, 1);
       const nextSentence = Math.max(Math.trunc(sentence) || 0, 0);
-      writeResumePosition(documentId, {
+      pendingPositionRef.current = {
+        documentId,
         page: nextPage,
         sentence: nextSentence,
-      });
-
+      };
       const now = Date.now();
-      const last = lastSyncRef.current;
-      const shouldSync =
-        options?.immediate ||
-        !last ||
-        last.page !== nextPage ||
-        Math.abs(last.sentence - nextSentence) >= 5 ||
-        now - last.at >= 10_000;
-      if (!shouldSync) return;
-      lastSyncRef.current = { page: nextPage, sentence: nextSentence, at: now };
-      void updateProgress(documentId, nextPage, 0, nextSentence).catch(
-        () => undefined,
-      );
+      const elapsed = now - lastPositionWriteRef.current;
+      if (elapsed >= POSITION_WRITE_INTERVAL_MS) {
+        flushPositionNow();
+        return;
+      }
+      if (positionWriteTimerRef.current === null) {
+        const delay =
+          options?.immediate === true
+            ? POSITION_WRITE_INTERVAL_MS - elapsed
+            : POSITION_WRITE_INTERVAL_MS - elapsed;
+        positionWriteTimerRef.current = window.setTimeout(() => {
+          positionWriteTimerRef.current = null;
+          flushPositionNow();
+        }, Math.max(delay, 0));
+      }
     },
-    [],
+    [flushPositionNow],
   );
 
   const remember = useCallback(
@@ -381,15 +416,21 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     const next = findActiveWordIndex(boundaries, audio.currentTime * 1000);
     if (next !== activeWordIndexRef.current) {
       activeWordIndexRef.current = next;
-      setActiveWordIndexState(next);
+      if (next >= 0) {
+        publishActiveWord({
+          page: currentPageRef.current,
+          sentence: currentSentenceIndexRef.current,
+          wordIndex: next,
+        });
+      } else {
+        clearActiveWord();
+      }
     }
   }, [boundariesForAudio]);
 
   const resetActiveWord = useCallback(() => {
-    if (activeWordIndexRef.current !== -1) {
-      activeWordIndexRef.current = -1;
-      setActiveWordIndexState(-1);
-    }
+    activeWordIndexRef.current = -1;
+    clearActiveWord();
   }, []);
 
   const stopSpeechWordTimer = useCallback(() => {
@@ -403,6 +444,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const cancelSpeech = useCallback(() => {
     stopSpeechWordTimer();
     activeSpeechRef.current = null;
+    clearActiveWord();
     cancelWebSpeech();
   }, [stopSpeechWordTimer]);
 
@@ -438,7 +480,15 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         );
         if (next !== activeWordIndexRef.current) {
           activeWordIndexRef.current = next;
-          setActiveWordIndexState(next);
+          if (next >= 0) {
+            publishActiveWord({
+              page: currentPageRef.current,
+              sentence: currentSentenceIndexRef.current,
+              wordIndex: next,
+            });
+          } else {
+            clearActiveWord();
+          }
         }
       }, 200);
     },
@@ -448,13 +498,16 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const applyPosition = useCallback(
     (index: number, item: PlaybackQueueItem) => {
       indexRef.current = index;
+      currentPageRef.current = item.page;
+      currentSentenceIndexRef.current = item.sentence;
+      positionRef.current = { page: item.page, sentence: item.sentence };
       setSentenceIndex(index);
       // The queue is flat across pages, so crossing a page boundary updates
       // currentPage to N+1 and resets currentSentenceIndex to 0 automatically.
       setCurrentPage(item.page);
       setCurrentSentenceIndex(item.sentence);
       activeWordIndexRef.current = -1;
-      setActiveWordIndexState(-1);
+      clearActiveWord();
       if (labelPrefixRef.current) {
         setLabel(
           `${labelPrefixRef.current} — ${formatPlaybackPosition(
@@ -481,52 +534,12 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
-  /**
-   * Kokoro-only synthesis used to warm the prefetch cache. Device-engine
-   * sentences and "engine still downloading" are skipped here; playback
-   * handles them through ``synthesizeForPlayback`` at prime time.
-   */
-  const synthSentence = useCallback(
-    (text: string, voice: string): Promise<LocalKokoroSpeech> => {
-      const store = synthesisCacheRef.current;
-      const key = `${voice}\u0000${text}`;
-      const existing = store.get(key);
-      if (existing) return existing;
-
-      const promise = synthesizeKokoro(text, voice);
-      store.set(key, promise);
-      promise.catch(() => {
-        if (store.get(key) === promise) store.delete(key);
-      });
-
-      if (store.size > 300) {
-        const oldest = store.keys().next();
-        if (!oldest.done) store.delete(oldest.value);
-      }
-      return promise;
-    },
-    [],
-  );
-
-  const prefetchFrom = useCallback(
-    (sentences: string[], voices: string[], start: number) => {
-      // Prefetching only helps once the Kokoro engine is ready; device
-      // sentences are narrated instantly and need no lookahead.
-      if (getLocalTtsStatus().state !== "ready") return;
-      const end = Math.min(start + LOOKAHEAD_SENTENCES, sentences.length);
-      for (let cursor = start; cursor < end; cursor += 1) {
-        const voice = findVoice(voices[cursor]);
-        if (!voice || resolveSentenceEngine(voice) !== "kokoro") continue;
-        void synthSentence(sentences[cursor], voices[cursor]).catch(
-          () => undefined,
-        );
-      }
-    },
-    [synthSentence],
-  );
-
   const waitForEnd = useCallback((audio: HTMLAudioElement): Promise<void> => {
     return new Promise<void>((resolve) => {
+      if (audio.ended) {
+        resolve();
+        return;
+      }
       let settled = false;
       const finish = () => {
         if (settled) return;
@@ -571,39 +584,72 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     speechArmResolveRef.current?.();
     speechArmResolveRef.current = null;
     cancelSpeech();
+    // Drop queued/in-flight synthesis so stale sentences never play after
+    // skip/seek/new-track.
+    cancelPendingSynthesis();
   }, [cancelSpeech]);
 
   const attachGuards = useCallback((audio: HTMLAudioElement) => {
     // A new src, loadedmetadata, canplay, or play can each reset playbackRate
     // to 1.0x. Re-assert the user's speed on every one of those events.
     const enforce = () => {
-      enforcePlaybackSpeed(audio, speedRef.current);
+      enforcePlaybackSpeed(audio, playbackSpeedRef.current);
     };
     for (const eventName of ["loadedmetadata", "canplay", "play", "ratechange"]) {
       audio.addEventListener(eventName, enforce);
     }
 
     audio.addEventListener("play", () => {
-      playingRef.current = true;
+      if (audio !== audioRef.current) return;
+      isPlayingRef.current = true;
+      userPausedRef.current = false;
+      completedRef.current = false;
       setPlaying(true);
     });
     audio.addEventListener("pause", () => {
-      playingRef.current = false;
+      if (audio !== audioRef.current) return;
+      // In queue mode only an explicit/manual pause (or engine sleep timer)
+      // updates the state; natural sentence completion is owned by runQueue.
+      if (queueModeRef.current && !userPausedRef.current) return;
+      if (audio.ended) return;
+      isPlayingRef.current = false;
       setPlaying(false);
     });
     audio.addEventListener("ended", () => {
-      playingRef.current = false;
-      setPlaying(false);
-      if (!queueModeRef.current && audio === audioRef.current) {
-        // A downloaded chapter keeps its last sentence as the resume point.
-        remember(positionRef.current.page, positionRef.current.sentence, {
-          immediate: true,
-        });
+      if (audio !== audioRef.current) return;
+      if (queueModeRef.current) {
+        // runQueue owns sentence transitions and keeps ``playing`` stable
+        // across the gap until the next sentence starts.
+        return;
       }
+      isPlayingRef.current = false;
+      setPlaying(false);
+      clearActiveWord();
+      // A downloaded chapter keeps its last sentence as the resume point.
+      remember(positionRef.current.page, positionRef.current.sentence, {
+        immediate: true,
+      });
     });
     audio.addEventListener("timeupdate", () => {
-      if (audio === audioRef.current) updateActiveWord();
-      if (queueModeRef.current || audio !== audioRef.current) return;
+      if (audio !== audioRef.current) return;
+      updateActiveWord();
+      if (queueModeRef.current) {
+        if (
+          "mediaSession" in navigator &&
+          typeof navigator.mediaSession.setPositionState === "function"
+        ) {
+          try {
+            navigator.mediaSession.setPositionState({
+              duration: audio.duration,
+              position: Math.min(audio.currentTime, audio.duration),
+              playbackRate: audio.playbackRate,
+            });
+          } catch {
+            // Some browsers reject position updates before metadata is ready.
+          }
+        }
+        return;
+      }
       const sentences = sentencesRef.current;
       if (sentences.length && Number.isFinite(audio.duration) && audio.duration > 0) {
         const total = sentences.reduce(
@@ -621,6 +667,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         }
         if (index !== indexRef.current) {
           indexRef.current = index;
+          currentSentenceIndexRef.current = index;
+          positionRef.current = { ...positionRef.current, sentence: index };
           setSentenceIndex(index);
           setCurrentSentenceIndex(index);
           remember(positionRef.current.page, index);
@@ -648,7 +696,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     const audio = new Audio();
     audio.preload = "auto";
     attachGuards(audio);
-    applyPlaybackSpeed(audio, speedRef.current);
+    applyPlaybackSpeed(audio, playbackSpeedRef.current);
     return audio;
   }, [attachGuards]);
 
@@ -680,9 +728,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       const speech = await synthesizeForPlayback(
         item.text,
         voice,
-        speedRef.current,
+        playbackSpeedRef.current,
       );
-      if (token !== sessionRef.current) return null;
+      if (token !== playbackTokenRef.current) return null;
 
       if (speech.kind === "device") {
         return { kind: "device", speech };
@@ -694,12 +742,13 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       if (isActive) activeUrlRef.current = url;
       else spareUrlRef.current = url;
 
+      const spoken = stripMarkdownForSpeech(item.text) || item.text;
       const boundaries = normalizeWordBoundaries(
-        item.text,
+        spoken,
         speech.wordBoundaries,
         speech.durationMs,
       );
-      audioSentenceRef.current.set(audio, item.text);
+      audioSentenceRef.current.set(audio, spoken);
       audioBoundariesRef.current.set(audio, boundaries);
 
       audio.src = url;
@@ -711,8 +760,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       }
       // Re-assert the user's speed on every sentence so playback stays at the
       // chosen rate across sentence transitions.
-      applyPlaybackSpeed(audio, speedRef.current);
-      if (previous) URL.revokeObjectURL(previous);
+      applyPlaybackSpeed(audio, playbackSpeedRef.current);
+      if (previous && previous !== url) URL.revokeObjectURL(previous);
       return { kind: "audio", boundaries };
     },
     [],
@@ -788,6 +837,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       audio.volume = Math.max(0, Math.min(1, initial * (1 - progress)));
       if (progress >= 1) {
         window.clearInterval(timer);
+        userPausedRef.current = true;
+        isPlayingRef.current = false;
+        setPlaying(false);
         audio.pause();
         audio.volume = initial > 0 ? initial : 1;
       }
@@ -805,7 +857,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       if (active.pausedAt === null) active.pausedAt = Date.now();
       stopSpeechWordTimer();
       pauseWebSpeech();
-      playingRef.current = false;
+      userPausedRef.current = true;
+      isPlayingRef.current = false;
       setPlaying(false);
     }
   }, [clearSleepTimerState, fadeOutAndPause, stopSpeechWordTimer]);
@@ -864,7 +917,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   /**
    * Narrate one sentence with the native Web Speech engine. Resolves when the
-   * utterance ends, errors, or is cancelled/stale — playback never hangs.
+   * utterance ends, errors, stalls, or is cancelled/stale — playback never
+   * hangs and keeps ``playing`` stable across sentences.
    */
   const playSpeechSentence = useCallback(
     (
@@ -879,7 +933,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         }
         cancelWebSpeech();
         const utterance = createWebSpeechUtterance(
-          item.text,
+          stripMarkdownForSpeech(item.text) || item.text,
           { lang: speech.lang, voice: speech.voice },
           speech.rate,
         );
@@ -891,7 +945,20 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           pausedAt: null,
         };
         activeSpeechRef.current = active;
-        const settle = () => {
+        let settled = false;
+        let started = false;
+        let fallbackTimer: number | null = null;
+        let stopWatchdog: (() => void) | null = null;
+
+        function settle(): void {
+          if (settled) return;
+          settled = true;
+          if (fallbackTimer !== null) {
+            window.clearTimeout(fallbackTimer);
+            fallbackTimer = null;
+          }
+          stopWatchdog?.();
+          stopWatchdog = null;
           stopSpeechWordTimer();
           if (activeSpeechRef.current === active) {
             activeSpeechRef.current = null;
@@ -899,23 +966,54 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           if (speechEndResolveRef.current === settle) {
             speechEndResolveRef.current = null;
           }
-          playingRef.current = false;
-          setPlaying(false);
+          clearActiveWord();
           resolve();
-        };
-        speechEndResolveRef.current = settle;
-        utterance.onstart = () => {
-          if (token !== sessionRef.current) {
+        }
+
+        function markStarted(): void {
+          if (settled || started) return;
+          if (token !== playbackTokenRef.current) {
             settle();
             return;
           }
-          playingRef.current = true;
+          started = true;
+          isPlayingRef.current = true;
+          userPausedRef.current = false;
           setPlaying(true);
           startSpeechWordTimer();
+        }
+
+        speechEndResolveRef.current = settle;
+        utterance.onstart = () => {
+          if (active.pausedAt === null) markStarted();
         };
         utterance.onend = settle;
         utterance.onerror = settle;
-        window.speechSynthesis.speak(utterance);
+
+        stopWatchdog = startWebSpeechWatchdog({
+          isPaused: () => active.pausedAt !== null || userPausedRef.current,
+          hasStarted: () => started,
+          isSettled: () => settled,
+          onStalled: () => settle(),
+          intervalMs: 500,
+          keepAliveMs: 9000,
+          stallTicks: 6,
+        });
+
+        try {
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          settle();
+          return;
+        }
+        // Some mobile engines omit ``onstart``; start the cursor shortly
+        // after queuing unless the utterance already settled.
+        fallbackTimer = window.setTimeout(() => {
+          fallbackTimer = null;
+          if (!settled && !started && active.pausedAt === null) {
+            markStarted();
+          }
+        }, 350);
       });
     },
     [startSpeechWordTimer, stopSpeechWordTimer],
@@ -934,20 +1032,61 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       let spare = getSpare();
       let shouldAutoplay = autoplay;
       queueModeRef.current = true;
+      completedRef.current = false;
       activePrimedIndexRef.current = -1;
       primedRef.current = null;
       setHasQueue(true);
       setLoading(true);
-      prefetchFrom(
-        items.map((item) => item.text),
-        voices,
-        startIndex,
-      );
+
+      const primeNext = (from: number): Promise<PrimedSentence | null> | null => {
+        const nextIndex = nextReadableSentenceIndex(items, from, 1);
+        if (nextIndex < 0) return null;
+        // Pre-buffer only the single next sentence while this one plays.
+        return primeAudio(
+          spare,
+          items[nextIndex],
+          voices[nextIndex],
+          token,
+        ).catch(() => null);
+      };
+
+      const applyPrebuffered = (
+        nextIndex: number,
+        prebuffered: PrimedSentence | null,
+      ) => {
+        if (prebuffered !== null && prebuffered.kind === "audio") {
+          // Promote the pre-buffered element: the next sentence starts with
+          // the same speed and no synthesis gap.
+          audioRef.current = spare;
+          spareRef.current = active;
+          const url = spareUrlRef.current;
+          spareUrlRef.current = activeUrlRef.current;
+          activeUrlRef.current = url;
+          active = audioRef.current;
+          spare = spareRef.current;
+          activePrimedIndexRef.current = nextIndex;
+          primedRef.current = prebuffered;
+          return;
+        }
+        if (prebuffered !== null) {
+          activePrimedIndexRef.current = nextIndex;
+          primedRef.current = prebuffered;
+          return;
+        }
+        // Pre-buffering failed: re-prime the active element on the next loop.
+        activePrimedIndexRef.current = -1;
+        primedRef.current = null;
+      };
 
       let cursor = startIndex;
       try {
-        while (cursor < items.length) {
-          if (token !== sessionRef.current) return;
+        while (cursor >= 0 && cursor < items.length) {
+          if (token !== playbackTokenRef.current) return;
+          const readableCursor = nextReadableSentenceIndex(items, cursor, 1, {
+            includeCurrent: true,
+          });
+          if (readableCursor < 0) break;
+          cursor = readableCursor;
           const item = items[cursor];
 
           if (
@@ -983,18 +1122,29 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
             if (!shouldAutoplay) {
               // Stay paused on this exact sentence; pressing Play arms it and
               // the queue loop continues so later sentences still auto-advance.
+              userPausedRef.current = true;
               await waitForSpeechArm();
-              if (token !== sessionRef.current) return;
+              if (token !== playbackTokenRef.current) return;
+              userPausedRef.current = false;
             }
             shouldAutoplay = true;
+            const prebufferPromise = primeNext(cursor);
             await playSpeechSentence(item, primed.speech, token);
-            if (token !== sessionRef.current) return;
-            prefetchFrom(
-              items.map((entry) => entry.text),
-              voices,
-              cursor + 1,
+            if (token !== playbackTokenRef.current) return;
+            const nextIndex = resolveNaturalEndAdvance(
+              items,
+              cursor,
+              token,
+              playbackTokenRef.current,
             );
-            cursor = cursor + 1;
+            if (nextIndex === null) break;
+            const prebuffered =
+              prebufferPromise === null
+                ? null
+                : await prebufferPromise;
+            if (token !== playbackTokenRef.current) return;
+            applyPrebuffered(nextIndex, prebuffered);
+            cursor = nextIndex;
             continue;
           }
 
@@ -1008,85 +1158,66 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
             await seekAudioToWord(
               active,
               boundaries,
-              item.text,
+              stripMarkdownForSpeech(item.text) || item.text,
               startWordIndex,
             );
-            if (token !== sessionRef.current) return;
+            if (token !== playbackTokenRef.current) return;
           }
 
-          applyPlaybackSpeed(active, speedRef.current);
+          applyPlaybackSpeed(active, playbackSpeedRef.current);
           setLoading(false);
           if (!shouldAutoplay) {
             // Stay paused on this exact sentence; once Play is pressed the
             // queue loop continues so later sentences still auto-advance.
+            userPausedRef.current = true;
             await waitForPlay(active);
-            if (token !== sessionRef.current) return;
+            if (token !== playbackTokenRef.current) return;
             if (active.paused) return;
+            userPausedRef.current = false;
             // Resume auto-advancing for the rest of the queue so pressing Play
             // does not require a tap on every following sentence.
             shouldAutoplay = true;
           }
 
+          const prebufferPromise = primeNext(cursor);
+          const endPromise = waitForEnd(active);
           try {
             await active.play();
           } catch (error) {
-            if (token !== sessionRef.current) return;
+            if (token !== playbackTokenRef.current) return;
+            pendingResolveRef.current?.();
+            cancelPendingSynthesis();
+            isPlayingRef.current = false;
             setPlaying(false);
             throw error;
           }
 
-          prefetchFrom(
-            items.map((entry) => entry.text),
-            voices,
-            cursor + 1,
+          await endPromise;
+          if (token !== playbackTokenRef.current) return;
+
+          const nextIndex = resolveNaturalEndAdvance(
+            items,
+            cursor,
+            token,
+            playbackTokenRef.current,
           );
-
-          const nextIndex = cursor + 1;
-          const hasNext = nextIndex < items.length;
-          // Pre-buffer the next sentence inside the worker while this one
-          // plays, so the transition is gapless.
-          if (hasNext) {
-            prepareSentence(items[nextIndex].text, voices[nextIndex]);
-          }
-          const prebufferPromise = hasNext
-            ? primeAudio(spare, items[nextIndex], voices[nextIndex], token)
-            : null;
-
-          await waitForEnd(active);
-          if (token !== sessionRef.current) return;
+          if (nextIndex === null) break;
 
           const prebuffered =
-            prebufferPromise === null
-              ? null
-              : await prebufferPromise.catch(() => null);
-          if (!hasNext) break;
-
-          if (prebuffered !== null && prebuffered.kind === "audio") {
-            // Promote the pre-buffered element: the next sentence starts with
-            // the same speed and no synthesis gap.
-            audioRef.current = spare;
-            spareRef.current = active;
-            const url = spareUrlRef.current;
-            spareUrlRef.current = activeUrlRef.current;
-            activeUrlRef.current = url;
-            active = audioRef.current;
-            spare = spareRef.current;
-            activePrimedIndexRef.current = nextIndex;
-            primedRef.current = prebuffered;
-          } else {
-            // Pre-buffering failed, or the next sentence uses the device
-            // engine; re-prime the active element on the next iteration.
-            activePrimedIndexRef.current = -1;
-            primedRef.current = null;
-          }
+            prebufferPromise === null ? null : await prebufferPromise;
+          if (token !== playbackTokenRef.current) return;
+          applyPrebuffered(nextIndex, prebuffered);
           cursor = nextIndex;
         }
 
-        if (token === sessionRef.current) {
-          playingRef.current = false;
+        if (token === playbackTokenRef.current) {
+          completedRef.current = true;
+          userPausedRef.current = false;
+          isPlayingRef.current = false;
           setPlaying(false);
           setLoading(false);
           resetActiveWord();
+          cancelPendingSynthesis();
           clearSleepTimerState();
           remember(positionRef.current.page, positionRef.current.sentence, {
             immediate: true,
@@ -1101,7 +1232,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           }
         }
       } finally {
-        if (token === sessionRef.current) {
+        if (token === playbackTokenRef.current) {
           setLoading(false);
           queueModeRef.current = false;
         }
@@ -1113,7 +1244,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       getAudio,
       getSpare,
       playSpeechSentence,
-      prefetchFrom,
       primeAudio,
       remember,
       resetActiveWord,
@@ -1126,7 +1256,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const setRate = useCallback((value: number) => {
     const next = storePlaybackSpeed(value);
-    speedRef.current = next;
+    playbackSpeedRef.current = next;
     setRateState(next);
     if (audioRef.current) applyPlaybackSpeed(audioRef.current, next);
     if (spareRef.current) applyPlaybackSpeed(spareRef.current, next);
@@ -1156,8 +1286,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         (item) => track.resolveVoice?.(item.text) || baseVoice,
       );
 
-      sessionRef.current += 1;
-      const token = sessionRef.current;
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
       cancelPending();
 
       queueRef.current = { items, voices };
@@ -1190,7 +1320,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           items[0].sentence,
         )}`,
       );
-      lastSyncRef.current = null;
+      lastPositionWriteRef.current = 0;
       if (sleepTimerOptionRef.current === "end-of-page") {
         sleepTimerAnchorPageRef.current = items[0].page;
       }
@@ -1376,8 +1506,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       const sentences = flattenParagraphs(buildParagraphs(text));
       if (!sentences.length) return;
 
-      sessionRef.current += 1;
-      const token = sessionRef.current;
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
       cancelPending();
 
       const baseVoice = options?.voiceId ?? voiceRef.current;
@@ -1412,7 +1542,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const playBlob = useCallback(
     async (blob: Blob, options?: PlayBlobOptions) => {
-      sessionRef.current += 1;
+      playbackTokenRef.current += 1;
       cancelPending();
       queueRef.current = null;
       queueModeRef.current = false;
@@ -1425,7 +1555,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       const url = URL.createObjectURL(blob);
       activeUrlRef.current = url;
       audio.src = url;
-      applyPlaybackSpeed(audio, speedRef.current);
+      applyPlaybackSpeed(audio, playbackSpeedRef.current);
 
       const sentences = options?.sentences ?? [];
       sentencesRef.current = sentences;
@@ -1442,13 +1572,14 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       indexRef.current = startSentence;
       setSentenceIndex(sentences.length ? startSentence : -1);
       setLabel(options?.meta?.title ?? null);
-      activeWordIndexRef.current = -1;
-      setActiveWordIndexState(-1);
+      resetActiveWord();
+      completedRef.current = false;
+      userPausedRef.current = false;
       applyMediaSession(options?.meta);
 
       await audio.play();
     },
-    [applyMediaSession, cancelPending, getAudio],
+    [applyMediaSession, cancelPending, getAudio, resetActiveWord],
   );
 
   const playFromUrl = useCallback(
@@ -1485,43 +1616,65 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   );
 
   const pause = useCallback(() => {
+    userPausedRef.current = true;
+    isPlayingRef.current = false;
+    clearActiveWord();
     const activeSpeech = activeSpeechRef.current;
     if (activeSpeech) {
       // Pause the device narration mid-sentence (resumable position kept).
       if (activeSpeech.pausedAt === null) activeSpeech.pausedAt = Date.now();
       stopSpeechWordTimer();
       pauseWebSpeech();
-      playingRef.current = false;
       setPlaying(false);
-      remember(positionRef.current.page, positionRef.current.sentence, {
-        immediate: true,
-      });
+      remember(positionRef.current.page, positionRef.current.sentence);
+      flushPositionNow();
       return;
     }
     const audio = getAudio();
     if (audio.src && !audio.paused) audio.pause();
-    remember(positionRef.current.page, positionRef.current.sentence, {
-      immediate: true,
-    });
-  }, [getAudio, remember, stopSpeechWordTimer]);
+    else setPlaying(false);
+    remember(positionRef.current.page, positionRef.current.sentence);
+    flushPositionNow();
+  }, [flushPositionNow, getAudio, remember, stopSpeechWordTimer]);
 
   const resume = useCallback(() => {
+    // 0. Pressing Play after the queue finished naturally restarts cleanly
+    // from the first readable sentence instead of replaying the last one.
+    if (completedRef.current && queueRef.current) {
+      const queue = queueRef.current;
+      const startIndex = nextReadableSentenceIndex(
+        queue.items,
+        0,
+        1,
+        { includeCurrent: true },
+      );
+      if (startIndex < 0) return;
+      completedRef.current = false;
+      userPausedRef.current = false;
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
+      cancelPending();
+      void runQueue(queue.items, queue.voices, token, startIndex, true);
+      return;
+    }
     // 1. Resume a paused device-narrated utterance.
     const activeSpeech = activeSpeechRef.current;
     if (activeSpeech) {
+      userPausedRef.current = false;
       if (activeSpeech.pausedAt !== null) {
         activeSpeech.pausedMs += Date.now() - activeSpeech.pausedAt;
         activeSpeech.pausedAt = null;
         startSpeechWordTimer();
       }
       resumeWebSpeech();
-      playingRef.current = true;
+      isPlayingRef.current = true;
       setPlaying(true);
       return;
     }
     // 2. Arm a device sentence the queue is paused on.
     const arm = speechArmResolveRef.current;
     if (arm) {
+      userPausedRef.current = false;
       speechArmResolveRef.current = null;
       arm();
       return;
@@ -1529,12 +1682,19 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     // 3. Resume ordinary audio playback.
     const audio = getAudio();
     if (!audio.src) return;
+    userPausedRef.current = false;
     audio.volume = 1;
-    applyPlaybackSpeed(audio, speedRef.current);
+    applyPlaybackSpeed(audio, playbackSpeedRef.current);
     void audio.play().catch(() => {
+      isPlayingRef.current = false;
       setPlaying(false);
     });
-  }, [getAudio, startSpeechWordTimer]);
+  }, [
+    cancelPending,
+    getAudio,
+    runQueue,
+    startSpeechWordTimer,
+  ]);
 
   const toggle = useCallback(() => {
     if (activeSpeechRef.current) {
@@ -1544,6 +1704,11 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         window.speechSynthesis.paused;
       if (paused) resume();
       else pause();
+      return;
+    }
+    // Completed queue: Play restarts from the beginning.
+    if (completedRef.current && queueRef.current) {
+      resume();
       return;
     }
     // A device sentence the queue is waiting to arm: Play starts it.
@@ -1561,24 +1726,25 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     (delta: number) => {
       const queue = queueRef.current;
       if (!queue) return;
-      const target = clamp(
-        indexRef.current + delta,
-        0,
-        queue.items.length - 1,
+      const target = nextReadableSentenceIndex(
+        queue.items,
+        indexRef.current,
+        delta >= 0 ? 1 : -1,
       );
+      if (target < 0) return;
       if (target === indexRef.current && activePrimedIndexRef.current === target) {
         return;
       }
 
-      sessionRef.current += 1;
-      const token = sessionRef.current;
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
       cancelPending();
       void runQueue(
         queue.items,
         queue.voices,
         token,
         target,
-        playingRef.current,
+        isPlayingRef.current,
       );
     },
     [cancelPending, runQueue],
@@ -1608,39 +1774,40 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       }
 
       const step = seconds >= 0 ? 1 : -1;
-      const nextIndex = clamp(
-        indexRef.current + step,
-        0,
-        queue.items.length - 1,
+      const nextIndex = nextReadableSentenceIndex(
+        queue.items,
+        indexRef.current,
+        step,
       );
-      if (nextIndex === indexRef.current) {
+      if (nextIndex < 0) {
         if (Number.isFinite(duration)) {
           audio.currentTime = seconds >= 0 ? duration : 0;
         }
         return;
       }
 
-      sessionRef.current += 1;
-      const token = sessionRef.current;
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
       cancelPending();
       void runQueue(
         queue.items,
         queue.voices,
         token,
         nextIndex,
-        playingRef.current || seconds > 0,
+        isPlayingRef.current || seconds > 0,
       );
     },
     [cancelPending, getAudio, runQueue],
   );
 
   const stop = useCallback(() => {
-    sessionRef.current += 1;
+    playbackTokenRef.current += 1;
     cancelPending();
 
     const document = activeDocumentRef.current;
     if (document) {
-      syncPositionDocument(document.id);
+      remember(positionRef.current.page, positionRef.current.sentence);
+      flushPositionNow();
     }
     queueRef.current = null;
     queueModeRef.current = false;
@@ -1668,7 +1835,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     spareUrlRef.current = null;
     activePrimedIndexRef.current = -1;
 
-    playingRef.current = false;
+    isPlayingRef.current = false;
+    userPausedRef.current = false;
+    completedRef.current = false;
     setPlaying(false);
     setLoading(false);
     setSentenceIndex(-1);
@@ -1677,19 +1846,15 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     setCurrentSentenceIndex(0);
     setLabel(null);
     labelPrefixRef.current = null;
-    activeWordIndexRef.current = -1;
-    setActiveWordIndexState(-1);
+    resetActiveWord();
     clearSleepTimerState();
-
-    function syncPositionDocument(documentId: string) {
-      syncPosition(
-        documentId,
-        positionRef.current.page,
-        positionRef.current.sentence,
-        { immediate: true },
-      );
-    }
-  }, [cancelPending, clearSleepTimerState, syncPosition]);
+  }, [
+    cancelPending,
+    clearSleepTimerState,
+    flushPositionNow,
+    remember,
+    resetActiveWord,
+  ]);
 
   const reportPosition = useCallback(
     (documentId: string, page: number, sentence: number) => {
@@ -1720,7 +1885,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   // Load persisted speed/voice after hydration so SSR and client agree.
   useEffect(() => {
     const storedSpeed = readStoredPlaybackSpeed();
-    speedRef.current = storedSpeed;
+    playbackSpeedRef.current = storedSpeed;
     setRateState(storedSpeed);
     if (audioRef.current) applyPlaybackSpeed(audioRef.current, storedSpeed);
     if (spareRef.current) applyPlaybackSpeed(spareRef.current, storedSpeed);
@@ -1745,17 +1910,21 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         positionRef.current.sentence,
         { immediate: true },
       );
+      flushPositionNow();
     };
     const onVisibility = () => {
       if (document.visibilityState === "hidden") flush();
     };
     window.addEventListener("pagehide", flush);
+    window.addEventListener("beforeunload", flush);
     document.addEventListener("visibilitychange", onVisibility);
     return () => {
       window.removeEventListener("pagehide", flush);
+      window.removeEventListener("beforeunload", flush);
       document.removeEventListener("visibilitychange", onVisibility);
+      flushPositionNow();
     };
-  }, [syncPosition]);
+  }, [flushPositionNow, syncPosition]);
 
   useEffect(() => {
     if (!("mediaSession" in navigator)) return;
@@ -1813,8 +1982,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       spareRef.current?.pause();
       stopSpeechWordTimer();
       cancelWebSpeech();
+      flushPositionNow();
     };
-  }, [stopSpeechWordTimer]);
+  }, [flushPositionNow, stopSpeechWordTimer]);
 
   // Emit an active/passive heartbeat every 15 seconds while audio is playing.
   // Background tabs and locked-phone playback remain playing, so they keep
@@ -1830,13 +2000,19 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
             ? document.hasFocus()
             : document.visibilityState === "visible",
       });
-      void recordUsageSession({
+      const session = {
         document_id: documentId,
         mode,
         seconds: USAGE_HEARTBEAT_SECONDS,
         words_processed: estimateUsageWords(USAGE_HEARTBEAT_SECONDS),
         recorded_at: new Date().toISOString(),
-      }).catch(() => undefined);
+      };
+      // Always mirror to the local event log so statistics still aggregate
+      // when the API/Supabase is unreachable.
+      appendLocalUsageSession(session, {
+        documentTitle: activeDocumentRef.current?.title,
+      });
+      void recordUsageSession(session).catch(() => undefined);
     };
     const timer = window.setInterval(
       sendHeartbeat,
@@ -1845,48 +2021,90 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     return () => window.clearInterval(timer);
   }, [activeDocument?.id, playing]);
 
-  const value: PlaybackApi = {
-    playing,
-    loading,
-    rate,
-    voiceId,
-    sentenceIndex,
-    sentenceCount,
-    currentPage,
-    currentSentenceIndex,
-    activeDocument,
-    hasQueue,
-    queue,
-    queueOpen,
-    activeQueueEntryId,
-    openQueue,
-    closeQueue,
-    addToQueue,
-    removeFromQueue,
-    moveQueueItem,
-    clearQueue,
-    playQueueEntry,
-    label,
-    activeWordIndex,
-    sleepTimerOption,
-    sleepTimerRemainingMs,
-    setSleepTimer,
-    clearSleepTimer: clearSleepTimerState,
-    setRate,
-    setVoiceId,
-    playTrack,
-    playText,
-    playBlob,
-    playFromUrl,
-    toggle,
-    pause,
-    resume,
-    nextSentence,
-    previousSentence,
-    skip,
-    stop,
-    reportPosition,
-  };
+  const value = useMemo<PlaybackApi>(
+    () => ({
+      playing,
+      loading,
+      rate,
+      voiceId,
+      sentenceIndex,
+      sentenceCount,
+      currentPage,
+      currentSentenceIndex,
+      activeDocument,
+      hasQueue,
+      queue,
+      queueOpen,
+      activeQueueEntryId,
+      openQueue,
+      closeQueue,
+      addToQueue,
+      removeFromQueue,
+      moveQueueItem,
+      clearQueue,
+      playQueueEntry,
+      label,
+      sleepTimerOption,
+      sleepTimerRemainingMs,
+      setSleepTimer,
+      clearSleepTimer: clearSleepTimerState,
+      setRate,
+      setVoiceId,
+      playTrack,
+      playText,
+      playBlob,
+      playFromUrl,
+      toggle,
+      pause,
+      resume,
+      nextSentence,
+      previousSentence,
+      skip,
+      stop,
+      reportPosition,
+    }),
+    [
+      playing,
+      loading,
+      rate,
+      voiceId,
+      sentenceIndex,
+      sentenceCount,
+      currentPage,
+      currentSentenceIndex,
+      activeDocument,
+      hasQueue,
+      queue,
+      queueOpen,
+      activeQueueEntryId,
+      openQueue,
+      closeQueue,
+      addToQueue,
+      removeFromQueue,
+      moveQueueItem,
+      clearQueue,
+      playQueueEntry,
+      label,
+      sleepTimerOption,
+      sleepTimerRemainingMs,
+      setSleepTimer,
+      clearSleepTimerState,
+      setRate,
+      setVoiceId,
+      playTrack,
+      playText,
+      playBlob,
+      playFromUrl,
+      toggle,
+      pause,
+      resume,
+      nextSentence,
+      previousSentence,
+      skip,
+      stop,
+      reportPosition,
+    ],
+  );
 
   return (
     <PlaybackContext.Provider value={value}>{children}</PlaybackContext.Provider>

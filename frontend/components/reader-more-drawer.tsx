@@ -14,9 +14,11 @@ import {
   HeadphonesIcon,
   HighlightIcon,
   ListIcon,
+  MicIcon,
   MoreIcon,
   PencilIcon,
   SearchIcon,
+  SparklesIcon,
   TrashIcon,
   XIcon,
 } from "@/components/icons";
@@ -76,6 +78,10 @@ interface ReaderMoreDrawerProps {
   onAutoSkipChange: (overrides: AutoSkipOverrides) => void;
   onAutoSkipReset?: () => void;
   onTitleChange: (title: string) => void;
+  onOpenToc?: () => void;
+  onOpenRecap?: () => void;
+  onOpenVoice?: () => void;
+  onOpenCompanion?: () => void;
 }
 
 function SectionHeading({
@@ -150,6 +156,10 @@ export function ReaderMoreDrawer({
   onAutoSkipChange,
   onAutoSkipReset,
   onTitleChange,
+  onOpenToc,
+  onOpenRecap,
+  onOpenVoice,
+  onOpenCompanion,
 }: ReaderMoreDrawerProps) {
   const router = useRouter();
   const player = usePlayback();
@@ -370,6 +380,67 @@ export function ReaderMoreDrawer({
             )}
             </section>
           </SearchPanelBoundary>
+
+          {/* Compact-header tools: secondary actions move here on mobile */}
+          {(onOpenToc || onOpenRecap || onOpenVoice || onOpenCompanion) && (
+            <section aria-label="Reader tools">
+              <SectionHeading title="Reader Tools" />
+              <div className="grid grid-cols-2 gap-2">
+                {onOpenToc && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenToc();
+                    }}
+                    className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-left text-xs font-medium text-white/75 transition hover:border-accent/60 hover:text-accent"
+                  >
+                    <ListIcon className="h-4 w-4 shrink-0 text-accent" />
+                    Table of Contents
+                  </button>
+                )}
+                {onOpenRecap && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenRecap();
+                    }}
+                    className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-left text-xs font-medium text-white/75 transition hover:border-accent/60 hover:text-accent"
+                  >
+                    <HeadphonesIcon className="h-4 w-4 shrink-0 text-accent" />
+                    Recap
+                  </button>
+                )}
+                {onOpenVoice && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenVoice();
+                    }}
+                    className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-left text-xs font-medium text-white/75 transition hover:border-accent/60 hover:text-accent"
+                  >
+                    <MicIcon className="h-4 w-4 shrink-0 text-accent" />
+                    Voice Studio
+                  </button>
+                )}
+                {onOpenCompanion && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClose();
+                      onOpenCompanion();
+                    }}
+                    className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-left text-xs font-medium text-white/75 transition hover:border-accent/60 hover:text-accent"
+                  >
+                    <SparklesIcon className="h-4 w-4 shrink-0 text-accent" />
+                    AI Companion
+                  </button>
+                )}
+              </div>
+            </section>
+          )}
 
           {/* Playback queue */}
           <section aria-label="Playback Queue">

@@ -152,7 +152,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
   };
 
   return (
-    <article className="group relative flex h-full flex-col justify-between rounded-2xl border border-line p-5 transition hover:border-accent/60 hover:bg-white/[0.02]">
+    <article className="group relative flex h-full min-w-0 flex-col justify-between overflow-visible rounded-2xl border border-line p-4 transition hover:border-accent/60 hover:bg-white/[0.02] sm:p-5">
       <Link
         href={readHref}
         className="absolute inset-0 z-0 rounded-2xl"
@@ -160,7 +160,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
       />
 
       <div className="pointer-events-none relative z-10">
-        <div className="flex items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-white/40">
+        <div className="flex min-w-0 flex-wrap items-center gap-2 text-[10px] uppercase tracking-[0.18em] text-white/40">
           <span className="rounded-full border border-line px-2 py-0.5 text-accent">
             {sourceLabel(document.source_type)}
           </span>
@@ -181,7 +181,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
         <div className="flex items-center gap-1">
           <button
             type="button"
-            className={`pointer-events-auto flex h-8 w-8 items-center justify-center rounded-lg transition hover:bg-white/10 hover:text-white ${
+            className={`pointer-events-auto flex h-11 w-11 items-center justify-center rounded-lg transition hover:bg-white/10 hover:text-white sm:h-8 sm:w-8 ${
               queued ? "text-accent" : "text-white/45"
             }`}
             aria-label={
@@ -204,7 +204,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
               type="button"
               aria-label={`Actions for ${document.title}`}
               aria-expanded={menuOpen}
-              className="flex h-8 w-8 items-center justify-center rounded-lg text-lg leading-none text-white/45 transition hover:bg-white/10 hover:text-white"
+              className="flex h-11 w-11 items-center justify-center rounded-lg text-lg leading-none text-white/45 transition hover:bg-white/10 hover:text-white sm:h-8 sm:w-8"
               onClick={() => setMenuOpen((open) => !open)}
             >
               ⋮
@@ -213,7 +213,7 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
               <div className="absolute bottom-9 right-0 w-44 overflow-hidden rounded-xl border border-line bg-black py-1 text-xs shadow-xl">
                 <button
                   type="button"
-                  className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
+                  className="block min-h-11 w-full px-3 py-3 text-left text-white/75 transition hover:bg-white/5 hover:text-white sm:min-h-0 sm:py-2"
                   onClick={() => {
                     setMenuOpen(false);
                     addToQueue();
@@ -223,14 +223,14 @@ export function DocumentCard({ document, onRename, onDelete }: DocumentCardProps
                 </button>
                 <button
                   type="button"
-                  className="block w-full px-3 py-2 text-left text-white/75 transition hover:bg-white/5 hover:text-white"
+                  className="block min-h-11 w-full px-3 py-3 text-left text-white/75 transition hover:bg-white/5 hover:text-white sm:min-h-0 sm:py-2"
                   onClick={openRename}
                 >
                   Rename
                 </button>
                 <button
                   type="button"
-                  className="block w-full px-3 py-2 text-left text-red-300 transition hover:bg-red-400/10"
+                  className="block min-h-11 w-full px-3 py-3 text-left text-red-300 transition hover:bg-red-400/10 sm:min-h-0 sm:py-2"
                   onClick={openDelete}
                 >
                   Delete

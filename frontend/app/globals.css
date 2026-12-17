@@ -30,6 +30,8 @@ html[data-theme="warm"] {
 
 html,
 body {
+  max-width: 100%;
+  overflow-x: clip;
   background-color: rgb(var(--shaberu-bg-rgb));
   color: rgb(var(--shaberu-ink-rgb));
   transition: background-color 180ms ease, color 180ms ease;
@@ -69,6 +71,11 @@ html[data-theme="warm"] .btn-primary {
 /* ---------------------------------------------------------------------
  * Reader Clean Text View typography and word-by-word cursor
  * ------------------------------------------------------------------- */
+.reader {
+  max-width: 100%;
+  overflow-x: clip;
+}
+
 .reader-paragraph {
   color: rgb(var(--shaberu-ink-rgb) / 0.86);
   transition: color 160ms ease;
@@ -170,6 +177,36 @@ html[data-theme="warm"] .btn-primary {
 
 .semantic-block-paragraph {
   margin: 0;
+}
+
+.semantic-list {
+  margin: 0.35rem 0;
+  padding-left: 1.5rem;
+}
+
+.semantic-ordered-list {
+  list-style-type: decimal;
+}
+
+.semantic-unordered-list {
+  list-style-type: disc;
+}
+
+.semantic-list li {
+  margin: 0.2rem 0;
+  padding-left: 0.15rem;
+}
+
+.semantic-block-blockquote {
+  margin: 0.5rem 0;
+  border-left: 3px solid rgb(var(--shaberu-accent-rgb) / 0.55);
+  padding: 0.15rem 0 0.15rem 0.9rem;
+  color: rgb(var(--shaberu-ink-rgb) / 0.78);
+  font-style: italic;
+}
+
+html[data-theme="warm"] .semantic-block-blockquote {
+  border-left-color: rgb(var(--shaberu-accent-rgb) / 0.5);
 }
 
 .semantic-block-header,

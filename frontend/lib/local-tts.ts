@@ -7,6 +7,7 @@ import {
 import {
   pickWebSpeechLocale,
 } from "./web-speech";
+import { stripMarkdownForSpeech } from "./formatting";
 import {
   estimateSentenceDurationMs,
   makeProportionalWordBoundaries,
@@ -65,7 +66,8 @@ export type LocalTtsErrorCode =
   | "unsupported-language"
   | "synthesis-failed"
   | "worker-error"
-  | "empty-chapter";
+  | "empty-chapter"
+  | "cancelled";
 
 export class LocalTtsError extends Error {
   code: LocalTtsErrorCode;
@@ -86,6 +88,8 @@ interface WorkerResult {
 interface PendingRequest {
   resolve: (result: WorkerResult | null) => void;
   reject: (error: LocalTtsError) => void;
+  /** ``prepare`` requests are fire-and-forget and must not reject loudly. */
+  prepare?: boolean;
 }
 
 let worker: Worker | null = null;
@@ -233,6 +237,10 @@ export function ensureLocalTts(): Promise<LocalTtsStatus> {
   return readyPromise;
 }
 
+function speechText(text: string): string {
+  return stripMarkdownForSpeech(text) || String(text ?? "");
+}
+
 function requestSynthesis(
   text: string,
   voiceId: string,
@@ -240,17 +248,40 @@ function requestSynthesis(
   const instance = ensureWorker();
   const requestId = nextRequestId++;
   return new Promise<WorkerResult>((resolve, reject) => {
-    pending.set(requestId, { resolve: resolve as PendingRequest["resolve"], reject });
+    pending.set(requestId, {
+      resolve: resolve as PendingRequest["resolve"],
+      reject,
+    });
     instance.postMessage({
       type: "synthesize",
       requestId,
-      text,
+      text: speechText(text),
       voice: voiceId,
       // Playback speed is applied to the audio element (pitch-preserving and
       // live-adjustable); Kokoro synthesizes at its native 1.0x.
       speed: 1,
     });
   });
+}
+
+/**
+ * Cancel in-flight and queued synthesis work (called on skip/seek/new track).
+ * ONNX inference cannot abort mid-call, so pending requests are rejected and
+ * the worker ignores stale results by request id.
+ */
+export function cancelPendingSynthesis(): void {
+  if (pending.size === 0) return;
+  const instance = worker;
+  const error = new LocalTtsError("cancelled", "Synthesis was cancelled.");
+  for (const [requestId, request] of [...pending.entries()]) {
+    pending.delete(requestId);
+    try {
+      instance?.postMessage({ type: "cancel", requestId });
+    } catch {
+      // Ignore worker post failures during teardown.
+    }
+    if (!request.prepare) request.reject(error);
+  }
 }
 
 /** Which engine should narrate a catalog voice right now. */
@@ -267,6 +298,7 @@ function deviceSpeech(
   preset: VoicePreset,
   speed: number,
 ): LocalDeviceSpeech {
+  const spoken = speechText(text);
   const locales =
     preset.web_speech_locales && preset.web_speech_locales.length > 0
       ? preset.web_speech_locales
@@ -274,7 +306,7 @@ function deviceSpeech(
   const pick = pickWebSpeechLocale(locales);
   const safeSpeed = Number.isFinite(speed) ? Math.min(Math.max(speed, 0.5), 3) : 1;
   const durationMs = Math.max(
-    Math.round(estimateSentenceDurationMs(text) / safeSpeed),
+    Math.round(estimateSentenceDurationMs(spoken) / safeSpeed),
     200,
   );
   return {
@@ -282,7 +314,7 @@ function deviceSpeech(
     lang: pick.lang,
     rate: safeSpeed,
     voice: pick.voice,
-    wordBoundaries: makeProportionalWordBoundaries(text, durationMs),
+    wordBoundaries: makeProportionalWordBoundaries(spoken, durationMs),
     durationMs,
   };
 }
@@ -291,10 +323,11 @@ function kokoroSpeech(
   text: string,
   result: WorkerResult,
 ): LocalKokoroSpeech {
+  const spoken = speechText(text);
   return {
     kind: "kokoro",
     blob: encodeWav(result.audio, result.sampleRate),
-    wordBoundaries: makeProportionalWordBoundaries(text, result.durationMs),
+    wordBoundaries: makeProportionalWordBoundaries(spoken, result.durationMs),
     durationMs: result.durationMs,
   };
 }
@@ -374,7 +407,7 @@ export async function synthesizeKokoro(
  * so sentence transitions stay gapless. Fire-and-forget by design.
  */
 export function prepareSentence(text: string, voiceId: string): void {
-  const trimmed = text.trim();
+  const trimmed = speechText(text);
   if (!trimmed) return;
   const preset = findVoice(voiceId);
   if (!preset || resolveSentenceEngine(preset) !== "kokoro") return;
@@ -385,6 +418,7 @@ export function prepareSentence(text: string, voiceId: string): void {
     pending.set(requestId, {
       resolve: () => undefined,
       reject: () => undefined,
+      prepare: true,
     });
     instance.postMessage({
       type: "prepare",
@@ -453,7 +487,7 @@ export async function synthesizeChapter(
   const chunks: Float32Array[] = [];
   let sampleRate = 24000;
   for (const sentence of sentences) {
-    const trimmed = sentence.trim();
+    const trimmed = speechText(sentence);
     if (!trimmed) continue;
     const result = await requestSynthesis(trimmed, preset.id);
     chunks.push(result.audio);

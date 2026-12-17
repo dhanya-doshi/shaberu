@@ -79,19 +79,19 @@ export function MiniPlayer() {
       : null;
 
   const info = (
-    <div className="min-w-0 flex-1 text-left">
-      <p className="truncate text-sm font-semibold text-white">{title}</p>
-      <p className="mt-0.5 truncate text-[11px] uppercase tracking-[0.14em] text-white/45">
+    <div className="min-w-0 text-left">
+      <p className="truncate text-[13px] font-semibold text-white sm:text-sm">{title}</p>
+      <p className="mt-0.5 truncate text-[10px] uppercase tracking-[0.14em] text-white/45 sm:text-[11px]">
         {position}
       </p>
     </div>
   );
 
   return (
-    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-3 pb-[max(0.75rem,env(safe-area-inset-bottom))]">
+    <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-3 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <div
         ref={container}
-        className="pointer-events-auto relative w-full max-w-2xl rounded-2xl border border-line bg-black/95 px-3 py-2.5 shadow-2xl backdrop-blur"
+        className="pointer-events-auto relative w-full max-w-2xl rounded-2xl border border-line bg-black/95 px-2.5 py-2 shadow-2xl backdrop-blur sm:px-3 sm:py-2.5"
         role="region"
         aria-label="Mini player"
       >
@@ -99,27 +99,27 @@ export function MiniPlayer() {
           <SpeedPopover
             rate={player.rate}
             onChange={player.setRate}
-            className="absolute bottom-full right-0 mb-2 w-64"
+            className="absolute bottom-full right-0 mb-2 w-64 max-w-[calc(100vw-1.5rem)]"
           />
         )}
 
-        <div className="flex items-center gap-2">
+        <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
           {readerHref ? (
             <Link
               href={readerHref}
-              className="flex min-w-0 flex-1 items-center gap-2 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60"
+              className="flex min-h-11 min-w-0 items-center gap-2 rounded-lg focus:outline-none focus-visible:ring-2 focus-visible:ring-accent/60 sm:min-h-0 sm:flex-1"
               aria-label={`Open ${title} at ${position}`}
             >
               {info}
             </Link>
           ) : (
-            info
+            <div className="min-w-0 sm:flex-1">{info}</div>
           )}
 
-          <div className="flex shrink-0 items-center gap-1">
+          <div className="flex shrink-0 items-center justify-between gap-0.5 sm:justify-end sm:gap-1">
             <button
               type="button"
-              className="icon-button h-9 w-9"
+              className="icon-button h-11 w-11 sm:h-9 sm:w-9"
               aria-label="Previous sentence"
               disabled={!player.hasQueue}
               onClick={() => player.previousSentence()}
@@ -129,7 +129,7 @@ export function MiniPlayer() {
 
             <button
               type="button"
-              className="icon-button h-10 w-10"
+              className="icon-button h-11 w-11 sm:h-10 sm:w-10"
               aria-label={player.playing ? "Pause" : "Play"}
               disabled={player.loading}
               onClick={() => player.toggle()}
@@ -143,7 +143,7 @@ export function MiniPlayer() {
 
             <button
               type="button"
-              className="icon-button h-9 w-9"
+              className="icon-button h-11 w-11 sm:h-9 sm:w-9"
               aria-label="Next sentence"
               disabled={!player.hasQueue}
               onClick={() => player.nextSentence()}
@@ -153,7 +153,7 @@ export function MiniPlayer() {
 
             <button
               type="button"
-              className="icon-button h-9 w-9"
+              className="icon-button h-11 min-w-11 gap-1 px-2 sm:h-9 sm:min-w-0 sm:px-1.5"
               aria-label={`Playback speed ${player.rate.toFixed(1)} times`}
               aria-expanded={speedOpen}
               onClick={() => setSpeedOpen((open) => !open)}
@@ -164,11 +164,11 @@ export function MiniPlayer() {
               </span>
             </button>
 
-            <SleepTimerButton className="shrink-0" />
+            <SleepTimerButton className="shrink-0 [&>button]:h-11 [&>button]:w-11 sm:[&>button]:h-9 sm:[&>button]:w-9" />
 
             <button
               type="button"
-              className="icon-button relative h-9 w-9"
+              className="icon-button relative h-11 w-11 sm:h-9 sm:w-9"
               aria-label={`Open playback queue (${player.queue.length})`}
               title="Playback queue"
               onClick={() => player.openQueue()}
@@ -183,7 +183,7 @@ export function MiniPlayer() {
 
             <button
               type="button"
-              className="icon-button h-9 w-9"
+              className="icon-button h-11 w-11 sm:h-9 sm:w-9"
               aria-label="Stop playback"
               onClick={() => player.stop()}
             >

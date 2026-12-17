@@ -195,6 +195,59 @@ class TestExtractDocx:
             parser.extract_docx(build_docx(["   "]))
 
 
+class TestPasteFormatting:
+    def test_paste_preserves_headings_lists_quotes_tables_and_inline_markup(self) -> None:
+        raw = (
+            "# Chapter One\n\n"
+            "Intro with **bold**, *italic* and `code`.\n\n"
+            "- first item\n"
+            "- second item\n\n"
+            "1. ordered one\n"
+            "2. ordered two\n\n"
+            "> quoted **line**\n\n"
+            "| Name | Value |\n"
+            "| --- | --- |\n"
+            "| A | B |\n"
+        )
+        document = parser.extract_paste_text(raw)
+        page = document.pages[0]
+        blocks = page.blocks
+        assert [block.block_type for block in blocks] == [
+            "heading",
+            "paragraph",
+            "unordered_list",
+            "ordered_list",
+            "blockquote",
+            "table",
+        ]
+        assert blocks[0].text == "Chapter One"
+        assert "<strong>bold</strong>" in blocks[1].html
+        assert "<em>italic</em>" in blocks[1].html
+        assert "<code>code</code>" in blocks[1].html
+        assert blocks[2].html.count("<li>") == 2
+        assert blocks[3].html.startswith("<ol")
+        assert blocks[3].html.count("<li>") == 2
+        assert "<blockquote" in blocks[4].html
+        assert "<strong>line</strong>" in blocks[4].html
+        assert blocks[5].rows == (("Name", "Value"), ("A", "B"))
+
+    def test_strip_markdown_for_speech_keeps_words_and_drops_syntax(self) -> None:
+        raw = (
+            "## Title\n\n"
+            "A **bold** *italic* `code` line.\n"
+            "- item one\n"
+            "> quoted **line**\n"
+            "| Name | Value |\n"
+            "| --- | --- |\n"
+            "| A | B |\n"
+        )
+        spoken = parser.strip_markdown_for_speech(raw)
+        assert spoken == "Title A bold italic code line. item one quoted line Name Value A B"
+        assert "**" not in spoken
+        assert "|" not in spoken
+        assert "`" not in spoken
+
+
 class TestNormaliseUrl:
     @pytest.mark.parametrize(
         "url",

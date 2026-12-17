@@ -25,7 +25,7 @@ export function SpeedPopover({
     <div
       role="dialog"
       aria-label="Playback speed"
-      className={`rounded-2xl border border-line bg-black/95 p-4 shadow-2xl backdrop-blur ${className}`}
+      className={`max-w-[calc(100vw-1.5rem)] rounded-2xl border border-line bg-black/95 p-4 shadow-2xl backdrop-blur ${className}`}
     >
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
@@ -37,7 +37,7 @@ export function SpeedPopover({
       <div className="mt-3 flex items-center gap-2">
         <button
           type="button"
-          className="icon-button h-9 w-9 shrink-0"
+          className="icon-button h-11 w-11 shrink-0 sm:h-9 sm:w-9"
           aria-label="Slower"
           onClick={() => step(-PLAYBACK_SPEED_STEP)}
         >
@@ -52,12 +52,12 @@ export function SpeedPopover({
           onChange={(event) =>
             onChange(clampPlaybackSpeed(Number(event.target.value)))
           }
-          className="h-1 w-full accent-accent"
+          className="h-6 w-full min-w-0 accent-accent"
           aria-label="Playback speed"
         />
         <button
           type="button"
-          className="icon-button h-9 w-9 shrink-0"
+          className="icon-button h-11 w-11 shrink-0 sm:h-9 sm:w-9"
           aria-label="Faster"
           onClick={() => step(PLAYBACK_SPEED_STEP)}
         >
@@ -108,12 +108,17 @@ export function SpeedControl({
   }, [open]);
 
   return (
-    <div ref={container} data-tour="speed-control" className="fixed bottom-4 right-3 z-50">
+    <div
+      ref={container}
+      data-tour="speed-control"
+      className="fixed right-3 z-50"
+      style={{ bottom: "calc(1rem + env(safe-area-inset-bottom, 0px))" }}
+    >
       {open && (
         <SpeedPopover
           rate={rate}
           onChange={onChange}
-          className="absolute bottom-full right-0 mb-3 w-64"
+          className="absolute bottom-full right-0 mb-3 w-64 max-w-[calc(100vw-1.5rem)]"
         />
       )}
 
@@ -122,7 +127,7 @@ export function SpeedControl({
         onClick={() => setOpen((value) => !value)}
         aria-label={`Playback speed ${rate.toFixed(1)} times`}
         aria-expanded={open}
-        className="flex items-center gap-1.5 rounded-full border border-line bg-black/90 px-3 py-2 text-xs font-semibold text-white/85 shadow-lg backdrop-blur transition hover:border-accent/60 hover:text-accent"
+        className="flex min-h-11 items-center gap-1.5 rounded-full border border-line bg-black/90 px-3 py-2 text-xs font-semibold text-white/85 shadow-lg backdrop-blur transition hover:border-accent/60 hover:text-accent sm:min-h-0"
       >
         <SpeedIcon className="h-4 w-4 text-white/50" />
         {rate.toFixed(1)}x

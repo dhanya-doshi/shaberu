@@ -2,7 +2,7 @@
 
 import Link from "next/link";
 import dynamic from "next/dynamic";
-import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import { CompanionDrawer } from "@/components/companion-drawer";
 import { AppearanceSettingsModal } from "@/components/appearance-settings";
@@ -50,7 +50,6 @@ import {
   recordUsageSession,
 } from "@/lib/api";
 import {
-  ensureLocalTts,
   synthesizeChapter,
 } from "@/lib/local-tts";
 import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
@@ -73,7 +72,14 @@ import {
   writeAutoSkipOverrides,
 } from "@/lib/annotations";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
-import { contrastTextColor, readerFontFamily } from "@/lib/appearance";
+import {
+  hasMarkdownSyntax,
+  parseStructuredBlocks,
+  stripMarkdownForSpeech,
+  tokenizeFormattedSentence,
+} from "@/lib/formatting";
+import { readerFontFamily } from "@/lib/appearance";
+import { getActiveWord, subscribeActiveWord } from "@/lib/word-highlight";
 import { detectScript, preferredVoiceForScript } from "@/lib/language";
 import {
   getOfflineChapter,
@@ -88,6 +94,7 @@ import { sliceSegmentsForWord, tokenizeSentence } from "@/lib/words";
 import {
   USAGE_HEARTBEAT_INTERVAL_MS,
   USAGE_HEARTBEAT_SECONDS,
+  appendLocalUsageSession,
   classifyUsageMode,
   estimateUsageWords,
   isActiveReadingSession,
@@ -132,8 +139,6 @@ interface ParagraphChunkProps {
   firstGlobal: number;
   /** Local sentence index currently spoken inside this paragraph, or -1. */
   activeSentenceLocal: number;
-  /** 0-based word index inside the active sentence, or -1. */
-  activeWordIndex: number;
   highlights: Highlight[];
   highlightSignature: string;
   searchTerm: string;
@@ -141,7 +146,6 @@ interface ParagraphChunkProps {
   fontFamily: string;
   fontSize: number;
   bold: boolean;
-  activeWordColor: string;
   autoSkipOverrides: AutoSkipOverrides;
   skippedSentences?: boolean[];
   onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
@@ -153,11 +157,9 @@ interface SentenceSpansProps {
   localIndex: number;
   globalIndex: number;
   isActive: boolean;
-  activeWordIndex: number;
   highlights: Highlight[];
   searchTerm: string;
   isActiveSearch: boolean;
-  activeWordColor: string;
   muted: boolean;
   autoSkipOverrides: AutoSkipOverrides;
   onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
@@ -169,11 +171,9 @@ function SentenceSpans({
   localIndex,
   globalIndex,
   isActive,
-  activeWordIndex,
   highlights,
   searchTerm,
   isActiveSearch,
-  activeWordColor,
   muted,
   autoSkipOverrides,
   onSelectSentence,
@@ -206,7 +206,61 @@ function SentenceSpans({
         data-highlight-color={primaryColor}
         className={className}
       >
-        {sentence}
+        {stripMarkdownForSpeech(sentence)}
+      </span>
+    );
+  }
+
+  if (hasMarkdownSyntax(sentence)) {
+    const tokens = tokenizeFormattedSentence(sentence);
+    return (
+      <span
+        data-page={page}
+        data-sentence={localIndex}
+        data-sentence-global={globalIndex}
+        data-highlight-color={primaryColor}
+        aria-current={isActive ? "true" : undefined}
+        onClick={() => {
+          if (window.getSelection()?.toString().trim()) return;
+          onSelectSentence(page, localIndex, 0);
+        }}
+        className={className}
+      >
+        {tokens.map((token, tokenIndex) => {
+          if (token.type === "space") {
+            return <span key={`space-${tokenIndex}`}>{token.text}</span>;
+          }
+          const word = (
+            <span
+              role="button"
+              tabIndex={0}
+              data-word-index={token.wordIndex}
+              data-word-id={`${page}-${localIndex}-${token.wordIndex}`}
+              aria-label={`Play from word ${token.text}`}
+              onClick={(event) => {
+                event.stopPropagation();
+                if (window.getSelection()?.toString().trim()) return;
+                onSelectSentence(page, localIndex, token.wordIndex);
+              }}
+              onKeyDown={(event) => {
+                if (event.key !== "Enter" && event.key !== " ") return;
+                event.preventDefault();
+                event.stopPropagation();
+                onSelectSentence(page, localIndex, token.wordIndex);
+              }}
+              className="reader-word"
+            >
+              {token.text}
+            </span>
+          );
+          let content = word;
+          if (token.code) {
+            content = <code className="rounded bg-white/10 px-1">{content}</code>;
+          }
+          if (token.italic) content = <em>{content}</em>;
+          if (token.bold) content = <strong>{content}</strong>;
+          return <Fragment key={`token-${tokenIndex}`}>{content}</Fragment>;
+        })}
       </span>
     );
   }
@@ -250,7 +304,6 @@ function SentenceSpans({
           }
           const wordIndex = spokenWordCursor;
           spokenWordCursor += 1;
-          const activeWord = isActive && activeWordIndex === wordIndex;
           const absoluteStart = spanStart + part.start;
           const absoluteEnd = spanStart + part.end;
           const pieces = sliceSegmentsForWord(
@@ -265,6 +318,7 @@ function SentenceSpans({
               role="button"
               tabIndex={0}
               data-word-index={wordIndex}
+              data-word-id={`${page}-${localIndex}-${wordIndex}`}
               aria-label={`Play from word ${part.text}`}
               onClick={(event) => {
                 event.stopPropagation();
@@ -277,10 +331,7 @@ function SentenceSpans({
                 event.stopPropagation();
                 onSelectSentence(page, localIndex, wordIndex);
               }}
-              className={`reader-word ${
-                activeWord ? "reader-word-active" : ""
-              }`}
-              style={activeWord ? { color: activeWordColor } : undefined}
+              className="reader-word"
             >
               {pieces.map((piece, pieceIndex) => {
                 if (!piece.color && !piece.match) {
@@ -319,14 +370,12 @@ const ParagraphChunk = memo(
     firstLocal,
     firstGlobal,
     activeSentenceLocal,
-    activeWordIndex,
     highlights,
     searchTerm,
     activeSearchSentence,
     fontFamily,
     fontSize,
     bold,
-    activeWordColor,
     autoSkipOverrides,
     skippedSentences,
     onSelectSentence,
@@ -352,11 +401,9 @@ const ParagraphChunk = memo(
               localIndex={localIndex}
               globalIndex={firstGlobal + sentenceIndex}
               isActive={activeSentenceLocal === sentenceIndex}
-              activeWordIndex={activeWordIndex}
               highlights={highlights}
               searchTerm={searchTerm}
               isActiveSearch={activeSearchSentence === localIndex}
-              activeWordColor={activeWordColor}
               muted={Boolean(skippedSentences?.[localIndex])}
               autoSkipOverrides={autoSkipOverrides}
               onSelectSentence={onSelectSentence}
@@ -379,12 +426,6 @@ const ParagraphChunk = memo(
       return false;
     }
     if (previous.activeSentenceLocal !== next.activeSentenceLocal) return false;
-    if (
-      next.activeSentenceLocal >= 0 &&
-      previous.activeWordIndex !== next.activeWordIndex
-    ) {
-      return false;
-    }
     if (previous.highlightSignature !== next.highlightSignature) return false;
     if (previous.searchTerm !== next.searchTerm) return false;
     if (previous.activeSearchSentence !== next.activeSearchSentence) {
@@ -397,7 +438,6 @@ const ParagraphChunk = memo(
     ) {
       return false;
     }
-    if (previous.activeWordColor !== next.activeWordColor) return false;
     if (previous.autoSkipOverrides !== next.autoSkipOverrides) return false;
     if (previous.skippedSentences !== next.skippedSentences) return false;
     return true;
@@ -412,7 +452,6 @@ interface SemanticBlockChunkProps {
   count: number;
   pageSentences: string[];
   activeSentenceLocal: number;
-  activeWordIndex: number;
   muted: boolean;
   skippedSentenceFlags?: boolean[];
   highlights: Highlight[];
@@ -421,7 +460,6 @@ interface SemanticBlockChunkProps {
   fontFamily: string;
   fontSize: number;
   bold: boolean;
-  activeWordColor: string;
   autoSkipOverrides: AutoSkipOverrides;
   onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
 }
@@ -435,7 +473,6 @@ const SemanticBlockChunk = memo(
     count,
     pageSentences,
     activeSentenceLocal,
-    activeWordIndex,
     muted,
     skippedSentenceFlags,
     highlights,
@@ -444,7 +481,6 @@ const SemanticBlockChunk = memo(
     fontFamily,
     fontSize,
     bold,
-    activeWordColor,
     autoSkipOverrides,
     onSelectSentence,
   }: SemanticBlockChunkProps) {
@@ -480,6 +516,67 @@ const SemanticBlockChunk = memo(
             )}
           </table>
         </div>
+      );
+    }
+
+    if (
+      (blockType === "unordered_list" || blockType === "ordered_list") &&
+      block.text
+    ) {
+      const items = String(block.text)
+        .split(/\n+/)
+        .map((item) =>
+          item
+            .trim()
+            .replace(/^\s*(?:[-*+]\s+|\d{1,4}[.)]\s+)/, "")
+            .trim(),
+        )
+        .filter(Boolean);
+      const ListTag = blockType === "ordered_list" ? "ol" : "ul";
+      let itemCursor = 0;
+      return (
+        <ListTag
+          className={`semantic-block semantic-list ${
+            blockType === "ordered_list"
+              ? "semantic-ordered-list list-decimal"
+              : "semantic-unordered-list list-disc"
+          } list-inside space-y-1 pl-1 ${muted ? "autoskip-block" : ""}`}
+          style={{ fontFamily, fontSize: `${fontSize}px`, lineHeight: `${Math.round(fontSize * 1.68)}px` }}
+          data-block-type={blockType}
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {items.map((item, itemIndex) => {
+            const itemSentences = flattenParagraphs(buildParagraphs(item));
+            const itemStart = itemCursor;
+            itemCursor += itemSentences.length;
+            return (
+              <li key={itemIndex}>
+                {itemSentences.map((sentence, sentenceIndex) => {
+                  const localIndex = firstLocal + itemStart + sentenceIndex;
+                  return (
+                    <SentenceSpans
+                      key={sentenceIndex}
+                      page={page}
+                      sentence={sentence}
+                      localIndex={localIndex}
+                      globalIndex={firstGlobal + itemStart + sentenceIndex}
+                      isActive={
+                        activeSentenceLocal === itemStart + sentenceIndex
+                      }
+                      highlights={highlights}
+                      searchTerm={searchTerm}
+                      isActiveSearch={activeSearchSentence === localIndex}
+                      muted={muted}
+                      autoSkipOverrides={autoSkipOverrides}
+                      onSelectSentence={onSelectSentence}
+                    />
+                  );
+                })}
+              </li>
+            );
+          })}
+        </ListTag>
       );
     }
 
@@ -528,11 +625,9 @@ const SemanticBlockChunk = memo(
           localIndex={localIndex}
           globalIndex={firstGlobal + sentenceIndex}
           isActive={activeSentenceLocal === sentenceIndex}
-          activeWordIndex={activeWordIndex}
           highlights={highlights}
           searchTerm={searchTerm}
           isActiveSearch={activeSearchSentence === localIndex}
-          activeWordColor={activeWordColor}
           muted={muted || Boolean(skippedSentenceFlags?.[localIndex])}
           autoSkipOverrides={autoSkipOverrides}
           onSelectSentence={onSelectSentence}
@@ -619,6 +714,19 @@ const SemanticBlockChunk = memo(
         </blockquote>
       );
     }
+    if (blockType === "blockquote") {
+      return (
+        <blockquote
+          className={className}
+          style={style}
+          data-block-type="blockquote"
+          data-page={page}
+          data-sentence-global={firstGlobal}
+        >
+          {content}
+        </blockquote>
+      );
+    }
     return (
       <p
         className={`${className} reader-paragraph`}
@@ -645,12 +753,6 @@ const SemanticBlockChunk = memo(
       return false;
     }
     if (previous.activeSentenceLocal !== next.activeSentenceLocal) return false;
-    if (
-      next.activeSentenceLocal >= 0 &&
-      previous.activeWordIndex !== next.activeWordIndex
-    ) {
-      return false;
-    }
     if (previous.muted !== next.muted) return false;
     if (previous.pageSentences !== next.pageSentences) return false;
     if (previous.skippedSentenceFlags !== next.skippedSentenceFlags) {
@@ -668,7 +770,6 @@ const SemanticBlockChunk = memo(
     ) {
       return false;
     }
-    if (previous.activeWordColor !== next.activeWordColor) return false;
     if (previous.autoSkipOverrides !== next.autoSkipOverrides) return false;
     return true;
   },
@@ -682,8 +783,6 @@ interface PageParagraphsProps {
   offset: number;
   /** Whole-book active sentence index when it belongs to this page, else -1. */
   activeGlobal: number;
-  /** 0-based word index inside the active sentence, or -1. */
-  activeWordIndex: number;
   highlights: Highlight[];
   searchTerm: string;
   activeSearchPage: number;
@@ -701,7 +800,6 @@ const PageParagraphs = memo(function PageParagraphs({
   text,
   offset,
   activeGlobal,
-  activeWordIndex,
   highlights,
   searchTerm,
   activeSearchPage,
@@ -717,7 +815,6 @@ const PageParagraphs = memo(function PageParagraphs({
   const fontFamily = readerFontFamily(appearance.font);
   const fontSize = appearance.fontSize;
   const bold = appearance.bold;
-  const activeWordColor = contrastTextColor(appearance.cursorColor);
 
   const structured = useMemo(() => {
     if (!semanticBlocks || semanticBlocks.length === 0) return null;
@@ -809,9 +906,6 @@ const PageParagraphs = memo(function PageParagraphs({
               count={unit.count}
               pageSentences={pageSentences}
               activeSentenceLocal={activeSentenceLocal}
-              activeWordIndex={
-                activeSentenceLocal >= 0 ? activeWordIndex : -1
-              }
               muted={unit.muted}
               skippedSentenceFlags={skippedSentenceFlags}
               highlights={highlights}
@@ -820,7 +914,6 @@ const PageParagraphs = memo(function PageParagraphs({
               fontFamily={fontFamily}
               fontSize={fontSize}
               bold={bold}
-              activeWordColor={activeWordColor}
               autoSkipOverrides={autoSkipOverrides}
               onSelectSentence={onSelectSentence}
             />
@@ -833,9 +926,6 @@ const PageParagraphs = memo(function PageParagraphs({
             firstLocal={consumed}
             firstGlobal={leftoverFirstGlobal}
             activeSentenceLocal={leftoverActiveLocal}
-            activeWordIndex={
-              leftoverActiveLocal >= 0 ? activeWordIndex : -1
-            }
             highlights={highlights}
             highlightSignature={highlights
               .map(
@@ -848,7 +938,6 @@ const PageParagraphs = memo(function PageParagraphs({
             fontFamily={fontFamily}
             fontSize={fontSize}
             bold={bold}
-            activeWordColor={activeWordColor}
             autoSkipOverrides={autoSkipOverrides}
             skippedSentences={skippedSentenceFlags}
             onSelectSentence={onSelectSentence}
@@ -874,9 +963,6 @@ const PageParagraphs = memo(function PageParagraphs({
             firstLocal={block.firstLocal}
             firstGlobal={block.firstGlobal}
             activeSentenceLocal={activeSentenceLocal}
-            activeWordIndex={
-              activeSentenceLocal >= 0 ? activeWordIndex : -1
-            }
             highlights={block.highlights}
             highlightSignature={block.highlightSignature}
             searchTerm={searchTerm}
@@ -886,7 +972,6 @@ const PageParagraphs = memo(function PageParagraphs({
             fontFamily={fontFamily}
             fontSize={fontSize}
             bold={bold}
-            activeWordColor={activeWordColor}
             autoSkipOverrides={autoSkipOverrides}
             skippedSentences={skippedSentenceFlags}
             onSelectSentence={onSelectSentence}
@@ -915,10 +1000,53 @@ function liveReadingPhrase(sentence: string, wordIndex: number): string {
   return `${prefix}${phrase}${suffix}`;
 }
 
+/**
+ * Live-reading phrase text. Subscribes to active-word DOM updates on its own,
+ * so word ticks only re-render this small pill span rather than the book.
+ */
+function LiveReadingPhrase({
+  sentence,
+  page,
+  sentenceIndex,
+}: {
+  sentence: string;
+  page: number;
+  sentenceIndex: number;
+}) {
+  const [wordIndex, setWordIndex] = useState(0);
+  useEffect(() => {
+    const sync = (
+      position: { page: number; sentence: number; wordIndex: number } | null,
+    ) => {
+      if (
+        position &&
+        position.page === page &&
+        position.sentence === sentenceIndex
+      ) {
+        setWordIndex(position.wordIndex);
+      } else {
+        setWordIndex(0);
+      }
+    };
+    sync(getActiveWord());
+    return subscribeActiveWord(sync);
+  }, [page, sentenceIndex]);
+  const phrase = liveReadingPhrase(sentence, wordIndex);
+  return <span className="text-white/90">“{phrase || "…"}”</span>;
+}
+
 export function Reader({ book }: { book: DocumentDetail }) {
   const player = usePlayback();
   const playTrack = player.playTrack;
-  const pages = useMemo(() => normalizeBookPages(book.pages), [book.pages]);
+  const pages = useMemo(
+    () =>
+      normalizeBookPages(book.pages).map((entry) => {
+        if (entry.blocks && entry.blocks.length > 0) return entry;
+        const parsed = parseStructuredBlocks(entry.text);
+        return parsed.length > 0 ? { ...entry, blocks: parsed } : entry;
+      }),
+    [book.pages],
+  );
   const totalPages = pages.length;
   const progressPage = book.progress?.current_page ?? 0;
   const progressSentence = Math.max(book.progress?.sentence_index ?? 0, 0);
@@ -1077,10 +1205,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   const pageSentenceLists = useMemo<PlaybackPageSentences[]>(
     () =>
-      pages.map((entry) => ({
-        page: entry.page,
-        sentences: flattenParagraphs(buildParagraphs(entry.text)),
-      })),
+      pages.map((entry) => {
+        const blocks = entry.blocks ?? [];
+        const sentences =
+          blocks.length > 0
+            ? blocks.flatMap((block) =>
+                flattenParagraphs(buildParagraphs(String(block?.text ?? ""))),
+              )
+            : flattenParagraphs(buildParagraphs(entry.text));
+        return { page: entry.page, sentences };
+      }),
     [pages],
   );
   const sentenceOffsets = useMemo(() => {
@@ -1174,8 +1308,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
     [resume.page, resume.sentence],
   );
 
-  const activeWordIndex =
-    providerActive && spokenSentence >= 0 ? player.activeWordIndex : -1;
   const pageOffset =
     sentenceOffsets[Math.max(displayPageIndex, 0)] ?? 0;
   const pageEndOffset =
@@ -1193,7 +1325,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
     providerActive && spokenSentence >= 0 && playbackPageIndex >= 0
       ? (pageSentenceLists[playbackPageIndex]?.sentences[spokenSentence] ?? "")
       : "";
-  const livePhrase = liveReadingPhrase(liveSentenceText, activeWordIndex);
 
   const maxPage = Math.max(totalPages, pdfPageCount, 1);
   const pdfUrl = book.pdf_url ?? null;
@@ -1215,10 +1346,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   useEffect(() => {
     void refreshOffline();
-    // Start the Apache-2.0 Kokoro-82M download in the background so the
-    // neural voice is ready (or nearly) by the time playback begins; the
-    // native Web Speech engine narrates instantly until it lands.
-    void ensureLocalTts().catch(() => undefined);
+    // Kokoro loads lazily on the first user playback request (with the
+    // instant Web Speech engine narrating while it downloads).
     const savedAutoDetect = window.localStorage.getItem("shaberu.autodetect");
     if (savedAutoDetect !== null) setAutoDetect(savedAutoDetect === "true");
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
@@ -1274,13 +1403,15 @@ export function Reader({ book }: { book: DocumentDetail }) {
       ) {
         return;
       }
-      void recordUsageSession({
+      const session = {
         document_id: book.id,
         mode: classifyUsageMode(focus),
         seconds: USAGE_HEARTBEAT_SECONDS,
         words_processed: estimateUsageWords(USAGE_HEARTBEAT_SECONDS),
         recorded_at: new Date(now).toISOString(),
-      }).catch(() => undefined);
+      };
+      appendLocalUsageSession(session, { documentTitle: title || book.title });
+      void recordUsageSession(session).catch(() => undefined);
     };
     const timer = window.setInterval(
       sendReadingHeartbeat,
@@ -1926,20 +2057,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
   return (
     <div className="reader min-h-screen bg-black pb-48">
       <header className="sticky top-0 z-30 border-b border-line bg-black/95 backdrop-blur">
-        <div className="mx-auto flex max-w-3xl items-center gap-2 px-4 py-3">
-          <Link href="/" className="icon-button shrink-0" aria-label="Back to library">
+        <div className="mx-auto flex max-w-3xl items-center gap-1.5 px-3 py-2.5 sm:gap-2 sm:px-4 sm:py-3">
+          <Link href="/" className="icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10" aria-label="Back to library">
             <ChevronLeftIcon className="h-4 w-4" />
           </Link>
           <div className="min-w-0 flex-1 px-1">
-            <p className="truncate text-sm font-semibold">{title}</p>
-            <p className="truncate text-[11px] text-white/40">
+            <p className="truncate text-[13px] font-semibold sm:text-sm">{title}</p>
+            <p className="truncate text-[10px] text-white/40 sm:text-[11px]">
               {maxPage} pages ·{" "}
               {mode === "clean" ? "Clean Text View" : `Document View · Page ${displayPage}`}
             </p>
           </div>
           <button
             type="button"
-            className="icon-button shrink-0"
+            className="icon-button hidden shrink-0 sm:inline-flex"
             aria-label="Appearance settings"
             onClick={() => setAppearanceOpen(true)}
           >
@@ -1948,7 +2079,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <button
             type="button"
             data-tour="reader-bookmark"
-            className={`icon-button shrink-0 ${currentBookmark ? "text-accent" : ""}`}
+            className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${currentBookmark ? "text-accent" : ""}`}
             aria-label={
               currentBookmark
                 ? `Remove bookmark from page ${displayPage}`
@@ -1963,7 +2094,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           {toc.length > 0 && (
             <button
               type="button"
-              className="icon-button shrink-0"
+              className="icon-button hidden shrink-0 sm:inline-flex"
               aria-label="Table of contents"
               onClick={() => setTocOpen(true)}
             >
@@ -1972,7 +2103,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           )}
           <button
             type="button"
-            className="icon-button shrink-0"
+            className="icon-button hidden shrink-0 sm:inline-flex"
             aria-label="Open recap"
             onClick={() => void openRecap(false)}
           >
@@ -1981,7 +2112,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <button
             type="button"
             data-tour="reader-voice"
-            className="icon-button shrink-0"
+            className="icon-button hidden shrink-0 sm:inline-flex"
             aria-label="Voice studio"
             onClick={() => setVoiceOpen(true)}
           >
@@ -1989,7 +2120,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </button>
           <button
             type="button"
-            className="icon-button shrink-0"
+            className="icon-button hidden shrink-0 sm:inline-flex"
             aria-label="AI Companion"
             onClick={() => setCompanionOpen(true)}
           >
@@ -1997,7 +2128,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </button>
           <button
             type="button"
-            className="icon-button shrink-0"
+            className="icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10"
             aria-label="More"
             aria-haspopup="dialog"
             onClick={() => setMoreOpen(true)}
@@ -2035,16 +2166,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </section>
         )}
 
-        <div className="flex flex-wrap items-center justify-between gap-3 py-5">
+        <div className="flex flex-wrap items-center justify-between gap-2 py-4 sm:gap-3 sm:py-5">
           <div
             data-tour="reader-view-mode"
-            className="inline-flex rounded-xl border border-line p-1"
+            className="inline-flex max-w-full rounded-xl border border-line p-1"
           >
             {pdfSource && (
               <button
                 type="button"
                 onClick={() => setMode("page")}
-                className={`rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+                className={`min-h-10 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:py-1.5 ${
                   mode === "page" ? "bg-accent text-white" : "text-white/60 hover:text-white"
                 }`}
               >
@@ -2054,12 +2185,12 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <button
               type="button"
               onClick={() => setMode("clean")}
-              className={`inline-flex items-center gap-2 rounded-lg px-3 py-1.5 text-xs font-medium transition ${
+              className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:gap-2 sm:py-1.5 ${
                 mode === "clean" ? "bg-accent text-white" : "text-white/60 hover:text-white"
               }`}
             >
-              <BookIcon className="h-3.5 w-3.5" />
-              Clean Text View
+              <BookIcon className="h-3.5 w-3.5 shrink-0" />
+              <span className="whitespace-nowrap">Clean Text View</span>
             </button>
           </div>
 
@@ -2068,7 +2199,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
               <button
                 type="button"
                 onClick={() => setTocOpen(true)}
-                className="chip"
+                className="chip hidden sm:inline-flex"
                 aria-label="Open table of contents"
               >
                 <ListIcon className="h-3.5 w-3.5" />
@@ -2079,7 +2210,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
               type="button"
               onClick={toggleAutoScroll}
               aria-pressed={autoScroll}
-              className={`chip ${
+              className={`chip min-h-11 sm:min-h-0 ${
                 autoScroll ? "border-accent/60 text-accent" : "text-white/60"
               }`}
             >
@@ -2153,7 +2284,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     text={entry.text}
                     offset={pageStart}
                     activeGlobal={ownsActive ? globalSentence : -1}
-                    activeWordIndex={ownsActive ? activeWordIndex : -1}
                     highlights={highlights}
                     searchTerm={searchQuery}
                     activeSearchPage={activeMatch?.page ?? -1}
@@ -2217,7 +2347,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 text={pageText}
                 offset={pageOffset}
                 activeGlobal={pageOwnsActive ? globalSentence : -1}
-                activeWordIndex={pageOwnsActive ? activeWordIndex : -1}
                 highlights={highlights}
                 searchTerm={searchQuery}
                 activeSearchPage={activeMatch?.page ?? -1}
@@ -2287,18 +2416,18 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </button>
           </div>
 
-          <div className="mt-3 flex items-center justify-between gap-2">
+          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
             <div className="flex min-w-0 items-center gap-2">
               <button
                 type="button"
                 onClick={() => void downloadChapter()}
                 disabled={downloading || offline}
-                className="inline-flex min-w-0 items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11px] font-medium text-white/75 transition hover:border-accent/60 hover:text-accent disabled:opacity-60"
+                className="inline-flex min-h-11 min-w-0 items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11px] font-medium text-white/75 transition hover:border-accent/60 hover:text-accent disabled:opacity-60 sm:min-h-0"
               >
                 {offline ? (
-                  <CheckIcon className="h-3.5 w-3.5 text-accent" />
+                  <CheckIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
                 ) : (
-                  <DownloadIcon className="h-3.5 w-3.5" />
+                  <DownloadIcon className="h-3.5 w-3.5 shrink-0" />
                 )}
                 <span className="truncate">
                   {downloading ? "Saving…" : offline ? "Chapter saved offline" : "Download Chapter for Offline"}
@@ -2307,7 +2436,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
               <SleepTimerButton className="shrink-0" />
             </div>
 
-            <div className="flex shrink-0 items-center gap-1">
+            <div className="flex shrink-0 items-center justify-between gap-1 sm:justify-end">
               <button
                 type="button"
                 className="icon-button h-9 w-9"
@@ -2352,7 +2481,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             onClick={scrollToActiveReading}
             aria-label={`Return to live reading, page ${player.currentPage}`}
             title="Back to live reading"
-            className="live-reading-pill pointer-events-auto flex max-w-full items-center gap-3 rounded-full border border-accent/50 bg-black/90 px-4 py-2 text-left text-xs text-white shadow-2xl backdrop-blur transition hover:border-accent hover:bg-black active:scale-[0.98]"
+            className="live-reading-pill pointer-events-auto flex min-h-11 max-w-full items-center gap-2.5 rounded-full border border-accent/50 bg-black/90 px-3 py-2 text-left text-[11px] text-white shadow-2xl backdrop-blur transition hover:border-accent hover:bg-black active:scale-[0.98] sm:gap-3 sm:px-4 sm:text-xs"
           >
             <span
               className="live-reading-pulse flex h-4 shrink-0 items-end gap-[2px]"
@@ -2364,7 +2493,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </span>
             <span className="min-w-0 truncate">
               <span className="font-medium text-accent">Reading:</span>{" "}
-              <span className="text-white/90">“{livePhrase || "…"}”</span>
+              <LiveReadingPhrase
+                sentence={liveSentenceText}
+                page={activePlaybackPage}
+                sentenceIndex={spokenSentence}
+              />
               <span className="text-white/45">
                 {" "}
                 · Page {player.currentPage}
@@ -2431,6 +2564,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onAutoSkipChange={changeAutoSkipOverrides}
         onAutoSkipReset={resetAutoSkipOverrides}
         onTitleChange={setTitle}
+        onOpenToc={toc.length > 0 ? () => setTocOpen(true) : undefined}
+        onOpenRecap={() => void openRecap(false)}
+        onOpenVoice={() => setVoiceOpen(true)}
+        onOpenCompanion={() => setCompanionOpen(true)}
       />
 
       <TocDrawer

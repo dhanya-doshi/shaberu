@@ -107,3 +107,59 @@ export function cancelWebSpeech(): void {
     // Cancellation failures must never break playback control.
   }
 }
+
+/**
+ * Chrome/Android can silently stop a long utterance without firing ``end``.
+ * Nudge the queue periodically and report a stalled engine so playback can
+ * continue to the next sentence instead of freezing forever.
+ */
+export function startWebSpeechWatchdog(options: {
+  /** True while the user deliberately paused playback. */
+  isPaused: () => boolean;
+  /** Called once when speech stalled without an end/error event. */
+  onStalled: () => void;
+  /** True only after the utterance has started speaking. */
+  hasStarted: () => boolean;
+  /** True when the utterance already settled (end/error/cancel). */
+  isSettled: () => boolean;
+  intervalMs?: number;
+  keepAliveMs?: number;
+  stallTicks?: number;
+}): () => void {
+  if (!isWebSpeechSupported()) return () => undefined;
+  const intervalMs = options.intervalMs ?? 500;
+  const keepAliveMs = options.keepAliveMs ?? 10_000;
+  const stallTicks = options.stallTicks ?? 4;
+  let lastNudge = Date.now();
+  let idleTicks = 0;
+
+  const tick = () => {
+    if (options.isSettled()) return;
+    const synth = window.speechSynthesis;
+    if (options.isPaused() || synth.paused) {
+      idleTicks = 0;
+      return;
+    }
+    if (options.hasStarted() && !synth.speaking && !synth.pending) {
+      idleTicks += 1;
+      if (idleTicks >= stallTicks) {
+        options.onStalled();
+      }
+      return;
+    }
+    idleTicks = 0;
+    if (Date.now() - lastNudge >= keepAliveMs && synth.speaking) {
+      lastNudge = Date.now();
+      try {
+        // Pause+resume keeps long utterances alive past Chrome's timeout.
+        synth.pause();
+        synth.resume();
+      } catch {
+        // Ignore engines that reject pause/resume while speaking.
+      }
+    }
+  };
+
+  const timer = window.setInterval(tick, intervalMs);
+  return () => window.clearInterval(timer);
+}

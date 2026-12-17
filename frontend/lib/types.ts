@@ -3,6 +3,9 @@ export type SourceType = "pdf" | "txt" | "url" | "docx";
 export type SemanticBlockType =
   | "heading"
   | "paragraph"
+  | "unordered_list"
+  | "ordered_list"
+  | "blockquote"
   | "table"
   | "header"
   | "footer"
