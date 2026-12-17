@@ -15,6 +15,8 @@ import type {
   Progress,
   Recap,
   SemanticBlock,
+  SupportReportInput,
+  SupportReportResponse,
   TextIngestResponse,
   TimedSpeech,
   TocEntry,
@@ -1121,4 +1123,35 @@ export async function getBookUsageStats(
     throw new ApiError("The book statistics response was unreadable.", 502);
   }
   return stats;
+}
+
+function normalizeSupportReportResponse(
+  value: unknown,
+): SupportReportResponse {
+  const row = asRecord(value) ?? {};
+  const delivery =
+    row.delivery === "resend" || row.delivery === "smtp"
+      ? row.delivery
+      : "mailto";
+  const mailtoUrl = firstString(row.mailto_url) ?? null;
+  return {
+    delivered: row.delivered === true,
+    delivery,
+    message:
+      firstString(row.message) ??
+      (row.delivered === true
+        ? "Your report was sent."
+        : "Use the email fallback to send your report."),
+    mailto_url: mailtoUrl,
+  };
+}
+
+export async function submitSupportReport(
+  input: SupportReportInput,
+): Promise<SupportReportResponse> {
+  const payload = await request<unknown>(
+    "/api/support/report",
+    jsonInit(input),
+  );
+  return normalizeSupportReportResponse(payload);
 }

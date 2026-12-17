@@ -11,7 +11,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from app.config import get_settings
-from app.routers import ai, documents, tts, usage
+from app.routers import ai, documents, support, tts, usage
 from app.schemas import HealthResponse
 from app.services.memory import MemoryError, MemoryService, get_memory_service
 
@@ -42,6 +42,7 @@ app.include_router(documents.router)
 app.include_router(tts.router)
 app.include_router(ai.router)
 app.include_router(usage.router)
+app.include_router(support.router)
 
 
 def _cors_headers(request: Request) -> dict[str, str]:

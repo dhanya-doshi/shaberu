@@ -290,3 +290,19 @@ export interface UsageStatistics {
   yearly: UsageBreakdown;
   books: BookUsageStats[];
 }
+
+export type SupportReportCategory = "bug" | "feature" | "audio";
+
+export interface SupportReportInput {
+  category: SupportReportCategory;
+  description: string;
+  email?: string | null;
+  metadata?: Record<string, string>;
+}
+
+export interface SupportReportResponse {
+  delivered: boolean;
+  delivery: "resend" | "smtp" | "mailto";
+  message: string;
+  mailto_url: string | null;
+}

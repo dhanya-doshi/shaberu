@@ -1943,6 +1943,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </button>
           <button
             type="button"
+            data-tour="reader-bookmark"
             className={`icon-button shrink-0 ${currentBookmark ? "text-accent" : ""}`}
             aria-label={
               currentBookmark
@@ -1975,6 +1976,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </button>
           <button
             type="button"
+            data-tour="reader-voice"
             className="icon-button shrink-0"
             aria-label="Voice studio"
             onClick={() => setVoiceOpen(true)}
@@ -2030,7 +2032,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
         )}
 
         <div className="flex flex-wrap items-center justify-between gap-3 py-5">
-          <div className="inline-flex rounded-xl border border-line p-1">
+          <div
+            data-tour="reader-view-mode"
+            className="inline-flex rounded-xl border border-line p-1"
+          >
             {pdfSource && (
               <button
                 type="button"
