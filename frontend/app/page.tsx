@@ -9,7 +9,8 @@ import { useAppearance } from "@/components/appearance-provider";
 import { AuthButton } from "@/components/auth-button";
 import { LIBRARY_CHANGED_EVENT } from "@/components/auth-provider";
 import { DocumentCard } from "@/components/document-card";
-import { BookIcon, PaletteIcon, PlusIcon } from "@/components/icons";
+import { BookIcon, CheckIcon, ListIcon, PaletteIcon, PlusIcon } from "@/components/icons";
+import { usePlayback } from "@/components/playback-provider";
 import { InstallPrompt } from "@/components/install-prompt";
 import {
   ApiError,
@@ -46,6 +47,7 @@ export default function LibraryPage() {
   const [addOpen, setAddOpen] = useState(false);
   const [appearanceOpen, setAppearanceOpen] = useState(false);
   const appearance = useAppearance();
+  const player = usePlayback();
 
   const refresh = useCallback(async () => {
     try {
@@ -199,6 +201,20 @@ export default function LibraryPage() {
         <div className="flex items-center gap-2">
           <button
             type="button"
+            className="icon-button relative h-10 w-10"
+            aria-label={`Open playback queue (${player.queue.length})`}
+            title="Playback queue"
+            onClick={() => player.openQueue()}
+          >
+            <ListIcon className="h-4 w-4" />
+            {player.queue.length > 0 && (
+              <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] font-bold text-white">
+                {player.queue.length}
+              </span>
+            )}
+          </button>
+          <button
+            type="button"
             className="icon-button h-10 w-10"
             aria-label="Appearance Settings"
             title={`Theme: ${appearance.settings.theme === "warm" ? "Warm" : "Black & Blue"}`}
@@ -265,26 +281,58 @@ export default function LibraryPage() {
             <span className="text-xs text-white/30">Pick up where you left off</span>
           </div>
           <ul className="mt-3 flex gap-3 overflow-x-auto pb-2">
-            {recent.map((document) => (
-              <li key={document.id} className="shrink-0">
-                <Link
-                  href={`/read/${document.id}`}
-                  className="flex h-24 w-56 flex-col justify-between rounded-2xl border border-line px-4 py-3 transition hover:border-accent/60 hover:bg-white/[0.02]"
-                >
-                  <span className="line-clamp-2 text-sm font-medium leading-snug">
-                    {document.title}
-                  </span>
-                  <span className="text-[10px] uppercase tracking-[0.18em] text-white/35">
-                    {document.last_opened_at
-                      ? new Date(document.last_opened_at).toLocaleDateString(undefined, {
-                          month: "short",
-                          day: "numeric",
-                        })
-                      : "Recently"}
-                  </span>
-                </Link>
-              </li>
-            ))}
+            {recent.map((document) => {
+              const queued = player.queue.some(
+                (entry) => entry.documentId === document.id,
+              );
+              return (
+                <li key={document.id} className="relative shrink-0">
+                  <Link
+                    href={`/read/${document.id}`}
+                    className="flex h-24 w-56 flex-col justify-between rounded-2xl border border-line px-4 py-3 pr-10 transition hover:border-accent/60 hover:bg-white/[0.02]"
+                  >
+                    <span className="line-clamp-2 text-sm font-medium leading-snug">
+                      {document.title}
+                    </span>
+                    <span className="text-[10px] uppercase tracking-[0.18em] text-white/35">
+                      {document.last_opened_at
+                        ? new Date(document.last_opened_at).toLocaleDateString(undefined, {
+                            month: "short",
+                            day: "numeric",
+                          })
+                        : "Recently"}
+                    </span>
+                  </Link>
+                  <button
+                    type="button"
+                    aria-label={
+                      queued
+                        ? `Open playback queue with ${document.title}`
+                        : `Add ${document.title} to playback queue`
+                    }
+                    title={queued ? "In playback queue" : "Add to Queue"}
+                    className={`absolute right-2.5 top-2.5 flex h-7 w-7 items-center justify-center rounded-lg border border-line bg-black/70 transition hover:border-accent/60 hover:text-accent ${
+                      queued ? "text-accent" : "text-white/50"
+                    }`}
+                    onClick={() =>
+                      queued
+                        ? player.openQueue()
+                        : player.addToQueue({
+                            documentId: document.id,
+                            title: document.title,
+                            sourceType: document.source_type,
+                          })
+                    }
+                  >
+                    {queued ? (
+                      <CheckIcon className="h-3.5 w-3.5" />
+                    ) : (
+                      <ListIcon className="h-3.5 w-3.5" />
+                    )}
+                  </button>
+                </li>
+              );
+            })}
           </ul>
         </section>
       )}

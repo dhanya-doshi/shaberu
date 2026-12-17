@@ -10,11 +10,26 @@ from pydantic import BaseModel, Field, field_validator
 HIGHLIGHT_COLORS = ("yellow", "blue", "green", "pink", "purple")
 
 
+class SemanticBlockOut(BaseModel):
+    """A structured semantic block with clean HTML and Markdown renderings."""
+
+    block_type: str = "paragraph"
+    text: str = ""
+    level: int = 0
+    rows: list[list[str]] = Field(default_factory=list)
+    html: str = ""
+    markdown: str = ""
+    source: str = "deterministic"
+
+
 class Page(BaseModel):
     """A single page of extracted text."""
 
     page: int = Field(..., ge=1, description="1-based page number")
     text: str
+    blocks: list[SemanticBlockOut] | None = None
+    clean_html: str | None = None
+    markdown: str | None = None
 
 
 class DocumentUploadResponse(BaseModel):
@@ -37,6 +52,10 @@ class UrlRequest(BaseModel):
     """Payload for scraping a pasted article URL."""
 
     url: str = Field(..., min_length=1, max_length=2048, examples=["https://example.com/article"])
+    format_mode: str = Field(
+        default="classic",
+        description="Structured extraction mode: 'classic' deterministic or 'ai' AI-enhanced.",
+    )
 
 
 class ArticleResponse(BaseModel):
@@ -99,6 +118,10 @@ class TextRequest(BaseModel):
 
     title: str = Field(default="Untitled note", max_length=300)
     text: str = Field(..., min_length=1, max_length=2_000_000)
+    format_mode: str = Field(
+        default="classic",
+        description="Structured extraction mode: 'classic' deterministic or 'ai' AI-enhanced.",
+    )
 
 
 class TextResponse(BaseModel):

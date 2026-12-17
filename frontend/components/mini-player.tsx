@@ -5,6 +5,7 @@ import { usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 
 import {
+  ListIcon,
   NextSentenceIcon,
   PauseIcon,
   PlayIcon,
@@ -69,12 +70,13 @@ export function MiniPlayer() {
   const position = player.hasQueue
     ? formatPlaybackPosition(player.currentPage, player.currentSentenceIndex)
     : "Narration";
-  const readerHref = activeDocument
-    ? `/read/${encodeURIComponent(activeDocument.id)}?page=${Math.max(
-        player.currentPage,
-        1,
-      )}&sentence=${Math.max(player.currentSentenceIndex, 0)}`
-    : null;
+  const readerHref =
+    activeDocument?.id
+      ? `/read/${encodeURIComponent(activeDocument.id)}?page=${Math.max(
+          player.currentPage,
+          1,
+        )}&sentence=${Math.max(player.currentSentenceIndex, 0)}`
+      : null;
 
   const info = (
     <div className="min-w-0 flex-1 text-left">
@@ -163,6 +165,21 @@ export function MiniPlayer() {
             </button>
 
             <SleepTimerButton className="shrink-0" />
+
+            <button
+              type="button"
+              className="icon-button relative h-9 w-9"
+              aria-label={`Open playback queue (${player.queue.length})`}
+              title="Playback queue"
+              onClick={() => player.openQueue()}
+            >
+              <ListIcon className="h-4 w-4" />
+              {player.queue.length > 0 && (
+                <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-accent px-1 text-[9px] font-bold text-white">
+                  {player.queue.length}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"

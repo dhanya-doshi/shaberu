@@ -28,6 +28,7 @@ describe("sleep timer helpers", () => {
     expect(sleepTimerDurationMs("end-of-page")).toBeNull();
     const endsAt = sleepTimerEndsAt("10m", 1_000);
     expect(endsAt).toBe(1_000 + 600_000);
+    if (endsAt === null) throw new Error("expected minute deadline");
     expect(remainingSleepMs(endsAt, 1_000 + 60_000)).toBe(540_000);
     expect(remainingSleepMs(endsAt, endsAt + 50)).toBe(0);
     expect(remainingSleepMs(null, 10)).toBeNull();

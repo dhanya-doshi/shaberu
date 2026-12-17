@@ -28,6 +28,8 @@ export interface ResumePosition {
 export interface PlaybackPageSentences {
   page: number;
   sentences: string[];
+  /** Structured semantic blocks used for block-level auto-skip. */
+  blocks?: import("./types").SemanticBlock[];
 }
 
 export interface PlaybackQueueItem {

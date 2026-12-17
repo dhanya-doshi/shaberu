@@ -66,6 +66,9 @@ OPTIONAL_DOCUMENT_COLUMNS = (
     "toc",
     "pdf_path",
 )
+# Structured extraction columns on ``document_pages``. Missing columns are
+# stripped on retry so older projects keep storing plain page content.
+OPTIONAL_PAGE_COLUMNS = ("blocks", "clean_html", "markdown")
 
 # Storage bucket holding the original PDF bytes. The bucket is public-read in
 # ``supabase/schema.sql``; the service still hands the reader a short-lived
@@ -436,11 +439,7 @@ class MemoryService:
             **self._owner_columns(identity),
         }
         self._local_pages[document_id] = [
-            {
-                "document_id": document_id,
-                "page_number": page.number,
-                "content": page.text,
-            }
+            self._page_row(document_id, page)
             for page in pages
         ]
         if pdf_bytes:
@@ -613,16 +612,8 @@ class MemoryService:
             }
             self._insert_document_row(document_row)
 
-            self._insert(
-                "document_pages",
-                [
-                    {
-                        "document_id": document_id,
-                        "page_number": page.number,
-                        "content": page.text,
-                    }
-                    for page in pages
-                ],
+            self._insert_page_rows(
+                [self._page_row(document_id, page) for page in pages]
             )
 
             chunk_rows: list[dict[str, Any]] = []
@@ -653,6 +644,56 @@ class MemoryService:
             )
 
         return document_id
+
+    @staticmethod
+    def _page_row(document_id: str, page: Any) -> dict[str, Any]:
+        """Build a ``document_pages`` row including structured extraction data."""
+        row: dict[str, Any] = {
+            "document_id": document_id,
+            "page_number": page.number,
+            "content": page.text,
+        }
+        blocks = getattr(page, "blocks", ()) or ()
+        if blocks:
+            row["blocks"] = [
+                block.as_dict() if hasattr(block, "as_dict") else dict(block)
+                for block in blocks
+            ]
+        clean_html = getattr(page, "clean_html", "") or ""
+        if clean_html:
+            row["clean_html"] = clean_html
+        markdown = getattr(page, "markdown", "") or ""
+        if markdown:
+            row["markdown"] = markdown
+        return row
+
+    def _insert_page_rows(self, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Insert page rows, dropping structured columns missing in Supabase."""
+        prepared = [dict(row) for row in rows]
+        strip_order = [
+            name for name in OPTIONAL_PAGE_COLUMNS if any(name in row for row in prepared)
+        ]
+        while True:
+            try:
+                return self._insert("document_pages", prepared)
+            except MemoryError as exc:
+                missing = _missing_column_name(exc)
+                target = None
+                if missing and missing in OPTIONAL_PAGE_COLUMNS and any(
+                    missing in row for row in prepared
+                ):
+                    target = missing
+                elif strip_order:
+                    target = strip_order.pop(0)
+                if not target:
+                    raise
+                for row in prepared:
+                    row.pop(target, None)
+                logger.warning(
+                    "Supabase document_pages has no %r column; retrying the "
+                    "insert without it",
+                    target,
+                )
 
     def _insert_document_row(self, row: dict[str, Any]) -> dict[str, Any]:
         """Insert a documents row, stripping optional columns Supabase rejects.
@@ -1537,6 +1578,26 @@ class MemoryService:
             )
         if not pages and local is not None:
             pages = local["pages"]
+        elif pages and local is not None:
+            local_by_page = {
+                int(row.get("page_number") or index): row
+                for index, row in enumerate(local["pages"], start=1)
+                if isinstance(row, dict)
+            }
+            merged_pages: list[dict[str, Any]] = []
+            for row in pages:
+                combined = dict(row)
+                try:
+                    number = int(combined.get("page_number"))
+                except (TypeError, ValueError):
+                    number = -1
+                local_row = local_by_page.get(number)
+                if local_row:
+                    for key in OPTIONAL_PAGE_COLUMNS:
+                        if not combined.get(key) and local_row.get(key):
+                            combined[key] = local_row[key]
+                merged_pages.append(combined)
+            pages = merged_pages
 
         progress: dict[str, Any] | None = None
         try:

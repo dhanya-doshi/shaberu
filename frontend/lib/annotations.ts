@@ -5,6 +5,7 @@ import type {
   Highlight,
   HighlightColor,
   PageText,
+  SemanticBlock,
 } from "./types";
 import type { PlaybackPageSentences, StringStorage } from "./playback";
 
@@ -99,6 +100,39 @@ export function pageTextOf(
   return String(page.text || page.content || "");
 }
 
+function normalizeSemanticBlocks(value: unknown): SemanticBlock[] {
+  if (!Array.isArray(value)) return [];
+  const result: SemanticBlock[] = [];
+  for (const entry of value) {
+    if (!entry || typeof entry !== "object") continue;
+    const row = entry as Record<string, unknown>;
+    const blockType = String(
+      row.block_type ?? row.blockType ?? "paragraph",
+    );
+    const text = String(row.text ?? row.content ?? "");
+    const rawRows = Array.isArray(row.rows) ? row.rows : [];
+    const rows: string[][] = [];
+    for (const rawRow of rawRows) {
+      if (Array.isArray(rawRow)) {
+        rows.push(rawRow.map((cell) => String(cell ?? "")));
+      }
+    }
+    if (!text.trim() && rows.length === 0) continue;
+    const level = Number(row.level);
+    const block: SemanticBlock = {
+      block_type: blockType,
+      text,
+    };
+    if (Number.isFinite(level) && level > 0) block.level = level;
+    if (rows.length > 0) block.rows = rows;
+    if (typeof row.html === "string") block.html = row.html;
+    if (typeof row.markdown === "string") block.markdown = row.markdown;
+    if (typeof row.source === "string") block.source = row.source;
+    result.push(block);
+  }
+  return result;
+}
+
 /** Normalize a page list that may contain null entries or legacy fields. */
 export function normalizeBookPages(input: unknown): PageText[] {
   if (!Array.isArray(input)) return [];
@@ -109,14 +143,34 @@ export function normalizeBookPages(input: unknown): PageText[] {
       return;
     }
     if (!entry || typeof entry !== "object") return;
-    const row = entry as { page?: unknown; page_number?: unknown };
+    const row = entry as {
+      page?: unknown;
+      page_number?: unknown;
+      blocks?: unknown;
+      clean_html?: unknown;
+      cleanHtml?: unknown;
+      markdown?: unknown;
+    };
     const rawPage = Number(row.page ?? row.page_number);
     const page =
       Number.isFinite(rawPage) && rawPage >= 1 ? Math.trunc(rawPage) : index + 1;
-    pages.push({
+    const normalized: PageText = {
       page,
       text: pageTextOf(entry as { text?: unknown; content?: unknown }),
-    });
+    };
+    const blocks = normalizeSemanticBlocks(row.blocks);
+    if (blocks.length > 0) normalized.blocks = blocks;
+    const cleanHtml =
+      typeof row.clean_html === "string"
+        ? row.clean_html
+        : typeof row.cleanHtml === "string"
+          ? row.cleanHtml
+          : "";
+    if (cleanHtml) normalized.clean_html = cleanHtml;
+    if (typeof row.markdown === "string" && row.markdown) {
+      normalized.markdown = row.markdown;
+    }
+    pages.push(normalized);
   });
   return pages.sort((left, right) => left.page - right.page);
 }
@@ -842,16 +896,48 @@ export function writeLocalBookmarks(
 // ---------------------------------------------------------------------------
 
 export const AUTO_SKIP_STORAGE_PREFIX = "shaberu.autoskip.";
+export const GLOBAL_AUTO_SKIP_STORAGE_KEY = "shaberu.autoskip.default";
 
 export const DEFAULT_AUTO_SKIP_OVERRIDES: AutoSkipOverrides = {
+  mode: "classic",
+  skipHeaders: true,
+  skipFooters: true,
+  skipFootnotes: true,
+  skipTables: true,
+  skipFormulas: true,
+  skipCitations: true,
+  skipUrls: true,
+  skipParentheses: true,
+  skipBrackets: true,
+  skipBraces: true,
   skipPageNumbers: true,
   skipRepeatedHeadersFooters: true,
   skipFrontMatter: false,
   frontMatterPages: 1,
 };
 
+export const AUTO_SKIP_BLOCK_CATEGORIES = [
+  { key: "skipHeaders", blockType: "header", label: "Headers" },
+  { key: "skipFooters", blockType: "footer", label: "Footers" },
+  { key: "skipFootnotes", blockType: "footnote", label: "Footnotes" },
+  { key: "skipTables", blockType: "table", label: "Tables" },
+  { key: "skipFormulas", blockType: "formula", label: "Formulas" },
+  { key: "skipCitations", blockType: "citation", label: "Citations" },
+] as const;
+
+export const AUTO_SKIP_INLINE_CATEGORIES = [
+  { key: "skipUrls", label: "URLs" },
+  { key: "skipParentheses", label: "Parentheses (…)" },
+  { key: "skipBrackets", label: "Brackets […]" },
+  { key: "skipBraces", label: "Braces {…}" },
+] as const;
+
 export function autoSkipStorageKey(documentId: string): string {
   return `${AUTO_SKIP_STORAGE_PREFIX}${documentId}`;
+}
+
+function boolOr(value: unknown, fallback: boolean): boolean {
+  return typeof value === "boolean" ? value : fallback;
 }
 
 export function normalizeAutoSkipOverrides(
@@ -859,22 +945,30 @@ export function normalizeAutoSkipOverrides(
 ): AutoSkipOverrides {
   const source = value ?? {};
   const pages = Number(source.frontMatterPages);
+  const defaults = DEFAULT_AUTO_SKIP_OVERRIDES;
   return {
-    skipPageNumbers:
-      typeof source.skipPageNumbers === "boolean"
-        ? source.skipPageNumbers
-        : DEFAULT_AUTO_SKIP_OVERRIDES.skipPageNumbers,
-    skipRepeatedHeadersFooters:
-      typeof source.skipRepeatedHeadersFooters === "boolean"
-        ? source.skipRepeatedHeadersFooters
-        : DEFAULT_AUTO_SKIP_OVERRIDES.skipRepeatedHeadersFooters,
-    skipFrontMatter:
-      typeof source.skipFrontMatter === "boolean"
-        ? source.skipFrontMatter
-        : DEFAULT_AUTO_SKIP_OVERRIDES.skipFrontMatter,
+    mode: source.mode === "ai" || String(source.mode).toLowerCase() === "ai"
+      ? "ai"
+      : "classic",
+    skipHeaders: boolOr(source.skipHeaders, defaults.skipHeaders),
+    skipFooters: boolOr(source.skipFooters, defaults.skipFooters),
+    skipFootnotes: boolOr(source.skipFootnotes, defaults.skipFootnotes),
+    skipTables: boolOr(source.skipTables, defaults.skipTables),
+    skipFormulas: boolOr(source.skipFormulas, defaults.skipFormulas),
+    skipCitations: boolOr(source.skipCitations, defaults.skipCitations),
+    skipUrls: boolOr(source.skipUrls, defaults.skipUrls),
+    skipParentheses: boolOr(source.skipParentheses, defaults.skipParentheses),
+    skipBrackets: boolOr(source.skipBrackets, defaults.skipBrackets),
+    skipBraces: boolOr(source.skipBraces, defaults.skipBraces),
+    skipPageNumbers: boolOr(source.skipPageNumbers, defaults.skipPageNumbers),
+    skipRepeatedHeadersFooters: boolOr(
+      source.skipRepeatedHeadersFooters,
+      defaults.skipRepeatedHeadersFooters,
+    ),
+    skipFrontMatter: boolOr(source.skipFrontMatter, defaults.skipFrontMatter),
     frontMatterPages: Number.isFinite(pages)
       ? Math.min(Math.max(Math.trunc(pages), 0), 50)
-      : DEFAULT_AUTO_SKIP_OVERRIDES.frontMatterPages,
+      : defaults.frontMatterPages,
   };
 }
 
@@ -887,12 +981,11 @@ function browserStorage(): StringStorage | null {
   }
 }
 
-export function readAutoSkipOverrides(
-  documentId: string,
+export function readGlobalAutoSkipOverrides(
   storage: StringStorage | null = browserStorage(),
 ): AutoSkipOverrides {
   try {
-    const raw = storage?.getItem(autoSkipStorageKey(documentId));
+    const raw = storage?.getItem(GLOBAL_AUTO_SKIP_STORAGE_KEY);
     if (!raw) return { ...DEFAULT_AUTO_SKIP_OVERRIDES };
     const parsed: unknown = JSON.parse(raw);
     if (!parsed || typeof parsed !== "object") {
@@ -904,9 +997,42 @@ export function readAutoSkipOverrides(
   }
 }
 
+export function writeGlobalAutoSkipOverrides(
+  overrides: Partial<AutoSkipOverrides>,
+  storage: StringStorage | null = browserStorage(),
+): AutoSkipOverrides {
+  const next = normalizeAutoSkipOverrides(overrides);
+  try {
+    storage?.setItem(GLOBAL_AUTO_SKIP_STORAGE_KEY, JSON.stringify(next));
+  } catch {
+    // Private modes can reject writes; the in-memory setting still applies.
+  }
+  return next;
+}
+
+export function readAutoSkipOverrides(
+  documentId: string,
+  storage: StringStorage | null = browserStorage(),
+  fallback?: Partial<AutoSkipOverrides>,
+): AutoSkipOverrides {
+  try {
+    const raw = storage?.getItem(autoSkipStorageKey(documentId));
+    if (raw) {
+      const parsed: unknown = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        return normalizeAutoSkipOverrides(parsed as Partial<AutoSkipOverrides>);
+      }
+    }
+  } catch {
+    // Fall through to the global default profile below.
+  }
+  if (fallback) return normalizeAutoSkipOverrides(fallback);
+  return readGlobalAutoSkipOverrides(storage);
+}
+
 export function writeAutoSkipOverrides(
   documentId: string,
-  overrides: AutoSkipOverrides,
+  overrides: Partial<AutoSkipOverrides>,
   storage: StringStorage | null = browserStorage(),
 ): AutoSkipOverrides {
   const next = normalizeAutoSkipOverrides(overrides);
@@ -918,8 +1044,185 @@ export function writeAutoSkipOverrides(
   return next;
 }
 
+/** Drop a book's override so it inherits the global default profile again. */
+export function removeAutoSkipOverrides(
+  documentId: string,
+  storage: StringStorage | null = browserStorage(),
+): AutoSkipOverrides {
+  try {
+    storage?.removeItem?.(autoSkipStorageKey(documentId));
+  } catch {
+    // Ignore storage failures; callers still receive the global defaults.
+  }
+  return readGlobalAutoSkipOverrides(storage);
+}
+
 const PAGE_NUMBER_PATTERN =
   /^(?:(?:page|p\.?)\s*)?\d{1,4}(?:\s*(?:of|\/)\s*\d{1,4})?\.?$/i;
+const FOOTNOTE_PATTERN =
+  /^\s*(?:\[\^[^\]]+\]\s*:|[*†‡§]\s+\S|\[\d{1,3}\]\s+\S?|[\[(]\s*(?:note|nb|see(?: also)?|editor'?s note)\b.*?[\])]\s*$)/i;
+const CITATION_PATTERN =
+  /^\s*(?:\[\d{1,3}\]\s+\S|(?:doi:|https?:\/\/(?:dx\.)?doi\.org\/)\S+)/i;
+const MATH_SYMBOL_PATTERN = /[∑∫√≤≥≠→∞∂∆πθαβγλμσφ^]/;
+const TABLE_SEPARATOR = /^\s*\|?\s*:?-{2,}:?\s*(?:\|\s*:?-{2,}:?\s*)+\|?\s*$/;
+const FORMULA_BLOCK_PATTERN = /\$\$[\s\S]+\$\$|\\\[[\s\S]+\\\]|\\\(.+\\\)|^\$.+\$$/;
+const FORMULA_LINE_PATTERN =
+  /(?:^[A-Za-z]\w*\s*[=+\-*/^]\s*\S+.*[=+\-*/^]|^[A-Za-z0-9_^()\s]+\s*=\s*.+$)/;
+
+function hasPipeTable(text: string): boolean {
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (lines.length >= 2 && lines.some((line) => TABLE_SEPARATOR.test(line))) {
+    return true;
+  }
+  return lines.filter((line) => (line.match(/\|/g) ?? []).length >= 2).length >= 2;
+}
+
+function looksLikeFormula(text: string): boolean {
+  const stripped = text.trim();
+  if (!stripped) return false;
+  if (FORMULA_BLOCK_PATTERN.test(stripped)) return true;
+  if (stripped.length > 160) return false;
+  if (FORMULA_LINE_PATTERN.test(stripped)) return true;
+  const letters = (stripped.match(/[A-Za-z]/g) ?? []).length;
+  const symbols = (stripped.match(new RegExp(MATH_SYMBOL_PATTERN.source, "g")) ?? [])
+    .length;
+  return symbols >= 2 && letters <= symbols * 2;
+}
+
+function semanticBlockSkipped(
+  block: SemanticBlock,
+  effective: AutoSkipOverrides,
+): boolean {
+  const blockType = String(block.block_type || "paragraph");
+  const text = String(block.text ?? "").trim();
+  const categoryFlag: Record<string, boolean> = {
+    header: effective.skipHeaders,
+    footer: effective.skipFooters,
+    footnote: effective.skipFootnotes,
+    table: effective.skipTables,
+    formula: effective.skipFormulas,
+    citation: effective.skipCitations,
+  };
+  if (blockType in categoryFlag && categoryFlag[blockType]) return true;
+  if (text && PAGE_NUMBER_PATTERN.test(text) && effective.skipPageNumbers) {
+    return true;
+  }
+  if (effective.mode !== "classic" || !text) return false;
+  if (FOOTNOTE_PATTERN.test(text) && effective.skipFootnotes) return true;
+  if (CITATION_PATTERN.test(text) && effective.skipCitations) return true;
+  if (looksLikeFormula(text) && effective.skipFormulas) return true;
+  if (hasPipeTable(text) && effective.skipTables) return true;
+  return false;
+}
+
+/** Whether a whole semantic block should be muted and skipped from TTS. */
+export function isSemanticBlockSkipped(
+  block: SemanticBlock,
+  overrides: Partial<AutoSkipOverrides>,
+): boolean {
+  return semanticBlockSkipped(block, normalizeAutoSkipOverrides(overrides));
+}
+
+function repeatedBlockKeys(
+  pages: PlaybackPageSentences[],
+): Map<string, "header" | "footer"> {
+  const counts = new Map<string, number>();
+  const positions = new Map<string, "header" | "footer">();
+  for (const page of pages) {
+    const blocks = (page.blocks ?? []).filter((block) =>
+      String(block.text ?? "").trim(),
+    );
+    if (blocks.length === 0) continue;
+    const seen = new Set<string>();
+    const candidates: Array<[number, SemanticBlock]> = [
+      [0, blocks[0]],
+      [blocks.length - 1, blocks[blocks.length - 1]],
+    ];
+    for (const [position, block] of candidates) {
+      const key = String(block.text ?? "")
+        .replace(/\s+/g, " ")
+        .trim()
+        .toLowerCase();
+      if (!key || key.length > 100 || seen.has(key)) continue;
+      seen.add(key);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+      if (!positions.has(key)) {
+        positions.set(key, position === 0 ? "header" : "footer");
+      }
+    }
+  }
+  const repeated = new Map<string, "header" | "footer">();
+  for (const [key, count] of counts) {
+    if (count >= 2) repeated.set(key, positions.get(key) ?? "footer");
+  }
+  return repeated;
+}
+
+export interface AutoSkipSpan {
+  text: string;
+  skipped: boolean;
+}
+
+function inlineSkipPattern(effective: AutoSkipOverrides): RegExp | null {
+  const parts: string[] = [];
+  if (effective.skipUrls) parts.push("(?:https?:\\/\\/|www\\.)[^\\s<>()\\[\\]{}]+");
+  if (effective.skipParentheses) parts.push("\\([^()]*\\)");
+  if (effective.skipBrackets) parts.push("\\[[^\\[\\]]*\\]");
+  if (effective.skipBraces) parts.push("\\{[^{}]*\\}");
+  if (parts.length === 0) return null;
+  return new RegExp(parts.join("|"), "g");
+}
+
+/** Split a sentence into visible spans, marking auto-skipped inline spans. */
+export function splitAutoSkipSpans(
+  sentence: string,
+  overrides: Partial<AutoSkipOverrides>,
+): AutoSkipSpan[] {
+  const text = String(sentence ?? "");
+  if (!text) return [];
+  const effective = normalizeAutoSkipOverrides(overrides);
+  const pattern = inlineSkipPattern(effective);
+  if (!pattern) return [{ text, skipped: false }];
+  const spans: AutoSkipSpan[] = [];
+  let cursor = 0;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const matched = match[0];
+    if (!matched) {
+      pattern.lastIndex += 1;
+      continue;
+    }
+    if (match.index > cursor) {
+      spans.push({ text: text.slice(cursor, match.index), skipped: false });
+    }
+    spans.push({ text: matched, skipped: true });
+    cursor = match.index + matched.length;
+  }
+  if (cursor < text.length) {
+    spans.push({ text: text.slice(cursor), skipped: false });
+  }
+  return spans.length > 0 ? spans : [{ text, skipped: false }];
+}
+
+/** Remove inline auto-skip spans from narration text. */
+export function filterInlineAutoSkip(
+  sentence: string,
+  overrides: Partial<AutoSkipOverrides>,
+): string {
+  const spans = splitAutoSkipSpans(sentence, overrides);
+  if (!spans.some((span) => span.skipped)) return String(sentence ?? "");
+  const kept = spans
+    .filter((span) => !span.skipped)
+    .map((span) => span.text)
+    .join("");
+  return kept
+    .replace(/\s{2,}/g, " ")
+    .replace(/\s+([,.;:!?])/g, "$1")
+    .trim();
+}
 
 function normalizedSentence(text: string): string {
   return text.replace(/\s+/g, " ").trim().toLowerCase();
@@ -943,41 +1246,158 @@ function repeatedSentences(pages: PlaybackPageSentences[]): Set<string> {
   return repeated;
 }
 
+export function blockSentenceCount(block: SemanticBlock): number {
+  const text = String(block.text ?? "");
+  if (!text.trim()) return 0;
+  try {
+    return flattenParagraphs(buildParagraphs(text)).length;
+  } catch {
+    return 1;
+  }
+}
+
+function repeatedBlockKey(block: SemanticBlock): string {
+  return String(block.text ?? "")
+    .replace(/\s+/g, " ")
+    .trim()
+    .toLowerCase();
+}
+
+function repeatedMarginSkipped(
+  block: SemanticBlock,
+  effective: AutoSkipOverrides,
+  repeatedBlocks: Map<string, "header" | "footer">,
+): boolean {
+  if (!effective.skipRepeatedHeadersFooters) return false;
+  const repeatedMargin = repeatedBlocks.get(repeatedBlockKey(block));
+  if (!repeatedMargin) return false;
+  return (
+    (repeatedMargin === "header" && effective.skipHeaders) ||
+    (repeatedMargin === "footer" && effective.skipFooters)
+  );
+}
+
+function blockIsSkipped(
+  block: SemanticBlock,
+  effective: AutoSkipOverrides,
+  repeatedBlocks: Map<string, "header" | "footer">,
+): boolean {
+  return (
+    semanticBlockSkipped(block, effective) ||
+    repeatedMarginSkipped(block, effective, repeatedBlocks)
+  );
+}
+
+/**
+ * Block-level muted flags per page for the Clean Text View. Mirrors the block
+ * filtering used by narration so skipped blocks stay visible but dimmed.
+ */
+export function skippedBlockFlags(
+  pages: PlaybackPageSentences[],
+  overrides: Partial<AutoSkipOverrides>,
+): boolean[][] {
+  const effective = normalizeAutoSkipOverrides(overrides);
+  const repeatedBlocks = effective.skipRepeatedHeadersFooters
+    ? repeatedBlockKeys(pages)
+    : new Map<string, "header" | "footer">();
+  return pages.map((page) =>
+    (page.blocks ?? []).map((block) =>
+      blockIsSkipped(block, effective, repeatedBlocks),
+    ),
+  );
+}
+
+function skippedBlockSentenceIndices(
+  page: PlaybackPageSentences,
+  effective: AutoSkipOverrides,
+  repeatedBlocks: Map<string, "header" | "footer">,
+): Set<number> {
+  const skipped = new Set<number>();
+  const blocks = page.blocks ?? [];
+  if (blocks.length === 0) return skipped;
+  let cursor = 0;
+  for (const block of blocks) {
+    const count = blockSentenceCount(block);
+    if (blockIsSkipped(block, effective, repeatedBlocks)) {
+      for (let offset = 0; offset < count; offset += 1) {
+        skipped.add(cursor + offset);
+      }
+    }
+    cursor += count;
+  }
+  return skipped;
+}
+
 /**
  * Blank out sentences that narration should auto-skip while preserving each
  * page's sentence positions. ``buildPlaybackQueue`` already drops empty
  * strings, so spoken sentence indices continue to match the reader UI.
+ *
+ * Block-level categories use semantic ``blocks`` when present; inline spans
+ * (URLs, parentheses, brackets, braces) are removed from the spoken copy
+ * while the reader keeps rendering them muted.
  */
 export function applyAutoSkip(
   pages: PlaybackPageSentences[],
-  overrides: AutoSkipOverrides,
+  overrides: Partial<AutoSkipOverrides>,
 ): PlaybackPageSentences[] {
   const effective = normalizeAutoSkipOverrides(overrides);
   const repeated = effective.skipRepeatedHeadersFooters
     ? repeatedSentences(pages)
     : new Set<string>();
+  const repeatedBlocks = effective.skipRepeatedHeadersFooters
+    ? repeatedBlockKeys(pages)
+    : new Map<string, "header" | "footer">();
 
-  return pages.map((page) => ({
-    page: page.page,
-    sentences: page.sentences.map((sentence) => {
-      const trimmed = sentence.trim();
-      if (!trimmed) return "";
-      if (
-        effective.skipFrontMatter &&
-        page.page <= effective.frontMatterPages
-      ) {
-        return "";
-      }
-      if (effective.skipPageNumbers && PAGE_NUMBER_PATTERN.test(trimmed)) {
-        return "";
-      }
-      if (
-        effective.skipRepeatedHeadersFooters &&
-        repeated.has(normalizedSentence(trimmed))
-      ) {
-        return "";
-      }
-      return sentence;
-    }),
-  }));
+  return pages.map((page) => {
+    const blockSkipped = skippedBlockSentenceIndices(
+      page,
+      effective,
+      repeatedBlocks,
+    );
+    return {
+      page: page.page,
+      ...(page.blocks ? { blocks: page.blocks } : {}),
+      sentences: page.sentences.map((sentence, sentenceIndex) => {
+        const trimmed = sentence.trim();
+        if (!trimmed) return "";
+        if (blockSkipped.has(sentenceIndex)) return "";
+        if (
+          effective.skipFrontMatter &&
+          page.page <= effective.frontMatterPages
+        ) {
+          return "";
+        }
+        if (
+          effective.skipPageNumbers &&
+          PAGE_NUMBER_PATTERN.test(trimmed)
+        ) {
+          return "";
+        }
+        if (
+          effective.skipRepeatedHeadersFooters &&
+          repeated.has(normalizedSentence(trimmed))
+        ) {
+          return "";
+        }
+        let spoken = trimmed;
+        if (effective.mode === "classic") {
+          if (FOOTNOTE_PATTERN.test(trimmed) && effective.skipFootnotes) {
+            return "";
+          }
+          if (CITATION_PATTERN.test(trimmed) && effective.skipCitations) {
+            return "";
+          }
+          if (looksLikeFormula(trimmed) && effective.skipFormulas) {
+            return "";
+          }
+          if (hasPipeTable(trimmed) && effective.skipTables) {
+            return "";
+          }
+        }
+        spoken = filterInlineAutoSkip(trimmed, effective);
+        return spoken.trim() ? spoken : "";
+      }),
+    };
+  });
 }

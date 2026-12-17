@@ -5,18 +5,21 @@ import { Component, useEffect, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 import { AppearanceSettingsPanel } from "@/components/appearance-settings";
+import { AutoSkipSettingsPanel } from "@/components/auto-skip-settings";
 import {
   BookmarkIcon,
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
   HighlightIcon,
+  ListIcon,
   MoreIcon,
   PencilIcon,
   SearchIcon,
   TrashIcon,
   XIcon,
 } from "@/components/icons";
+import { usePlayback } from "@/components/playback-provider";
 import { SleepTimerPanel } from "@/components/sleep-timer-control";
 import {
   HIGHLIGHT_COLORS,
@@ -64,6 +67,7 @@ interface ReaderMoreDrawerProps {
   onSelectMatch: (index: number) => void;
   autoSkipOverrides: AutoSkipOverrides;
   onAutoSkipChange: (overrides: AutoSkipOverrides) => void;
+  onAutoSkipReset?: () => void;
   onTitleChange: (title: string) => void;
 }
 
@@ -137,10 +141,13 @@ export function ReaderMoreDrawer({
   onSelectMatch,
   autoSkipOverrides,
   onAutoSkipChange,
+  onAutoSkipReset,
   onTitleChange,
 }: ReaderMoreDrawerProps) {
   const router = useRouter();
+  const player = usePlayback();
   const [colorFilter, setColorFilter] = useState<HighlightColor | "all">("all");
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [titleDraft, setTitleDraft] = useState(title);
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
@@ -159,6 +166,7 @@ export function ReaderMoreDrawer({
       setDeleteError(null);
       setRenameError(null);
       setRenameNotice(null);
+      setQueueNotice(null);
     }
   }, [open]);
 
@@ -330,6 +338,51 @@ export function ReaderMoreDrawer({
             </section>
           </SearchPanelBoundary>
 
+          {/* Playback queue */}
+          <section aria-label="Playback Queue">
+            <SectionHeading
+              icon={<ListIcon className="h-3.5 w-3.5" />}
+              title="Playback Queue"
+              count={`${player.queue.length} queued`}
+            />
+            <div className="space-y-2.5 rounded-xl border border-line bg-white/[0.02] p-3">
+              <p className="text-[11px] leading-relaxed text-white/40">
+                Add this book to the queue and it will start automatically when
+                the current item finishes.
+              </p>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const added = player.addToQueue({
+                      documentId: bookId,
+                      title,
+                    });
+                    setQueueNotice(
+                      added ? "Added to playback queue." : "Already in the queue.",
+                    );
+                  }}
+                  className="btn-primary flex-1 px-3 py-2 text-xs"
+                >
+                  Add to Queue
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    onClose();
+                    player.openQueue();
+                  }}
+                  className="btn-ghost px-3 py-2 text-xs"
+                >
+                  Open Queue ({player.queue.length})
+                </button>
+              </div>
+              {queueNotice && (
+                <p className="text-[10px] text-accent">{queueNotice}</p>
+              )}
+            </div>
+          </section>
+
           {/* Highlights */}
           <section aria-label="Highlights">
             <SectionHeading
@@ -475,88 +528,28 @@ export function ReaderMoreDrawer({
           {/* Auto-skip overrides */}
           <section aria-label="Book Auto-Skip Overrides">
             <SectionHeading title="Book Auto-Skip Overrides" />
-            <div className="space-y-3 rounded-xl border border-line bg-white/[0.02] p-3">
-              <p className="text-[11px] leading-relaxed text-white/40">
-                Override global narration auto-skip rules for this book. Skipped
-                lines stay visible in the text view.
-              </p>
-              <label className="flex items-start justify-between gap-3 text-xs text-white/75">
-                <span>
-                  Skip front matter pages
-                  <span className="mt-0.5 block text-[10px] text-white/35">
-                    Ignore narration on the first pages
-                  </span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="mt-0.5 accent-accent"
-                  checked={autoSkipOverrides.skipFrontMatter}
-                  onChange={(event) =>
-                    onAutoSkipChange({
-                      ...autoSkipOverrides,
-                      skipFrontMatter: event.target.checked,
-                    })
-                  }
-                />
-              </label>
-              <label className="flex items-center justify-between gap-3 pl-0 text-[11px] text-white/50">
-                <span>Front matter page count</span>
-                <input
-                  type="number"
-                  min={0}
-                  max={50}
-                  value={autoSkipOverrides.frontMatterPages}
-                  disabled={!autoSkipOverrides.skipFrontMatter}
-                  onChange={(event) =>
-                    onAutoSkipChange({
-                      ...autoSkipOverrides,
-                      frontMatterPages: Number(event.target.value),
-                    })
-                  }
-                  className="w-16 rounded-lg border border-line bg-black px-2 py-1 text-right text-xs text-white outline-none focus:border-accent/60 disabled:opacity-40"
-                />
-              </label>
-              <label className="flex items-start justify-between gap-3 text-xs text-white/75">
-                <span>
-                  Skip page numbers
-                  <span className="mt-0.5 block text-[10px] text-white/35">
-                    Ignore standalone lines like “Page 4” or “12”
-                  </span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="mt-0.5 accent-accent"
-                  checked={autoSkipOverrides.skipPageNumbers}
-                  onChange={(event) =>
-                    onAutoSkipChange({
-                      ...autoSkipOverrides,
-                      skipPageNumbers: event.target.checked,
-                    })
-                  }
-                />
-              </label>
-              <label className="flex items-start justify-between gap-3 text-xs text-white/75">
-                <span>
-                  Skip repeated headers &amp; footers
-                  <span className="mt-0.5 block text-[10px] text-white/35">
-                    Drop short lines repeated across pages
-                  </span>
-                </span>
-                <input
-                  type="checkbox"
-                  className="mt-0.5 accent-accent"
-                  checked={autoSkipOverrides.skipRepeatedHeadersFooters}
-                  onChange={(event) =>
-                    onAutoSkipChange({
-                      ...autoSkipOverrides,
-                      skipRepeatedHeadersFooters: event.target.checked,
-                    })
-                  }
-                />
-              </label>
+            <p className="mb-2 text-[11px] leading-relaxed text-white/40">
+              Override global narration auto-skip rules for this book. Skipped
+              blocks and spans stay visible in Clean Text View at reduced
+              opacity.
+            </p>
+            <AutoSkipSettingsPanel
+              overrides={autoSkipOverrides}
+              onChange={onAutoSkipChange}
+            />
+            <div className="mt-2 flex items-center justify-between gap-2">
               <p className="text-[10px] text-white/30">
                 Saved as overrides for this book.
               </p>
+              {onAutoSkipReset && (
+                <button
+                  type="button"
+                  onClick={onAutoSkipReset}
+                  className="text-[11px] font-medium text-white/45 underline-offset-2 transition hover:text-accent hover:underline"
+                >
+                  Use global defaults
+                </button>
+              )}
             </div>
             {annotationError && (
               <p className="mt-2 rounded-lg border border-line px-3 py-2 text-[11px] text-white/55">

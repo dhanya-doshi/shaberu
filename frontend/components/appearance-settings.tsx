@@ -3,6 +3,7 @@
 import { useEffect, useState } from "react";
 
 import { useAppearance } from "@/components/appearance-provider";
+import { AutoSkipSettingsPanel } from "@/components/auto-skip-settings";
 import {
   CheckIcon,
   MinusIcon,
@@ -10,6 +11,12 @@ import {
   PlusIcon,
   XIcon,
 } from "@/components/icons";
+import {
+  DEFAULT_AUTO_SKIP_OVERRIDES,
+  readGlobalAutoSkipOverrides,
+  writeGlobalAutoSkipOverrides,
+} from "@/lib/annotations";
+import type { AutoSkipOverrides } from "@/lib/types";
 import {
   clampReaderFontSize,
   contrastTextColor,
@@ -25,10 +32,21 @@ import {
 export function AppearanceSettingsPanel() {
   const { settings, updateSettings, resetSettings } = useAppearance();
   const [colorDraft, setColorDraft] = useState(settings.cursorColor);
+  const [autoSkipDefaults, setAutoSkipDefaults] = useState<AutoSkipOverrides>(
+    () => ({ ...DEFAULT_AUTO_SKIP_OVERRIDES }),
+  );
 
   useEffect(() => {
     setColorDraft(settings.cursorColor);
   }, [settings.cursorColor]);
+
+  useEffect(() => {
+    setAutoSkipDefaults(readGlobalAutoSkipOverrides());
+  }, []);
+
+  const changeAutoSkipDefaults = (next: AutoSkipOverrides) => {
+    setAutoSkipDefaults(writeGlobalAutoSkipOverrides(next));
+  };
 
   const stepFontSize = (delta: number) => {
     updateSettings({
@@ -267,6 +285,31 @@ export function AppearanceSettingsPanel() {
               spoken word
             </span>
           </span>
+        </div>
+      </section>
+
+      <section aria-label="Global Auto-Skip Defaults">
+        <h3 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45">
+          Auto-Skip Defaults
+        </h3>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-white/45">
+          Applied to every book without a per-book override. Readers can adjust
+          this from the More menu for a single book.
+        </p>
+        <div className="mt-2.5">
+          <AutoSkipSettingsPanel
+            overrides={autoSkipDefaults}
+            onChange={changeAutoSkipDefaults}
+          />
+        </div>
+        <div className="mt-2 flex justify-end">
+          <button
+            type="button"
+            onClick={() => changeAutoSkipDefaults(DEFAULT_AUTO_SKIP_OVERRIDES)}
+            className="text-[11px] font-medium text-white/45 underline-offset-2 transition hover:text-accent hover:underline"
+          >
+            Restore default auto-skip
+          </button>
         </div>
       </section>
 

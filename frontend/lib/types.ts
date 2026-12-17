@@ -1,10 +1,36 @@
 export type SourceType = "pdf" | "txt" | "url" | "docx";
 
+export type SemanticBlockType =
+  | "heading"
+  | "paragraph"
+  | "table"
+  | "header"
+  | "footer"
+  | "footnote"
+  | "formula"
+  | "citation";
+
+export interface SemanticBlock {
+  block_type: SemanticBlockType | string;
+  text: string;
+  level?: number;
+  rows?: string[][];
+  html?: string;
+  markdown?: string;
+  source?: string;
+}
+
 export interface PageText {
   page: number;
   text: string;
   /** Legacy/alternate API field normalised into ``text`` on read. */
   content?: string | null;
+  /** Structured semantic blocks with block_type tags. */
+  blocks?: SemanticBlock[];
+  /** Clean formatted HTML built from the semantic blocks. */
+  clean_html?: string;
+  /** Markdown rendering of the page blocks. */
+  markdown?: string;
 }
 
 export interface TocEntry {
@@ -174,7 +200,21 @@ export interface Bookmark {
   created_at: string | null;
 }
 
+export type AutoSkipMode = "classic" | "ai";
+
 export interface AutoSkipOverrides {
+  mode: AutoSkipMode;
+  skipHeaders: boolean;
+  skipFooters: boolean;
+  skipFootnotes: boolean;
+  skipTables: boolean;
+  skipFormulas: boolean;
+  skipCitations: boolean;
+  skipUrls: boolean;
+  skipParentheses: boolean;
+  skipBrackets: boolean;
+  skipBraces: boolean;
+  // Legacy/reader layout options kept for persisted compatibility.
   skipPageNumbers: boolean;
   skipRepeatedHeadersFooters: boolean;
   skipFrontMatter: boolean;
