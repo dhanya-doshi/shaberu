@@ -30,6 +30,8 @@ import {
 } from "@/lib/web-speech";
 import { DEFAULT_SHABERU_VOICE_ID, isKnownVoice } from "@/lib/voices";
 import { applyAutoSkip, readAutoSkipOverrides } from "@/lib/annotations";
+import { moveQueueItemToIndex } from "@/lib/queue";
+import { clearPrebufferedAudio, selectVoice } from "@/lib/voice-hot-swap";
 import {
   applyPlaybackSpeed,
   buildPlaybackQueue,
@@ -172,6 +174,8 @@ export interface PlaybackApi {
   addToQueue: (entry: PlaybackQueueInput) => boolean;
   removeFromQueue: (entryId: string) => void;
   moveQueueItem: (entryId: string, direction: -1 | 1) => void;
+  moveQueueToIndex: (entryId: string, targetIndex: number) => void;
+  insertQueueEntry: (entry: PlaybackQueueEntry, index: number) => void;
   clearQueue: () => void;
   playQueueEntry: (entryId: string) => Promise<void>;
   label: string | null;
@@ -1262,15 +1266,63 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     if (spareRef.current) applyPlaybackSpeed(spareRef.current, next);
   }, []);
 
-  const setVoiceId = useCallback((next: string) => {
-    voiceRef.current = next;
-    setVoiceIdState(next);
-    try {
-      safeLocalStorage()?.setItem(PLAYBACK_VOICE_STORAGE_KEY, next);
-    } catch {
-      // Ignore private-mode write failures.
-    }
-  }, []);
+  const setVoiceId = useCallback(
+    (next: string) => {
+      const clean = next.trim();
+      if (!clean || clean === voiceRef.current) return;
+
+      // Update the active voice reference/state/localStorage immediately so a
+      // hot-swap never waits for synthesis or a re-render.
+      voiceRef.current = clean;
+      setVoiceIdState(clean);
+      try {
+        safeLocalStorage()?.setItem(PLAYBACK_VOICE_STORAGE_KEY, clean);
+      } catch {
+        // Ignore private-mode write failures.
+      }
+
+      const queue = queueRef.current;
+      if (!queue || queue.items.length === 0) return;
+
+      const resumedPlaying = isPlayingRef.current;
+      const resumedPaused = userPausedRef.current;
+      const startIndex = Math.max(indexRef.current, 0);
+
+      // Invalidate the stale run, cancel Kokoro/Web Speech work, and flush the
+      // pre-buffered next sentence generated under the old voice.
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
+      cancelPending();
+      clearPrebufferedAudio(
+        [audioRef.current, spareRef.current],
+        [activeUrlRef.current, spareUrlRef.current],
+      );
+      activeUrlRef.current = null;
+      spareUrlRef.current = null;
+      activePrimedIndexRef.current = -1;
+      primedRef.current = null;
+      isPlayingRef.current = false;
+      completedRef.current = false;
+      userPausedRef.current = resumedPaused;
+
+      const switched = selectVoice(clean, {
+        voiceId: voiceRef.current,
+        voices: queue.voices,
+      });
+      queueRef.current = { items: queue.items, voices: switched.voices };
+
+      void runQueue(
+        queue.items,
+        switched.voices,
+        token,
+        startIndex,
+        resumedPlaying,
+      ).catch((cause) => {
+        console.error("[shaberu] voice hot-swap failed", cause);
+      });
+    },
+    [cancelPending, runQueue],
+  );
 
   const playTrack = useCallback(
     async (track: PlaybackTrack, options?: { autoplay?: boolean }) => {
@@ -1467,6 +1519,29 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         if (target < 0 || target >= current.length) return current;
         const next = [...current];
         [next[index], next[target]] = [next[target], next[index]];
+        return next;
+      });
+    },
+    [updateQueue],
+  );
+
+  const moveQueueToIndex = useCallback(
+    (entryId: string, targetIndex: number) => {
+      updateQueue((current) => {
+        const index = current.findIndex((entry) => entry.id === entryId);
+        if (index < 0) return current;
+        return moveQueueItemToIndex(current, index, targetIndex);
+      });
+    },
+    [updateQueue],
+  );
+
+  const insertQueueEntry = useCallback(
+    (entry: PlaybackQueueEntry, index: number) => {
+      updateQueue((current) => {
+        if (current.some((item) => item.id === entry.id)) return current;
+        const next = [...current];
+        next.splice(Math.min(Math.max(Math.trunc(index) || 0, 0), next.length), 0, entry);
         return next;
       });
     },
@@ -2041,6 +2116,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       addToQueue,
       removeFromQueue,
       moveQueueItem,
+      moveQueueToIndex,
+      insertQueueEntry,
       clearQueue,
       playQueueEntry,
       label,
@@ -2082,6 +2159,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       addToQueue,
       removeFromQueue,
       moveQueueItem,
+      moveQueueToIndex,
+      insertQueueEntry,
       clearQueue,
       playQueueEntry,
       label,

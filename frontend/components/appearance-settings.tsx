@@ -78,7 +78,12 @@ export function AppearanceSettingsPanel({
                 type="button"
                 data-theme-option={theme.id}
                 aria-pressed={active}
-                onClick={() => updateSettings({ theme: theme.id })}
+                onClick={(event) =>
+                  updateSettings(
+                    { theme: theme.id },
+                    { x: event.clientX, y: event.clientY },
+                  )
+                }
                 className={`rounded-2xl border p-3 text-left transition ${
                   active
                     ? "border-accent bg-accent/10 shadow-glow"

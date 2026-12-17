@@ -54,6 +54,8 @@ export interface DocumentSummary {
   created_at: string | null;
   updated_at?: string | null;
   last_opened_at?: string | null;
+  /** Rendered page-1 WebP cover when the server has one stored. */
+  cover_url?: string | null;
 }
 
 export interface Progress {

@@ -10,6 +10,7 @@ import { PlaybackProvider } from "@/components/playback-provider";
 import { PlaybackQueueDrawer } from "@/components/playback-queue-drawer";
 import { ReportIssueModalHost } from "@/components/report-issue";
 import { ServiceWorkerRegistrar } from "@/components/service-worker-registrar";
+import { VoiceFan } from "@/components/voice-fan";
 
 import "./globals.css";
 
@@ -64,6 +65,7 @@ export default function RootLayout({ children }: { children: ReactNode }) {
                 <ServiceWorkerRegistrar />
                 {children}
                 <MiniPlayer />
+                <VoiceFan />
                 <PlaybackQueueDrawer />
                 <AuthModal />
                 <ReportIssueModalHost />

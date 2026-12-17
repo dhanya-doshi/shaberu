@@ -30,6 +30,7 @@ alter table public.documents
     add column if not exists last_opened_at timestamptz,
     add column if not exists toc jsonb not null default '[]'::jsonb,
     add column if not exists pdf_path text,
+    add column if not exists cover_path text,
     add column if not exists updated_at timestamptz not null default now();
 
 -- Word documents join the source types accepted by the parser.

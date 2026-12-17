@@ -22,6 +22,7 @@ import {
   TrashIcon,
   XIcon,
 } from "@/components/icons";
+import { HoldToConfirmButton } from "@/components/hold-to-confirm-button";
 import { usePlayback } from "@/components/playback-provider";
 import { SleepTimerPanel } from "@/components/sleep-timer-control";
 import {
@@ -169,8 +170,6 @@ export function ReaderMoreDrawer({
   const [renaming, setRenaming] = useState(false);
   const [renameError, setRenameError] = useState<string | null>(null);
   const [renameNotice, setRenameNotice] = useState<string | null>(null);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [deleting, setDeleting] = useState(false);
   const [deleteError, setDeleteError] = useState<string | null>(null);
   const [bookStats, setBookStats] = useState<BookUsageStats | null>(null);
   const [bookStatsLoading, setBookStatsLoading] = useState(false);
@@ -205,7 +204,6 @@ export function ReaderMoreDrawer({
 
   useEffect(() => {
     if (!open) {
-      setConfirmDelete(false);
       setDeleteError(null);
       setRenameError(null);
       setRenameNotice(null);
@@ -244,8 +242,6 @@ export function ReaderMoreDrawer({
   };
 
   const confirmDeleteBook = async () => {
-    if (deleting) return;
-    setDeleting(true);
     setDeleteError(null);
     try {
       try {
@@ -254,13 +250,11 @@ export function ReaderMoreDrawer({
         if (!(cause instanceof ApiError && cause.status === 404)) throw cause;
       }
       removeCachedDocument(bookId);
-      setConfirmDelete(false);
       onClose();
       router.push("/");
     } catch (cause) {
       setDeleteError(errorMessage(cause));
-    } finally {
-      setDeleting(false);
+      throw cause;
     }
   };
 
@@ -775,63 +769,17 @@ export function ReaderMoreDrawer({
           {/* Delete book */}
           <section aria-label="Delete Book">
             <SectionHeading title="Delete Book" />
-            <button
-              type="button"
-              onClick={() => setConfirmDelete(true)}
-              className="inline-flex items-center gap-2 rounded-xl border border-red-400/30 px-3 py-2 text-xs font-medium text-red-300 transition hover:border-red-400/60 hover:bg-red-500/10"
-            >
-              <TrashIcon className="h-3.5 w-3.5" />
-              Delete Book
-            </button>
-          </section>
-        </div>
-      </aside>
-
-      {confirmDelete && (
-        <div className="pointer-events-auto fixed inset-0 z-[60] flex items-center justify-center px-4">
-          <button
-            type="button"
-            aria-label="Cancel delete"
-            className="absolute inset-0 bg-black/80 backdrop-blur-sm"
-            onClick={() => !deleting && setConfirmDelete(false)}
-          />
-          <div
-            role="alertdialog"
-            aria-modal="true"
-            aria-labelledby="delete-book-title"
-            className="relative w-full max-w-sm rounded-2xl border border-line bg-black p-5 shadow-2xl"
-          >
-            <h3 id="delete-book-title" className="text-sm font-semibold">
-              Delete “{title}”?
-            </h3>
-            <p className="mt-2 text-xs leading-relaxed text-white/55">
-              This permanently deletes the book, its highlights, bookmarks, and
-              reading progress. This cannot be undone.
-            </p>
+            <HoldToConfirmButton
+              className="w-full"
+              label="Hold to delete"
+              onConfirm={() => confirmDeleteBook()}
+            />
             {deleteError && (
               <p className="mt-2 text-[11px] text-red-300">{deleteError}</p>
             )}
-            <div className="mt-5 flex justify-end gap-2">
-              <button
-                type="button"
-                className="rounded-xl border border-line px-3 py-2 text-xs text-white/70 transition hover:text-white"
-                disabled={deleting}
-                onClick={() => setConfirmDelete(false)}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="rounded-xl bg-red-500 px-3 py-2 text-xs font-semibold text-white transition hover:bg-red-400 disabled:opacity-60"
-                disabled={deleting}
-                onClick={() => void confirmDeleteBook()}
-              >
-                {deleting ? "Deleting…" : "Delete Book"}
-              </button>
-            </div>
-          </div>
+          </section>
         </div>
-      )}
+      </aside>
     </div>
   );
 }

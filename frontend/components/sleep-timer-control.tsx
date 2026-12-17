@@ -3,9 +3,9 @@
 import { useEffect, useRef, useState } from "react";
 
 import { CheckIcon, TimerIcon } from "@/components/icons";
+import { OdometerNumber } from "@/components/odometer-number";
 import { usePlayback } from "@/components/playback-provider";
 import {
-  formatSleepCountdown,
   SLEEP_TIMER_OPTIONS,
   sleepTimerSummary,
 } from "@/lib/sleep-timer";
@@ -70,9 +70,18 @@ export function SleepTimerPanel({ onClose }: { onClose?: () => void }) {
           ? "Playback continues without a sleep timer."
           : player.sleepTimerOption === "end-of-page"
             ? "Audio pauses when the current page or chapter ends."
-            : `Audio fades out and pauses in ${formatSleepCountdown(
-                player.sleepTimerRemainingMs ?? 0,
-              )}.`}
+            : "Audio fades out and pauses in "}
+        {player.sleepTimerOption !== "off" &&
+          player.sleepTimerOption !== "end-of-page" && (
+            <>
+              <OdometerNumber
+                value={Math.ceil((player.sleepTimerRemainingMs ?? 0) / 1000)}
+                suffix="s"
+                className="font-mono text-accent"
+              />
+              .
+            </>
+          )}
       </p>
     </div>
   );

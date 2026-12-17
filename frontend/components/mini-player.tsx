@@ -13,6 +13,7 @@ import {
   SpeedIcon,
   XIcon,
 } from "@/components/icons";
+import { OdometerNumber } from "@/components/odometer-number";
 import { usePlayback } from "@/components/playback-provider";
 import { SleepTimerButton } from "@/components/sleep-timer-control";
 import { SpeedPopover } from "@/components/speed-control";
@@ -160,7 +161,7 @@ export function MiniPlayer() {
             >
               <span className="flex items-center gap-0.5 text-[11px] font-semibold">
                 <SpeedIcon className="h-4 w-4 text-white/50" />
-                {player.rate.toFixed(1)}x
+                <OdometerNumber value={player.rate} decimals={1} suffix="x" />
               </span>
             </button>
 

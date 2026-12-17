@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState } from "react";
 
 import { MinusIcon, PlusIcon, SpeedIcon } from "@/components/icons";
+import { OdometerNumber } from "@/components/odometer-number";
 import {
   clampPlaybackSpeed,
   MAX_PLAYBACK_SPEED,
@@ -31,7 +32,9 @@ export function SpeedPopover({
         <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
           Speed
         </span>
-        <span className="text-sm font-semibold text-white">{rate.toFixed(1)}×</span>
+        <span className="text-sm font-semibold text-white">
+          <OdometerNumber value={rate} decimals={1} suffix="×" />
+        </span>
       </div>
 
       <div className="mt-3 flex items-center gap-2">
@@ -130,7 +133,7 @@ export function SpeedControl({
         className="flex min-h-11 items-center gap-1.5 rounded-full border border-line bg-black/90 px-3 py-2 text-xs font-semibold text-white/85 shadow-lg backdrop-blur transition hover:border-accent/60 hover:text-accent sm:min-h-0"
       >
         <SpeedIcon className="h-4 w-4 text-white/50" />
-        {rate.toFixed(1)}x
+        <OdometerNumber value={rate} decimals={1} suffix="x" />
       </button>
     </div>
   );
