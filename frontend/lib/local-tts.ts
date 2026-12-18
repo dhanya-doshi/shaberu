@@ -65,6 +65,7 @@ export type LocalTtsErrorCode =
   | "engine-not-ready"
   | "unsupported-language"
   | "synthesis-failed"
+  | "synthesis-timeout"
   | "worker-error"
   | "empty-chapter"
   | "cancelled";
@@ -92,6 +93,19 @@ interface PendingRequest {
   prepare?: boolean;
 }
 
+/**
+ * A hung Kokoro inference must never stall playback: after this budget the
+ * sentence is narrated by the device engine instead. Real per-sentence
+ * synthesis is a few seconds even on slow WASM, so this only trips on a hang.
+ */
+const SYNTHESIS_TIMEOUT_MS = 60_000;
+/**
+ * Model-download budget before callers stop waiting. The worker keeps loading
+ * in the background; a late "ready" status message still upgrades the engine,
+ * so this only changes who waits and for how long.
+ */
+const INIT_TIMEOUT_MS = 180_000;
+
 let worker: Worker | null = null;
 let status: LocalTtsStatus = {
   state: "idle",
@@ -104,9 +118,23 @@ const pending = new Map<number, PendingRequest>();
 let nextRequestId = 1;
 let readyPromise: Promise<LocalTtsStatus> | null = null;
 let readyResolve: ((value: LocalTtsStatus) => void) | null = null;
+let readyTimer: ReturnType<typeof setTimeout> | null = null;
 
 function emit(): void {
   for (const listener of listeners) listener();
+}
+
+/** Resolve (once) the pending ``ensureLocalTts`` promise and clear its timer. */
+function settleReady(): void {
+  if (readyTimer !== null) {
+    clearTimeout(readyTimer);
+    readyTimer = null;
+  }
+  if (!readyResolve) return;
+  const resolve = readyResolve;
+  readyResolve = null;
+  readyPromise = null;
+  resolve(status);
 }
 
 function setStatus(patch: Partial<LocalTtsStatus>): void {
@@ -162,11 +190,8 @@ function ensureWorker(): Worker {
         progress: data.progress ?? status.progress,
         error: nextState === "error" ? data.error ?? "Unknown error" : null,
       });
-      if ((nextState === "ready" || nextState === "error") && readyResolve) {
-        const resolve = readyResolve;
-        readyResolve = null;
-        readyPromise = null;
-        resolve(status);
+      if (nextState === "ready" || nextState === "error") {
+        settleReady();
       }
       return;
     }
@@ -202,12 +227,7 @@ function ensureWorker(): Worker {
     rejectAllPending(
       new LocalTtsError("worker-error", event.message || "Speech worker crashed."),
     );
-    if (readyResolve) {
-      const resolve = readyResolve;
-      readyResolve = null;
-      readyPromise = null;
-      resolve(status);
-    }
+    settleReady();
   };
   return worker;
 }
@@ -230,11 +250,28 @@ export function ensureLocalTts(): Promise<LocalTtsStatus> {
     return Promise.resolve(status);
   }
   setStatus({ state: "loading", progress: 0, error: null });
-  readyPromise = new Promise<LocalTtsStatus>((resolve) => {
+  const pending = new Promise<LocalTtsStatus>((resolve) => {
     readyResolve = resolve;
   });
+  readyPromise = pending;
+  // The first-visit model download can be slow; stop making callers wait after
+  // INIT_TIMEOUT_MS and surface a real error. The worker keeps loading, and a
+  // late "ready" status message still upgrades the engine when it lands.
+  readyTimer = setTimeout(() => {
+    readyTimer = null;
+    if (status.state !== "ready") {
+      setStatus({
+        state: "error",
+        error:
+          "The Kokoro engine did not finish loading in time; using the device voice.",
+      });
+    }
+    settleReady();
+  }, INIT_TIMEOUT_MS);
   instance.postMessage({ type: "init", modelId: KOKORO_MODEL_ID, dtype: KOKORO_DTYPE });
-  return readyPromise;
+  // Return the captured promise: a worker that answers during postMessage can
+  // settle (and null ``readyPromise``) before this line runs.
+  return pending;
 }
 
 function speechText(text: string): string {
@@ -248,9 +285,42 @@ function requestSynthesis(
   const instance = ensureWorker();
   const requestId = nextRequestId++;
   return new Promise<WorkerResult>((resolve, reject) => {
+    // A hung worker (deadlocked WebGPU inference, stalled WASM) must never
+    // leave playback waiting forever: reject after SYNTHESIS_TIMEOUT_MS so
+    // the caller falls back to the device engine and audio keeps playing.
+    let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
+      timer = null;
+      if (!pending.has(requestId)) return;
+      pending.delete(requestId);
+      try {
+        instance.postMessage({ type: "cancel", requestId });
+      } catch {
+        // Ignore worker post failures during teardown.
+      }
+      reject(
+        new LocalTtsError(
+          "synthesis-timeout",
+          "Kokoro synthesis timed out; the device engine will narrate this sentence.",
+        ),
+      );
+    }, SYNTHESIS_TIMEOUT_MS);
+    const clearTimer = () => {
+      if (timer !== null) {
+        clearTimeout(timer);
+        timer = null;
+      }
+    };
     pending.set(requestId, {
-      resolve: resolve as PendingRequest["resolve"],
-      reject,
+      resolve: (result) => {
+        clearTimer();
+        resolve(
+          result ?? { audio: new Float32Array(0), sampleRate: 24000, durationMs: 0 },
+        );
+      },
+      reject: (error) => {
+        clearTimer();
+        reject(error);
+      },
     });
     instance.postMessage({
       type: "synthesize",
@@ -330,6 +400,23 @@ function kokoroSpeech(
     wordBoundaries: makeProportionalWordBoundaries(spoken, result.durationMs),
     durationMs: result.durationMs,
   };
+}
+
+/**
+ * Build a device-engine (Web Speech) narration for one sentence without
+ * touching the Kokoro engine. Used as the instant fallback while the model
+ * downloads, whenever Kokoro synthesis fails or times out, and when a
+ * synthesized audio element rejects ``play()`` — so playback always produces
+ * audio on desktop and mobile. Returns ``null`` only for an unknown voice.
+ */
+export function deviceSpeechForPlayback(
+  text: string,
+  voiceId: string,
+  speed = 1,
+): LocalDeviceSpeech | null {
+  const preset = findVoice(voiceId) ?? findVoice(DEFAULT_SHABERU_VOICE_ID);
+  if (!preset) return null;
+  return deviceSpeech(text, preset, speed);
 }
 
 /**

@@ -18,12 +18,15 @@ import {
 } from "@/lib/api";
 import {
   synthesizeForPlayback,
+  deviceSpeechForPlayback,
   type LocalDeviceSpeech,
   cancelPendingSynthesis,
 } from "@/lib/local-tts";
+import { unlockAudioOnGesture } from "@/lib/audio-unlock";
 import {
   cancelWebSpeech,
   createWebSpeechUtterance,
+  isWebSpeechSupported,
   pauseWebSpeech,
   resumeWebSpeech,
   startWebSpeechWatchdog,
@@ -1189,11 +1192,42 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
             await active.play();
           } catch (error) {
             if (token !== playbackTokenRef.current) return;
+            // Mobile autoplay policies or a decode failure can reject play().
+            // Rather than dying silently, narrate this sentence with the
+            // device engine so playback always produces audio; later
+            // sentences retry the Kokoro audio path.
+            console.warn(
+              "[shaberu] audio element play() rejected; narrating with the device engine",
+              error,
+            );
             pendingResolveRef.current?.();
             cancelPendingSynthesis();
-            isPlayingRef.current = false;
-            setPlaying(false);
-            throw error;
+            // Only the device engine can recover here, and only when the
+            // browser actually has speechSynthesis; otherwise rethrow so the
+            // failure stays visible instead of silently racing the queue.
+            const fallback = isWebSpeechSupported()
+              ? deviceSpeechForPlayback(
+                  item.text,
+                  voices[cursor] ?? "",
+                  playbackSpeedRef.current,
+                )
+              : null;
+            if (!fallback) {
+              isPlayingRef.current = false;
+              setPlaying(false);
+              throw error;
+            }
+            await playSpeechSentence(item, fallback, token);
+            if (token !== playbackTokenRef.current) return;
+            const fallbackNext = resolveNaturalEndAdvance(
+              items,
+              cursor,
+              token,
+              playbackTokenRef.current,
+            );
+            if (fallbackNext === null) break;
+            cursor = fallbackNext;
+            continue;
           }
 
           await endPromise;
@@ -1326,6 +1360,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const playTrack = useCallback(
     async (track: PlaybackTrack, options?: { autoplay?: boolean }) => {
+      // Synchronous head of the click handler: unlock audio before the async
+      // synthesis pipeline starts.
+      unlockAudioOnGesture();
       const items = buildPlaybackQueue(
         track.pages,
         track.startPage,
@@ -1578,6 +1615,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const playText = useCallback(
     async (text: string, options?: PlayTextOptions) => {
+      unlockAudioOnGesture();
       const sentences = flattenParagraphs(buildParagraphs(text));
       if (!sentences.length) return;
 
@@ -1617,6 +1655,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const playBlob = useCallback(
     async (blob: Blob, options?: PlayBlobOptions) => {
+      unlockAudioOnGesture();
       playbackTokenRef.current += 1;
       cancelPending();
       queueRef.current = null;
@@ -1713,6 +1752,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   }, [flushPositionNow, getAudio, remember, stopSpeechWordTimer]);
 
   const resume = useCallback(() => {
+    unlockAudioOnGesture();
     // 0. Pressing Play after the queue finished naturally restarts cleanly
     // from the first readable sentence instead of replaying the last one.
     if (completedRef.current && queueRef.current) {
@@ -1772,6 +1812,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   ]);
 
   const toggle = useCallback(() => {
+    // Runs synchronously inside the user's click/tap: unlock audio for the
+    // element/synthesis work that follows the async pipeline.
+    unlockAudioOnGesture();
     if (activeSpeechRef.current) {
       const paused =
         typeof window !== "undefined" &&

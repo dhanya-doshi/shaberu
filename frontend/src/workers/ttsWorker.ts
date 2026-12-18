@@ -29,8 +29,14 @@ import {
   KOKORO_DTYPE,
   KOKORO_MODEL_ID,
   findVoice,
+  isValidKokoroVoice,
 } from "../../lib/voices";
 import { stripMarkdownForSpeech } from "../../lib/formatting";
+import {
+  detectKokoroDevice,
+  type GpuLike,
+  type KokoroDevice,
+} from "../../lib/tts-device";
 import type { VoicePreset } from "../../lib/types";
 
 // The project tsconfig ships the DOM lib, not the webworker lib, so type the
@@ -44,8 +50,6 @@ interface WorkerScope {
 }
 
 const scope = self as unknown as WorkerScope;
-
-type KokoroDevice = "webgpu" | "wasm";
 
 interface InitMessage {
   type: "init";
@@ -152,21 +156,6 @@ function cachePrepared(key: string, result: PreparedAudio): void {
   }
 }
 
-async function detectDevice(): Promise<KokoroDevice> {
-  try {
-    const nav = self as unknown as {
-      gpu?: { requestAdapter?: () => Promise<unknown> };
-    };
-    if (nav.gpu && typeof nav.gpu.requestAdapter === "function") {
-      const adapter = await nav.gpu.requestAdapter();
-      if (adapter) return "webgpu";
-    }
-  } catch {
-    // WebGPU probing must never block playback; fall through to WASM.
-  }
-  return "wasm";
-}
-
 function progressCallback(item: {
   status?: string;
   progress?: number;
@@ -193,7 +182,10 @@ function progressCallback(item: {
 
 async function loadModel(modelId: string, dtype: "q8" | "fp32"): Promise<void> {
   configureWasmThreads();
-  activeDevice = await detectDevice();
+  // A rejecting or hanging WebGPU adapter probe must never stall model init:
+  // detectKokoroDevice catches the rejection and times out to WASM.
+  const nav = self as unknown as { gpu?: GpuLike };
+  activeDevice = await detectKokoroDevice(nav.gpu);
   try {
     tts = await KokoroTTS.from_pretrained(modelId, {
       dtype,
@@ -225,8 +217,12 @@ function resolveKokoroVoice(
   if (preset && preset.engine === "kokoro" && preset.voice_id) {
     return preset.voice_id;
   }
-  // Accept raw Kokoro voice ids (e.g. "af_heart") for advanced callers.
-  if (/^[abjzhefimp][a-z]?_[a-z0-9]+$/.test(voiceId)) return voiceId;
+  // Accept raw Kokoro voice ids (e.g. "af_heart") for advanced callers,
+  // validated against the model's own voice list. The remaining multilingual
+  // prefixes route through the espeak phonemizer path (and intentionally
+  // surface UnsupportedLanguageError for locales it cannot G2P in-browser).
+  if (isValidKokoroVoice(voiceId)) return voiceId;
+  if (/^[jzefhip][a-z]?_[a-z0-9]+$/.test(voiceId)) return voiceId;
   return null;
 }
 

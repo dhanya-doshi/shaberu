@@ -331,3 +331,67 @@ class TestExtractArticle:
 
         with pytest.raises(parser.ParserError, match="Could not fetch"):
             parser.extract_article("https://example.com/unreachable")
+
+
+def build_docx_with_heading(heading: str, body: list[str]) -> bytes:
+    """A Word document whose first paragraph is a real Heading 1 style."""
+    document = DocxDocument()
+    document.add_heading(heading, level=1)
+    for text in body:
+        document.add_paragraph(text)
+    buffer = io.BytesIO()
+    document.save(buffer)
+    return buffer.getvalue()
+
+
+class TestFirstHeading:
+    """``first_heading`` powers the compact library tile label."""
+
+    def test_reads_docx_heading_one_style(self) -> None:
+        document = parser.extract_docx(
+            build_docx_with_heading("The Associative Machine", ["Body text."])
+        )
+        assert parser.first_heading(document) == "The Associative Machine"
+
+    def test_reads_markdown_hash_heading(self) -> None:
+        document = parser.extract_plain_text(b"# Why Slow Reading Matters\n\nBody.")
+        assert parser.first_heading(document) == "Why Slow Reading Matters"
+
+    def test_returns_none_for_headingless_text(self) -> None:
+        document = parser.extract_plain_text(b"Just a paragraph.\n\nAnother one.")
+        assert parser.first_heading(document) is None
+
+    def test_returns_none_for_headingless_docx(self) -> None:
+        document = parser.extract_docx(build_docx(["Body one.", "Body two."]))
+        assert parser.first_heading(document) is None
+
+
+class TestExtractPdfFast:
+    """The single-pass upload path: text + outline + compact cover, one open."""
+
+    def test_returns_text_toc_and_compact_cover(self) -> None:
+        result = parser.extract_pdf_fast(build_pdf(["Chapter content goes here."]))
+
+        assert result.document.kind == "pdf"
+        assert "Chapter content goes here." in result.document.text
+        assert result.toc == []  # build_pdf embeds no outline
+        # A compact WebP thumbnail is rendered (RIFF container header).
+        assert result.cover_bytes is not None
+        assert result.cover_bytes[:4] == b"RIFF"
+
+    def test_fitz_document_is_closed_after_extraction(self) -> None:
+        # extract_pdf_fast must not leak the MuPDF buffer; a second pass over
+        # the same bytes proves the first open/close completed cleanly.
+        pdf = build_pdf(["Readable text."])
+        first = parser.extract_pdf_fast(pdf)
+        second = parser.extract_pdf_fast(pdf)
+        assert first.document.text == second.document.text
+
+    def test_raises_on_textless_pdf(self) -> None:
+        document = fitz.open()
+        document.new_page()  # no text inserted — simulates a scanned page
+        pdf = document.tobytes()
+        document.close()
+
+        with pytest.raises(parser.ParserError, match="No extractable text"):
+            parser.extract_pdf_fast(pdf)

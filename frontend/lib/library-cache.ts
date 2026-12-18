@@ -178,6 +178,39 @@ export function removeCachedDocument(id: string): void {
   removeCachedDocumentPages(id);
 }
 
+/**
+ * Re-attach the ``first_heading`` captured at upload time.
+ *
+ * The documents list endpoint does not carry it (there is no dedicated
+ * column), so a fresh ``GET /api/documents`` would drop the heading the
+ * compact .docx/.md tile displays. Merging from the previous cache keeps the
+ * label stable across refetches without a schema migration.
+ */
+export function mergeCachedFirstHeadings(
+  documents: DocumentSummary[],
+): DocumentSummary[] {
+  if (typeof window === "undefined" || documents.length === 0) return documents;
+  const cached = readLibraryCache();
+  if (!cached || cached.length === 0) return documents;
+  const headings = new Map<string, string>();
+  for (const row of cached) {
+    const id = row.id || row.document_id;
+    const heading = (row.first_heading ?? "").trim();
+    if (id && heading) headings.set(id, heading);
+  }
+  if (headings.size === 0) return documents;
+  let changed = false;
+  const merged = documents.map((document) => {
+    if (document.first_heading) return document;
+    const id = document.id || document.document_id;
+    const heading = id ? headings.get(id) : undefined;
+    if (!heading) return document;
+    changed = true;
+    return { ...document, first_heading: heading };
+  });
+  return changed ? merged : documents;
+}
+
 // ---------------------------------------------------------------------------
 // Per-document page snapshot cache (localStorage, keyed by document id)
 // ---------------------------------------------------------------------------

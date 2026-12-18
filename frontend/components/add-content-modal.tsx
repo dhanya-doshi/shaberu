@@ -213,6 +213,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               updated_at: new Date().toISOString(),
               last_opened_at: null,
               cover_url: `/api/documents/${result.document_id}/cover`,
+              first_heading: result.first_heading ?? null,
             }
           : undefined,
       };
