@@ -44,8 +44,16 @@ import {
 import { getRequestHeaders } from "./identity";
 
 const DEFAULT_API_URL = "http://localhost:8000";
-const HEALTH_TIMEOUT_MS = 60_000;
-const UPLOAD_RETRY_DELAY_MS = 3_000;
+// Render's free-tier containers sleep after ~15 minutes idle and can take up
+// to a minute to boot. During that window the edge answers 502/503 or hangs,
+// so the warm-up *polls* `/health` (rather than firing one request) and the
+// upload retries with backoff — the cold start must never surface as a hard
+// "Failed to fetch" on the large multipart request.
+const WARM_UP_PROBE_TIMEOUT_MS = 20_000;
+const WARM_UP_POLL_DELAY_MS = 2_500;
+const WARM_UP_BUDGET_MS = 90_000;
+const UPLOAD_MAX_ATTEMPTS = 3;
+const UPLOAD_RETRY_BASE_DELAY_MS = 2_500;
 
 function resolveApiBase(raw: string | undefined): string {
   const value = (raw ?? "").trim();
@@ -362,7 +370,10 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
     const detail = describeFetchError(cause);
     console.error(`[shaberu] ${method} ${path} network error: ${detail}`, cause);
     throw new ApiError(
-      `Could not reach the Shaberu API at ${API_URL} (${method} ${path}). ${detail}`,
+      `Could not reach the Shaberu API at ${API_URL} (${method} ${path}). ` +
+        `The server may be waking up from idle — free-tier servers sleep after ` +
+        `inactivity, so this usually resolves on its own. Please wait a few ` +
+        `seconds and try again. (${detail})`,
       0,
     );
   }
@@ -402,21 +413,78 @@ function jsonInit(body: unknown, method = "POST"): RequestInit {
 
 /**
  * Wake Render's free container before a multipart upload leaves the browser.
- * A cold `GET /health` can take tens of seconds; the upload itself must not be
- * the request that pays that cost.
+ *
+ * A sleeping container answers 502/503 (or hangs) while it boots, which can
+ * take up to a minute. Instead of firing a single `GET /health` and giving up,
+ * poll until the container answers 200 (or the total budget runs out) so the
+ * cold start is absorbed here — far cheaper than letting the large upload
+ * request pay for it and fail with an opaque "Failed to fetch".
  */
 export async function warmUpApi(): Promise<void> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), HEALTH_TIMEOUT_MS);
-  try {
-    await request<unknown>("/health", {
-      method: "GET",
-      cache: "no-store",
-      signal: controller.signal,
-    });
-  } finally {
-    clearTimeout(timer);
+  const deadline = Date.now() + WARM_UP_BUDGET_MS;
+  let lastError: unknown = null;
+  for (;;) {
+    const controller = new AbortController();
+    const timer = setTimeout(
+      () => controller.abort(),
+      WARM_UP_PROBE_TIMEOUT_MS,
+    );
+    try {
+      await request<unknown>("/health", {
+        method: "GET",
+        cache: "no-store",
+        signal: controller.signal,
+      });
+      return; // The container is awake.
+    } catch (cause) {
+      lastError = cause;
+      // Only transient failures (network blips, 502/503/504, boot hangs) are
+      // worth polling for; anything else (e.g. a 404) means stop immediately.
+      if (!isTransientError(cause)) throw cause;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (Date.now() >= deadline) break;
+    await sleep(WARM_UP_POLL_DELAY_MS);
   }
+  throw (
+    lastError ??
+    new ApiError(
+      `The Shaberu API at ${API_URL} did not wake up in time.`,
+      0,
+    )
+  );
+}
+
+/**
+ * Run `task`, retrying transient failures (network errors, 502/503/504) with
+ * exponential backoff. Non-transient errors and the final attempt rethrow so
+ * real failures still surface promptly.
+ */
+async function retryTransient<T>(
+  task: () => Promise<T>,
+  maxAttempts: number,
+  baseDelayMs: number,
+): Promise<T> {
+  let lastError: unknown;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await task();
+    } catch (cause) {
+      lastError = cause;
+      const isLastAttempt = attempt >= maxAttempts;
+      if (!isTransientError(cause) || isLastAttempt) throw cause;
+      const delay = baseDelayMs * 2 ** (attempt - 1);
+      console.warn(
+        `[shaberu] transient failure (${describeFetchError(cause)}); ` +
+          `retrying in ${Math.round(delay / 1000)}s ` +
+          `(attempt ${attempt}/${maxAttempts - 1})`,
+        cause,
+      );
+      await sleep(delay);
+    }
+  }
+  throw lastError;
 }
 
 function uploadForm(file: File, formatMode: "classic" | "ai" = "classic"): FormData {
@@ -496,25 +564,22 @@ export async function uploadDocument(
   file: File,
   formatMode: "classic" | "ai" = "classic",
 ): Promise<UploadResponse> {
-  // Warm the backend first; a failed ping is non-fatal, so still try upload.
+  // Wake a sleeping Render container first; an incomplete wake is non-fatal,
+  // so we still attempt the upload (with retries below).
   await warmUpApi().catch((cause) => {
     console.warn(
-      `[shaberu] health warm-up failed, attempting upload anyway: ${describeFetchError(cause)}`,
+      `[shaberu] health warm-up incomplete, attempting upload anyway: ${describeFetchError(cause)}`,
       cause,
     );
   });
 
-  try {
-    return normalizeUploadResponse(await sendUpload(file, formatMode));
-  } catch (cause) {
-    if (!isTransientError(cause)) throw cause;
-    console.warn(
-      `[shaberu] upload failed (${describeFetchError(cause)}); retrying once in 3s`,
-      cause,
-    );
-    await sleep(UPLOAD_RETRY_DELAY_MS);
-    return normalizeUploadResponse(await sendUpload(file, formatMode));
-  }
+  // Retry the upload with backoff so a still-booting container or a transient
+  // 502/503 doesn't surface as a hard failure.
+  return retryTransient(
+    async () => normalizeUploadResponse(await sendUpload(file, formatMode)),
+    UPLOAD_MAX_ATTEMPTS,
+    UPLOAD_RETRY_BASE_DELAY_MS,
+  );
 }
 
 export async function ingestUrl(
