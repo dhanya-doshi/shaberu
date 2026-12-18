@@ -16,6 +16,7 @@ import gc
 import html
 import io
 import ipaddress
+import logging
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -24,6 +25,8 @@ from urllib.parse import urlsplit
 import fitz  # PyMuPDF
 import trafilatura
 from docx import Document as DocxDocument
+
+logger = logging.getLogger(__name__)
 
 
 class ParserError(ValueError):
@@ -886,34 +889,25 @@ def extract_pdf(data: bytes) -> ParsedDocument:
     return ParsedDocument(kind="pdf", pages=pages)
 
 
-def render_pdf_cover(
-    data: bytes,
+def _render_page_cover(
+    page: fitz.Page,
     *,
-    max_width: int = 480,
-    max_bytes: int = 60_000,
+    max_width: int,
+    max_bytes: int,
+    quality: int,
 ) -> bytes:
-    """Render the first PDF page as a compressed WebP cover thumbnail.
+    """Render one already-open PDF page as a compact WebP cover.
 
-    The image is scaled to at most ``max_width`` pixels wide and re-encoded
-    at progressively lower WebP quality until it fits inside ``max_bytes``.
-    Raises :class:`ParserError` when the uploaded bytes are not a readable PDF.
+    The image is scaled to at most ``max_width`` pixels wide and re-encoded at
+    ``quality`` (then progressively lower WebP qualities) until it fits inside
+    ``max_bytes``.
     """
     from PIL import Image
 
-    document = _open_pdf(data)
-    try:
-        page = document.load_page(0)
-        width = max(float(page.rect.width or 1.0), 1.0)
-        zoom = min(max_width / width, 2.0)
-        pixmap = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
-        image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
-    except ParserError:
-        raise
-    except Exception as exc:
-        raise ParserError("Could not render the PDF cover page.") from exc
-    finally:
-        document.close()
-        gc.collect()
+    width = max(float(page.rect.width or 1.0), 1.0)
+    zoom = min(max_width / width, 2.0)
+    pixmap = page.get_pixmap(matrix=fitz.Matrix(zoom, zoom), alpha=False)
+    image = Image.frombytes("RGB", (pixmap.width, pixmap.height), pixmap.samples)
 
     if image.width > max_width:
         ratio = max_width / image.width
@@ -923,10 +917,10 @@ def render_pdf_cover(
         )
 
     encoded = b""
-    for quality in (72, 60, 48, 36, 24):
+    for step in dict.fromkeys((quality, 60, 48, 36, 24)):
         buffer = io.BytesIO()
         try:
-            image.save(buffer, format="WEBP", quality=quality, method=6)
+            image.save(buffer, format="WEBP", quality=step, method=6)
         except Exception as exc:
             raise ParserError("Could not encode the PDF cover image.") from exc
         encoded = buffer.getvalue()
@@ -935,21 +929,39 @@ def render_pdf_cover(
     return encoded
 
 
-def extract_pdf_toc(data: bytes) -> list[dict[str, object]]:
-    """Return the embedded outline/bookmarks as ``{title, page, level}`` rows.
+def render_pdf_cover(
+    data: bytes,
+    *,
+    max_width: int = 480,
+    max_bytes: int = 60_000,
+    quality: int = 72,
+) -> bytes:
+    """Render the first PDF page as a compressed WebP cover thumbnail.
 
-    PDFs without an outline (or with a malformed one) simply return an empty
-    list: the reader then falls back to its page navigation controls.
+    Raises :class:`ParserError` when the uploaded bytes are not a readable PDF.
     """
     document = _open_pdf(data)
     try:
-        raw_toc = document.get_toc(simple=True) or []
-    except Exception as exc:  # PyMuPDF has raised ValueError for corrupt outlines
-        raise ParserError("Could not read the PDF table of contents.") from exc
+        page = document.load_page(0)
+        try:
+            return _render_page_cover(
+                page,
+                max_width=max_width,
+                max_bytes=max_bytes,
+                quality=quality,
+            )
+        except ParserError:
+            raise
+        except Exception as exc:
+            raise ParserError("Could not render the PDF cover page.") from exc
     finally:
         document.close()
         gc.collect()
 
+
+def _toc_entries(document: fitz.Document) -> list[dict[str, object]]:
+    """Normalize an open document's raw outline into ``{title, page, level}``."""
+    raw_toc = document.get_toc(simple=True) or []
     entries: list[dict[str, object]] = []
     for row in raw_toc:
         if len(row) < 3:
@@ -968,6 +980,112 @@ def extract_pdf_toc(data: bytes) -> list[dict[str, object]]:
             {"title": clean_title, "page": page_number, "level": outline_level}
         )
     return entries
+
+
+def extract_pdf_toc(data: bytes) -> list[dict[str, object]]:
+    """Return the embedded outline/bookmarks as ``{title, page, level}`` rows.
+
+    PDFs without an outline (or with a malformed one) simply return an empty
+    list: the reader then falls back to its page navigation controls.
+    """
+    document = _open_pdf(data)
+    try:
+        try:
+            return _toc_entries(document)
+        except Exception as exc:  # PyMuPDF has raised ValueError for corrupt outlines
+            raise ParserError("Could not read the PDF table of contents.") from exc
+    finally:
+        document.close()
+        gc.collect()
+
+
+@dataclass(frozen=True)
+class PdfFastExtraction:
+    """Single-pass PDF ingestion result for the upload endpoint."""
+
+    document: ParsedDocument
+    toc: list[dict[str, object]]
+    cover_bytes: bytes | None
+
+
+def extract_pdf_fast(
+    data: bytes,
+    *,
+    cover_max_width: int = 320,
+    cover_quality: int = 68,
+    cover_max_bytes: int = 40_000,
+) -> PdfFastExtraction:
+    """Fast single-pass PDF extraction for the upload endpoint.
+
+    One PyMuPDF open produces everything the reader needs *now*: raw page
+    text (no per-span font analysis and no table detection — the rich semantic
+    pass runs later in a background task), the embedded outline, and a compact
+    page-1 WebP cover (320px / quality 68 by default). Keeping this quick is
+    what makes uploads feel instant on Render's 0.1-CPU free tier.
+
+    The fitz document is closed — and its buffers freed — before returning so
+    peak memory stays well under the 512 MB ceiling.
+    """
+    document = _open_pdf(data)
+    try:
+        pages: list[Page] = []
+        for index, page in enumerate(document, start=1):
+            raw = clean_text(page.get_text("text") or "")
+            blocks = (
+                [
+                    make_block("paragraph", part)
+                    for part in re.split(r"\n\s*\n", raw)
+                    if part.strip()
+                ]
+                if raw
+                else []
+            )
+            pages.append(build_page(index, blocks))
+
+        try:
+            toc = _toc_entries(document)
+        except Exception as exc:  # noqa: BLE001 - a corrupt outline never blocks text
+            logger.warning("Could not read the outline during fast extraction: %s", exc)
+            toc = []
+
+        cover_bytes: bytes | None = None
+        try:
+            cover_bytes = _render_page_cover(
+                document.load_page(0),
+                max_width=cover_max_width,
+                max_bytes=cover_max_bytes,
+                quality=cover_quality,
+            )
+        except Exception as exc:  # noqa: BLE001 - a missing cover never blocks ingest
+            logger.warning("Could not render the fast cover: %s", exc)
+            cover_bytes = None
+    finally:
+        document.close()
+        gc.collect()
+
+    if not any(page.text for page in pages):
+        raise ParserError("No extractable text found in the PDF (it may be scanned).")
+    return PdfFastExtraction(
+        document=ParsedDocument(kind="pdf", pages=tuple(pages)),
+        toc=toc,
+        cover_bytes=cover_bytes,
+    )
+
+
+def first_heading(document: ParsedDocument) -> str | None:
+    """Return the first heading block's cleaned text, if any.
+
+    DOCX ``Heading 1`` styles and Markdown ``#`` headings both surface as
+    ``heading`` blocks. Callers fall back to the filename/title when this is
+    ``None`` (plain text, PDF fast extractions, heading-less documents).
+    """
+    for page in document.pages:
+        for block in page.blocks:
+            if block.block_type == "heading":
+                text = _clean_inline(block.text)
+                if text:
+                    return text
+    return None
 
 
 def _parse_pipe_row(line: str) -> list[str]:

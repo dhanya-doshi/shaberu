@@ -56,6 +56,11 @@ export interface DocumentSummary {
   last_opened_at?: string | null;
   /** Rendered page-1 WebP cover when the server has one stored. */
   cover_url?: string | null;
+  /**
+   * First heading of a .docx/.md upload (Heading 1 / `#`), captured at import
+   * time for the compact library tile. Falls back to the title when absent.
+   */
+  first_heading?: string | null;
 }
 
 export interface Progress {
@@ -85,6 +90,10 @@ export interface UploadResponse {
   char_count: number;
   document_id: string | null;
   persisted: boolean;
+  /** First heading block text (DOCX Heading 1 / Markdown `#`), when present. */
+  first_heading?: string | null;
+  /** Background enhancement state; page 1 is readable regardless. */
+  processing_status?: "ready" | "enhancing" | null;
 }
 
 export interface ArticleResponse {

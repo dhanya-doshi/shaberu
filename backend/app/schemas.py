@@ -46,6 +46,21 @@ class DocumentUploadResponse(BaseModel):
         description="Stored document id when Supabase persistence is configured",
     )
     persisted: bool = False
+    first_heading: str | None = Field(
+        default=None,
+        description=(
+            "First heading block text (DOCX Heading 1 / Markdown '#'); "
+            "clients fall back to the filename when null"
+        ),
+    )
+    processing_status: Literal["ready", "enhancing"] = Field(
+        default="ready",
+        description=(
+            "'enhancing' while background work (rich extraction, AI formatting, "
+            "embeddings, archival uploads) is still running; page 1 is readable "
+            "and playable immediately either way"
+        ),
+    )
 
 
 class UrlRequest(BaseModel):

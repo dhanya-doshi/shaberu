@@ -404,6 +404,26 @@ class MemoryService:
         settings = get_settings()
         return not (settings.supabase_url and settings.supabase_key)
 
+    def is_persistent(self) -> bool:
+        """True when documents are written to Supabase (not the memory proxy).
+
+        The upload endpoint uses this to decide whether background
+        finalization (embeddings, archival uploads) has any real work to do.
+        """
+        return not self._use_memory_store()
+
+    @staticmethod
+    def _persistable_source_url(source_url: str | None) -> str | None:
+        """Normalize a source URL, dropping browser-session-only handles."""
+        safe = (source_url or "").strip() or None
+        if safe and safe.lower().startswith(NON_PERSISTABLE_URL_PREFIXES):
+            # Never store ``blob:``/``data:``/``javascript:`` handles: they only
+            # exist in the browser session that created them and would make the
+            # document unreadable after a refresh or on another device.
+            logger.warning("Dropping non-persistable source_url: %s", safe)
+            return None
+        return safe
+
     @property
     def client(self) -> Client:
         if self._client is None:
@@ -495,12 +515,7 @@ class MemoryService:
         if not pages:
             raise MemoryError("Document contains no text to ingest.")
 
-        safe_source_url = (source_url or "").strip() or None
-        if safe_source_url and safe_source_url.lower().startswith(
-            NON_PERSISTABLE_URL_PREFIXES
-        ):
-            logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
-            safe_source_url = None
+        safe_source_url = self._persistable_source_url(source_url)
 
         document_id = document_id or str(uuid.uuid4())
         now = _now_iso()
@@ -523,10 +538,13 @@ class MemoryService:
             self._page_row(document_id, page)
             for page in pages
         ]
+        # Store references, not copies: the caller owns these buffers for the
+        # lifetime of the request/background task, and duplicating a 25 MB PDF
+        # here would double peak memory on Render's 512 MB ceiling.
         if pdf_bytes:
-            self._local_pdfs[document_id] = bytes(pdf_bytes)
+            self._local_pdfs[document_id] = pdf_bytes
         if cover_bytes:
-            self._local_covers[document_id] = bytes(cover_bytes)
+            self._local_covers[document_id] = cover_bytes
         return document_id
 
     def _list_local(self, identity: Identity | None) -> list[dict[str, Any]]:
@@ -686,15 +704,7 @@ class MemoryService:
         if not pages:
             raise MemoryError("Document contains no text to ingest.")
 
-        safe_source_url = (source_url or "").strip() or None
-        if safe_source_url and safe_source_url.lower().startswith(
-            NON_PERSISTABLE_URL_PREFIXES
-        ):
-            # Never store ``blob:``/``data:``/``javascript:`` handles: they only
-            # exist in the browser session that created them and would make the
-            # document unreadable after a refresh or on another device.
-            logger.warning("Dropping non-persistable source_url: %s", safe_source_url)
-            safe_source_url = None
+        safe_source_url = self._persistable_source_url(source_url)
 
         try:
             word_count = sum(len(page.text.split()) for page in pages)
@@ -719,25 +729,7 @@ class MemoryService:
                 [self._page_row(document_id, page) for page in pages]
             )
 
-            chunk_rows: list[dict[str, Any]] = []
-            for page in pages:
-                for chunk in chunk_text(page.text, self.chunk_size, self.chunk_overlap):
-                    chunk_rows.append(
-                        {
-                            "document_id": document_id,
-                            "page_number": page.number,
-                            "chunk_text": chunk,
-                        }
-                    )
-
-            if chunk_rows:
-                vectors = self._embed(
-                    [row["chunk_text"] for row in chunk_rows],
-                    "RETRIEVAL_DOCUMENT",
-                )
-                for row, vector in zip(chunk_rows, vectors, strict=True):
-                    row["embedding"] = vector
-                self._insert("document_chunks", chunk_rows)
+            self._embed_and_insert_chunks(document_id, document)
         except MemoryError as exc:
             logger.warning(
                 "Supabase ingest failed; document %s is still available from the "
@@ -747,6 +739,194 @@ class MemoryService:
             )
 
         return document_id
+
+    def ingest_document_fast(
+        self,
+        document: ParsedDocument,
+        *,
+        title: str,
+        source_url: str | None = None,
+        identity: Identity | None = None,
+        toc: Sequence[dict[str, Any]] | None = None,
+        pdf_bytes: bytes | None = None,
+        cover_bytes: bytes | None = None,
+    ) -> str:
+        """Persist a fast-path upload: document row + batched page rows only.
+
+        Chunk embeddings, archival storage uploads and rich structured-block
+        replacement are deferred to :meth:`finalize_document_ingest` (run from
+        FastAPI ``BackgroundTasks``) so ``POST /api/documents/upload`` returns
+        ``201`` in seconds even on Render's 0.1-CPU free tier. Page rows go in
+        as ONE batched insert — never a per-page loop.
+        """
+        if document.kind not in DOCUMENT_SOURCE_TYPES:
+            raise MemoryError(f"Unsupported source type: {document.kind!r}.")
+
+        outline = normalize_toc(toc)
+        pages = [page for page in document.pages if page.text.strip()]
+        if not pages:
+            raise MemoryError("Document contains no text to ingest.")
+
+        document_id = str(uuid.uuid4())
+        self._ingest_local(
+            document,
+            title=title,
+            source_url=source_url,
+            identity=identity,
+            document_id=document_id,
+            toc=outline,
+            pdf_bytes=pdf_bytes,
+            cover_bytes=cover_bytes,
+        )
+        if self._use_memory_store():
+            return document_id
+
+        safe_source_url = self._persistable_source_url(source_url)
+        try:
+            word_count = sum(len(page.text.split()) for page in pages)
+            now = _now_iso()
+            document_row = {
+                "id": document_id,
+                "title": (title or "").strip() or "Untitled document",
+                "source_type": document.kind,
+                "source_url": safe_source_url,
+                "total_pages": len(document.pages),
+                "word_count": word_count,
+                "created_at": now,
+                "updated_at": now,
+                "toc": outline,
+                "pdf_path": None,
+                "cover_path": None,
+                **self._owner_columns(identity),
+            }
+            self._insert_document_row(document_row)
+            self._insert_page_rows(
+                [self._page_row(document_id, page) for page in pages]
+            )
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase fast ingest failed; document %s is still available "
+                "from the in-memory store: %s",
+                document_id,
+                exc,
+            )
+
+        return document_id
+
+    def finalize_document_ingest(
+        self,
+        document_id: str,
+        *,
+        document: ParsedDocument,
+        pdf_bytes: bytes | None = None,
+        cover_bytes: bytes | None = None,
+        replace_pages: bool = False,
+    ) -> None:
+        """Background completion for fast uploads. Never raises.
+
+        Uploads the archival PDF/cover to Supabase Storage, replaces the page
+        rows when ``replace_pages`` is set and the (re-parsed or AI-enhanced)
+        ``document`` carries richer structured blocks than the fast insert
+        wrote, and embeds chunks for recap/chat retrieval. Any failure leaves
+        the text-only document fully readable, so background problems are
+        logged, not surfaced.
+        """
+        if self._use_memory_store():
+            return
+
+        if pdf_bytes:
+            # Keep the in-memory proxy copy so the reader can still stream the
+            # original even when Storage rejects the archival upload.
+            self._local_pdfs.setdefault(document_id, pdf_bytes)
+
+        try:
+            pdf_path = self._upload_pdf(document_id, pdf_bytes) if pdf_bytes else None
+            cover_path = (
+                self._upload_cover(document_id, cover_bytes) if cover_bytes else None
+            )
+            path_updates: dict[str, Any] = {}
+            if pdf_path:
+                path_updates["pdf_path"] = pdf_path
+            if cover_path:
+                path_updates["cover_path"] = cover_path
+            if path_updates:
+                local_row = self._local_documents.get(document_id)
+                if local_row is not None:
+                    local_row.update(path_updates)
+                self._run(
+                    self.client.table("documents")
+                    .update(path_updates)
+                    .eq("id", document_id),
+                    "update document asset paths",
+                )
+        except MemoryError as exc:
+            logger.warning(
+                "Archival upload failed for %s (document stays readable): %s",
+                document_id,
+                exc,
+            )
+
+        pages = [page for page in document.pages if page.text.strip()]
+        has_rich_blocks = any(getattr(page, "blocks", ()) for page in pages)
+        if replace_pages and pages and has_rich_blocks:
+            try:
+                self._replace_page_rows(document_id, pages)
+            except MemoryError as exc:
+                logger.warning(
+                    "Rich page replacement failed for %s (keeping fast rows): %s",
+                    document_id,
+                    exc,
+                )
+
+        try:
+            self._embed_and_insert_chunks(document_id, document)
+        except MemoryError as exc:
+            logger.warning(
+                "Embedding failed for %s (recap/chat fall back to keywords): %s",
+                document_id,
+                exc,
+            )
+
+    def _replace_page_rows(self, document_id: str, pages: Sequence[Any]) -> None:
+        """Swap a document's page rows via one delete + one batched insert.
+
+        Used when background enhancement produces richer structured blocks
+        than the fast upload wrote. Two round-trips regardless of page count —
+        never a per-page loop on the wire.
+        """
+        rows = [self._page_row(document_id, page) for page in pages]
+        self._run(
+            self.client.table("document_pages").delete().eq("document_id", document_id),
+            "delete document pages",
+        )
+        self._insert_page_rows(rows)
+        self._local_pages[document_id] = [dict(row) for row in rows]
+
+    def _embed_and_insert_chunks(
+        self, document_id: str, document: ParsedDocument
+    ) -> None:
+        """Chunk a document, embed the chunks, and batch-insert them."""
+        chunk_rows: list[dict[str, Any]] = []
+        for page in document.pages:
+            if not page.text.strip():
+                continue
+            for chunk in chunk_text(page.text, self.chunk_size, self.chunk_overlap):
+                chunk_rows.append(
+                    {
+                        "document_id": document_id,
+                        "page_number": page.number,
+                        "chunk_text": chunk,
+                    }
+                )
+        if not chunk_rows:
+            return
+        vectors = self._embed(
+            [row["chunk_text"] for row in chunk_rows],
+            "RETRIEVAL_DOCUMENT",
+        )
+        for row, vector in zip(chunk_rows, vectors, strict=True):
+            row["embedding"] = vector
+        self._insert("document_chunks", chunk_rows)
 
     @staticmethod
     def _page_row(document_id: str, page: Any) -> dict[str, Any]:

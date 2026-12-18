@@ -2110,19 +2110,29 @@ class TestDocumentEndpoints:
             max_upload_bytes=1024 * 1024,
         )
         monkeypatch.setattr(documents_router, "get_settings", lambda: settings)
-        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
-
-        response = TestClient(app).post(
-            "/api/documents/upload",
-            files={"file": ("notes.txt", b"Paragraph one.\n\nParagraph two.", "text/plain")},
-            headers={"X-Guest-Id": GUEST_A},
-        )
+        # The upload endpoint resolves the memory service through FastAPI DI,
+        # so override the dependency (not the module attribute) to inject the
+        # FakeSupabase-backed service.
+        app.dependency_overrides[memory.get_memory_service] = lambda: service
+        try:
+            response = TestClient(app).post(
+                "/api/documents/upload",
+                files={"file": ("notes.txt", b"Paragraph one.\n\nParagraph two.", "text/plain")},
+                headers={"X-Guest-Id": GUEST_A},
+            )
+        finally:
+            app.dependency_overrides.pop(memory.get_memory_service, None)
 
         assert response.status_code == 201
         body = response.json()
         assert body["persisted"] is True
         assert body["document_id"] == db.tables["documents"][0]["id"]
         assert db.tables["documents"][0]["guest_id"] == GUEST_A
+        # Page rows land in the fast insert; embeddings now run in the
+        # background finalize task, which TestClient executes after the
+        # response, so the chunks are present by the time we assert.
+        assert db.tables["document_pages"]
+        assert body["processing_status"] == "enhancing"
         assert db.tables["document_chunks"]
 
     def test_create_list_open_end_to_end_in_memory_mode(

@@ -63,7 +63,7 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
     const delta = event.clientX - dragState.startX;
     dragRef.current = null;
     const width = trackRef.current?.clientWidth ?? 320;
-    const step = Math.min(Math.max(width * 0.34, 120), 220);
+    const step = Math.min(Math.max(width * 0.3, 88), 168);
     const projected = active - Math.round(delta / step);
     glide(movedRef.current ? projected : active);
     // Let the browser fire the click first, then allow the next tap again.
@@ -116,8 +116,8 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
           const scale = centered ? 1 : Math.max(0.72, 0.84 - (distance - 1) * 0.035);
           const blur = centered ? 0 : Math.min(2.5 + (distance - 1) * 0.85, 5);
           const opacity = centered ? 1 : Math.max(0.28, 0.82 - distance * 0.12);
-          const translateX = offset * 132;
-          const translateZ = -Math.min(distance, 5) * 34;
+          const translateX = offset * 98;
+          const translateZ = -Math.min(distance, 5) * 30;
           const rotateY = Math.min(Math.max(offset * -7, -24), 24);
           const isActive = index === active;
           return (

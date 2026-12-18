@@ -162,6 +162,111 @@ def test_upload_rejects_invalid_pdf() -> None:
     assert "valid PDF" in response.json()["detail"]
 
 
+class RecordingMemory:
+    """Records the fast-insert and background-finalize calls of an upload."""
+
+    def __init__(self) -> None:
+        self.fast_calls: list[dict] = []
+        self.finalize_calls: list[dict] = []
+
+    def is_persistent(self) -> bool:
+        return True
+
+    def ingest_document_fast(
+        self,
+        document,
+        *,
+        title,
+        source_url=None,
+        identity=None,
+        toc=None,
+        pdf_bytes=None,
+        cover_bytes=None,
+    ) -> str:
+        self.fast_calls.append(
+            {
+                "title": title,
+                "page_count": document.page_count,
+                "toc": toc,
+                "has_pdf": pdf_bytes is not None,
+                "has_cover": cover_bytes is not None,
+            }
+        )
+        return "doc-fast-1"
+
+    def finalize_document_ingest(
+        self,
+        document_id,
+        *,
+        document,
+        pdf_bytes=None,
+        cover_bytes=None,
+        replace_pages=False,
+    ) -> None:
+        self.finalize_calls.append(
+            {
+                "document_id": document_id,
+                "replace_pages": replace_pages,
+                "has_pdf": pdf_bytes is not None,
+            }
+        )
+
+
+def test_upload_fast_path_batches_pages_and_queues_background_finalize() -> None:
+    """The 201 returns before embeddings/uploads; pages go in as one batch."""
+    memory = RecordingMemory()
+    app.dependency_overrides[get_memory_service] = lambda: memory
+    try:
+        files = {
+            "file": (
+                "book.pdf",
+                build_pdf("Page one text.\n\nPage two text."),
+                "application/pdf",
+            )
+        }
+        response = client.post("/api/documents/upload", files=files)
+    finally:
+        app.dependency_overrides.pop(get_memory_service, None)
+
+    assert response.status_code == 201
+    body = response.json()
+    assert body["document_id"] == "doc-fast-1"
+    assert body["persisted"] is True
+    # Slow work is deferred, so the upload reports itself as still enhancing.
+    assert body["processing_status"] == "enhancing"
+
+    # The fast insert carried EVERY page in a single call (never per-page).
+    assert len(memory.fast_calls) == 1
+    assert memory.fast_calls[0]["page_count"] == body["page_count"]
+    assert memory.fast_calls[0]["has_pdf"] is True
+    assert memory.fast_calls[0]["has_cover"] is True
+
+    # The background finalize task ran after the response was generated.
+    assert len(memory.finalize_calls) == 1
+    assert memory.finalize_calls[0]["document_id"] == "doc-fast-1"
+    assert memory.finalize_calls[0]["replace_pages"] is True
+
+
+def test_upload_reports_ready_when_storage_is_memory_only() -> None:
+    """Without Supabase there is no background work, so status is 'ready'."""
+
+    class MemoryOnlyMemory(RecordingMemory):
+        def is_persistent(self) -> bool:
+            return False
+
+    memory = MemoryOnlyMemory()
+    app.dependency_overrides[get_memory_service] = lambda: memory
+    try:
+        files = {"file": ("notes.txt", b"Plain text.", "text/plain")}
+        response = client.post("/api/documents/upload", files=files)
+    finally:
+        app.dependency_overrides.pop(get_memory_service, None)
+
+    assert response.status_code == 201
+    assert response.json()["processing_status"] == "ready"
+    assert memory.finalize_calls == []
+
+
 def test_url_endpoint_returns_article(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(parser.trafilatura, "fetch_url", lambda url: SAMPLE_HTML)
 

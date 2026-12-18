@@ -678,18 +678,20 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
 
 .depth-carousel-track {
   position: relative;
-  height: clamp(15rem, 42vw, 21rem);
+  height: clamp(11rem, 34vw, 16rem);
   overflow: visible;
   touch-action: pan-y;
   user-select: none;
 }
 
+/* Kept proportionally compact so the carousel matches the icon-sized grid
+   tiles and never feels oversized. */
 .depth-carousel-card {
   position: absolute;
   left: 50%;
-  top: 0.75rem;
-  width: clamp(10.5rem, 34vw, 14.5rem);
-  height: clamp(13.5rem, 44vw, 18.5rem);
+  top: 0.5rem;
+  width: clamp(7rem, 23vw, 9.5rem);
+  height: clamp(9.25rem, 30vw, 12.5rem);
   transform-origin: 50% 60%;
   will-change: transform, opacity, filter;
   cursor: pointer;
@@ -703,13 +705,13 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
 
 .depth-carousel-caption {
   position: absolute;
-  inset-inline: 0.65rem;
-  bottom: 0.65rem;
-  border-radius: 0.75rem;
+  inset-inline: 0.4rem;
+  bottom: 0.4rem;
+  border-radius: 0.6rem;
   background: rgb(0 0 0 / 0.68);
-  padding: 0.5rem 0.65rem;
+  padding: 0.35rem 0.5rem;
   color: white;
-  font-size: 0.72rem;
+  font-size: 0.62rem;
   backdrop-filter: blur(8px);
 }
 
@@ -838,6 +840,154 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
 .document-card-menu-hold {
   margin-top: 0.2rem;
   width: 100%;
+}
+
+/* ---------------------------------------------------------------------
+ * Batch 11b: compact icon-sized library tiles + mini-document glyphs
+ * ------------------------------------------------------------------- */
+.document-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  min-width: 0;
+}
+
+.document-tile-cover {
+  position: relative;
+  display: block;
+  border-radius: 0.75rem;
+  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.document-tile:hover .document-tile-cover,
+.document-tile-cover:focus-visible {
+  transform: translate3d(0, -2px, 0);
+}
+
+.document-tile-cover .document-cover {
+  border-radius: 0.75rem;
+}
+
+/* Actions fade in on hover/focus so the shelf stays calm at rest. */
+.document-tile-actions {
+  position: absolute;
+  top: 0.3rem;
+  right: 0.3rem;
+  display: flex;
+  gap: 0.1rem;
+  opacity: 0;
+  transition: opacity 160ms ease;
+}
+
+.document-tile:hover .document-tile-actions,
+.document-tile:focus-within .document-tile-actions {
+  opacity: 1;
+}
+
+.document-tile-actions .document-card-action {
+  height: 1.6rem;
+  width: 1.6rem;
+  border-radius: 0.5rem;
+  background: rgb(0 0 0 / 0.55);
+  backdrop-filter: blur(6px);
+}
+
+html[data-theme="warm"] .document-tile-actions .document-card-action {
+  background: rgb(255 255 255 / 0.72);
+}
+
+.document-tile-mode {
+  position: absolute;
+  left: 0.4rem;
+  top: 0.4rem;
+  display: inline-flex;
+  height: 1.1rem;
+  min-width: 1.1rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 1px solid rgb(var(--shaberu-secondary-rgb) / 0.6);
+  background: rgb(0 0 0 / 0.6);
+  color: rgb(var(--shaberu-secondary-rgb));
+  font-size: 0.55rem;
+  font-weight: 700;
+  backdrop-filter: blur(6px);
+}
+
+.document-tile-label {
+  display: block;
+  min-width: 0;
+  color: rgb(var(--shaberu-ink-rgb) / 0.78);
+  font-size: 0.68rem;
+  line-height: 1.25;
+  transition: color 160ms ease;
+}
+
+.document-tile-label:hover {
+  color: rgb(var(--shaberu-accent-rgb));
+}
+
+/* Compact mini-document glyph for text sources (docx/md/txt/url). */
+.mini-doc-glyph {
+  position: relative;
+  display: flex;
+  aspect-ratio: 3 / 4;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 0.4rem;
+  overflow: hidden;
+  border-radius: 0.75rem;
+  border: 1px solid rgb(var(--shaberu-line-rgb));
+  background: linear-gradient(
+    165deg,
+    rgb(var(--shaberu-ink-rgb) / 0.07),
+    rgb(var(--shaberu-ink-rgb) / 0.02)
+  );
+  padding: 0.7rem 0.5rem 0.6rem;
+  text-align: center;
+}
+
+.mini-doc-format {
+  border-radius: 9999px;
+  border: 1px solid rgb(var(--shaberu-line-rgb));
+  background: rgb(var(--shaberu-bg-rgb) / 0.6);
+  padding: 0.1rem 0.4rem;
+  color: rgb(var(--shaberu-accent-rgb));
+  font-size: 0.5rem;
+  font-weight: 700;
+  letter-spacing: 0.1em;
+}
+
+.mini-doc-title {
+  color: rgb(var(--shaberu-ink-rgb) / 0.82);
+  font-size: 0.6rem;
+  font-weight: 600;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.mini-doc-lines {
+  display: flex;
+  flex-direction: column;
+  gap: 0.22rem;
+  width: 68%;
+  margin-top: auto;
+}
+
+.mini-doc-lines span {
+  display: block;
+  height: 2px;
+  border-radius: 9999px;
+  background: rgb(var(--shaberu-ink-rgb) / 0.12);
+}
+
+.mini-doc-lines span:nth-child(2) {
+  width: 85%;
+}
+
+.mini-doc-lines span:nth-child(3) {
+  width: 58%;
 }
 
 .hold-to-confirm {

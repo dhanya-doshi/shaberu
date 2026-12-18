@@ -212,6 +212,9 @@ export function normalizeUploadResponse(payload: unknown): UploadResponse {
     pages.map((page) => page.text).join("\n\n");
   const documentId =
     firstString(root.document_id, root.id, nested.document_id, nested.id) ?? null;
+  const rawStatus = firstString(root.processing_status, nested.processing_status);
+  const processingStatus =
+    rawStatus === "ready" || rawStatus === "enhancing" ? rawStatus : null;
 
   return {
     filename:
@@ -228,6 +231,8 @@ export function normalizeUploadResponse(payload: unknown): UploadResponse {
     char_count: firstNumber(root.char_count, nested.char_count) ?? text.length,
     document_id: documentId,
     persisted: firstBoolean(root.persisted, nested.persisted) ?? documentId !== null,
+    first_heading: firstString(root.first_heading, nested.first_heading) ?? null,
+    processing_status: processingStatus,
   };
 }
 

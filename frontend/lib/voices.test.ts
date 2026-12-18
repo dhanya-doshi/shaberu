@@ -2,9 +2,11 @@ import { describe, expect, it } from "vitest";
 
 import {
   DEFAULT_SHABERU_VOICE_ID,
+  KOKORO_MODEL_VOICES,
   SHABERU_VOICE_CATALOG,
   findVoice,
   isKnownVoice,
+  isValidKokoroVoice,
   voiceLanguageLabel,
 } from "./voices";
 import type { VoicePreset } from "./types";
@@ -140,5 +142,34 @@ describe("Shaberu voice catalog", () => {
     expect(voiceLanguageLabel(findVoice("us-ava") as VoicePreset)).toBe(
       "American English",
     );
+  });
+
+  it("maps every full-support preset to a real kokoro-js model voice", () => {
+    // The Batch 11 avatar fan-out surfaces the whole catalog; any preset
+    // marked kokoro_support "full" MUST resolve to a voice the in-browser
+    // model can actually generate, or playback silently falls back.
+    expect(KOKORO_MODEL_VOICES.length).toBeGreaterThan(0);
+    const full = kokoroVoices().filter(
+      (voice) => voice.kokoro_support === "full",
+    );
+    expect(full.length).toBeGreaterThan(0);
+    for (const voice of full) {
+      expect(isValidKokoroVoice(voice.voice_id)).toBe(true);
+    }
+  });
+
+  it("gives every kokoro-engine preset a valid voice or Web Speech locales", () => {
+    for (const voice of kokoroVoices()) {
+      const validKokoro = isValidKokoroVoice(voice.voice_id);
+      const hasLocales = (voice.web_speech_locales?.length ?? 0) > 0;
+      expect(validKokoro || hasLocales).toBe(true);
+    }
+  });
+
+  it("validates the default narrator against the model voice list", () => {
+    const preset = findVoice(DEFAULT_SHABERU_VOICE_ID);
+    expect(preset).not.toBeNull();
+    expect(isValidKokoroVoice(preset?.voice_id ?? "")).toBe(true);
+    expect(isValidKokoroVoice("not_a_voice")).toBe(false);
   });
 });

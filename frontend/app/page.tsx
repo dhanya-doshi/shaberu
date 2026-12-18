@@ -53,6 +53,7 @@ import {
 import { formatListeningDuration } from "@/lib/timeline";
 import type { DocumentSummary, Progress, UsageDashboard } from "@/lib/types";
 import {
+  mergeCachedFirstHeadings,
   readDocumentProgress,
   readLibraryCache,
   removeCachedDocument,
@@ -131,7 +132,8 @@ export default function LibraryPage() {
 
   const refresh = useCallback(async () => {
     try {
-      const data = await listDocuments();
+      // Re-attach upload-time first headings the list endpoint does not carry.
+      const data = mergeCachedFirstHeadings(await listDocuments());
       setDocuments(data);
       writeLibraryCache(data);
       setError(null);
@@ -590,11 +592,11 @@ export default function LibraryPage() {
             </div>
 
             {loading ? (
-              <div className="mt-4 grid gap-4 sm:grid-cols-3 lg:grid-cols-4">
-                {[0, 1, 2, 3].map((key) => (
+              <div className="mt-4 grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7">
+                {[0, 1, 2, 3, 4, 5, 6].map((key) => (
                   <div
                     key={key}
-                    className="aspect-[3/4] animate-pulse rounded-2xl border border-line bg-white/[0.02]"
+                    className="aspect-[3/4] animate-pulse rounded-xl border border-line bg-white/[0.02]"
                   />
                 ))}
               </div>
@@ -625,15 +627,12 @@ export default function LibraryPage() {
                 </p>
               </div>
             ) : (
-              <ul className="mt-4 grid gap-4 sm:grid-cols-3 lg:grid-cols-4">
+              <ul className="mt-4 grid grid-cols-3 gap-3 sm:grid-cols-4 md:grid-cols-6 lg:grid-cols-7">
                 {visibleDocuments.map((document) => (
                   <li key={document.id}>
                     <DocumentCard
                       document={document}
                       mode={modes[document.id || document.document_id || ""] ?? null}
-                      progress={
-                        progressById[document.id || document.document_id || ""] ?? null
-                      }
                       onRename={handleRename}
                       onDelete={handleDelete}
                       onSetMode={handleSetMode}

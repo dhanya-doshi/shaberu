@@ -5,9 +5,18 @@ from __future__ import annotations
 import json
 import logging
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Literal
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    BackgroundTasks,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    UploadFile,
+    status,
+)
 from fastapi.responses import Response
 
 from app.config import get_settings
@@ -138,6 +147,51 @@ def _persist_document(
         return None
 
 
+def _finalize_upload(
+    service: MemoryService,
+    document_id: str,
+    *,
+    document: ParsedDocument,
+    title: str,
+    pdf_bytes: bytes | None,
+    cover_bytes: bytes | None,
+    ai_mode: bool,
+) -> None:
+    """Background completion for a fast upload (runs after the 201 is sent).
+
+    Re-extracts the PDF with full semantic parsing (the fast path only stored
+    raw text + paragraph blocks), optionally runs the AI-Enhanced formatting
+    pass, then lets the memory service archive the original/cover and embed
+    chunks. Never raises: every step degrades to the text-only document that
+    is already readable and playable.
+    """
+    final_document = document
+    replace_pages = False
+    if pdf_bytes is not None and document.kind == "pdf":
+        try:
+            final_document = parser.extract_pdf(pdf_bytes)
+            replace_pages = True
+        except parser.ParserError as exc:
+            logger.warning(
+                "Background PDF re-extraction failed for %r: %s", title, exc
+            )
+    if ai_mode:
+        enhanced = _apply_format_mode(final_document, title=title, mode="ai")
+        if enhanced is not final_document:
+            final_document = enhanced
+            replace_pages = True
+    try:
+        service.finalize_document_ingest(
+            document_id,
+            document=final_document,
+            pdf_bytes=pdf_bytes,
+            cover_bytes=cover_bytes,
+            replace_pages=replace_pages,
+        )
+    except Exception as exc:  # noqa: BLE001 - background work must never crash
+        logger.warning("Document finalization failed for %r: %s", title, exc)
+
+
 @router.post(
     "/upload",
     response_model=DocumentUploadResponse,
@@ -146,7 +200,9 @@ def _persist_document(
 )
 async def upload_document(
     file: Annotated[UploadFile, File()],
+    background_tasks: BackgroundTasks,
     identity: IdentityDep,
+    memory: MemoryDep,
     format_mode: Annotated[str, Form()] = "classic",
 ) -> DocumentUploadResponse:
     filename = Path(file.filename or "upload").name
@@ -165,9 +221,19 @@ async def upload_document(
             detail=f"File exceeds the {settings.max_upload_bytes // (1024 * 1024)} MB limit.",
         )
 
+    # --- Fast path: page 1 readable + playable within seconds --------------
+    toc: list[dict[str, object]] = []
+    cover_bytes: bytes | None = None
+    pdf_bytes: bytes | None = None
     try:
         if suffix in PDF_SUFFIXES:
-            document = parser.extract_pdf(data)
+            pdf_bytes = data
+            # ONE PyMuPDF open yields raw text + outline + a compact 320px
+            # cover; the rich semantic pass is deferred to the background.
+            fast = parser.extract_pdf_fast(data)
+            document = fast.document
+            toc = fast.toc
+            cover_bytes = fast.cover_bytes
         elif suffix in DOCX_SUFFIXES:
             document = parser.extract_docx(data)
         else:
@@ -178,31 +244,38 @@ async def upload_document(
             detail=str(exc),
         ) from exc
 
-    if suffix in TEXT_SUFFIXES and document.kind == "txt":
-        # Uploaded .txt/.md files are classified by the text parser; the
-        # response keeps the historical ``txt`` kind.
-        pass
-
     mode = _normalize_format_mode(format_mode)
-    document = _apply_format_mode(document, title=filename, mode=mode)
+    heading = parser.first_heading(document)
 
-    toc: list[dict[str, object]] = []
-    pdf_bytes: bytes | None = None
-    if suffix in PDF_SUFFIXES:
-        pdf_bytes = data
-        try:
-            toc = parser.extract_pdf_toc(data)
-        except parser.ParserError as exc:
-            # An unreadable outline must never block reading the PDF itself.
-            logger.warning("Could not extract the outline for %s: %s", filename, exc)
+    # Persist the fast document (documents row + ONE batched page-row insert)
+    # so the library and reader work immediately — no inline embeddings.
+    try:
+        document_id = memory.ingest_document_fast(
+            document,
+            title=filename,
+            identity=identity,
+            toc=toc,
+            pdf_bytes=pdf_bytes,
+            cover_bytes=cover_bytes,
+        )
+    except MemoryError as exc:
+        logger.warning("Document persistence failed: %s", exc)
+        document_id = None
 
-    document_id = _persist_document(
-        document,
-        title=filename,
-        identity=identity,
-        toc=toc,
-        pdf_bytes=pdf_bytes,
-    )
+    # --- Slow path: everything below runs AFTER the 201 is sent ------------
+    processing_status: Literal["ready", "enhancing"] = "ready"
+    if document_id is not None and memory.is_persistent():
+        background_tasks.add_task(
+            _finalize_upload,
+            memory,
+            document_id,
+            document=document,
+            title=filename,
+            pdf_bytes=pdf_bytes,
+            cover_bytes=cover_bytes,
+            ai_mode=mode == "ai",
+        )
+        processing_status = "enhancing"
 
     return DocumentUploadResponse(
         filename=filename,
@@ -213,6 +286,8 @@ async def upload_document(
         char_count=document.char_count,
         document_id=document_id,
         persisted=document_id is not None,
+        first_heading=heading,
+        processing_status=processing_status,
     )
 
 

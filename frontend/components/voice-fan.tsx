@@ -46,6 +46,12 @@ export function VoiceFan() {
     };
   }, [open]);
 
+  // The circular voice fan-out belongs exclusively to the active document
+  // reader. It is unmounted on the Home/Library/Queue/Stats/Themes views so
+  // the library chrome stays calm; hot-swap + fan-out behavior is unchanged.
+  const inReader = Boolean(pathname?.startsWith("/read/"));
+  if (!inReader) return null;
+
   const choose = (voice: VoicePreset) => {
     player.setVoiceId(voice.id);
     setOpen(false);
