@@ -8,6 +8,7 @@ import {
   buildSentenceSegments,
   createLocalAnnotationId,
   DEFAULT_AUTO_SKIP_OVERRIDES,
+  eraseHighlightIntervals,
   escapeRegExp,
   filterHighlights,
   findMatchRanges,
@@ -16,8 +17,11 @@ import {
   highlightsForSentence,
   highlightsStorageKey,
   isLocalAnnotationId,
+  locateSentenceRanges,
+  mapSelectionTextRange,
   normalizeAutoSkipOverrides,
   normalizeBookPages,
+  normalizePageText,
   pageTextOf,
   readAutoSkipOverrides,
   readGlobalAutoSkipOverrides,
@@ -346,6 +350,247 @@ describe("highlight and bookmark helpers", () => {
     expect(bookmarksStorageKey("doc-1")).toBe("shaberu.bookmarks.doc-1");
     expect(readLocalHighlights("doc-1", storage)).toEqual([localHighlight]);
     expect(readLocalBookmarks("doc-1", storage)).toEqual([localBookmark]);
+  });
+});
+
+describe("page-relative highlight intervals", () => {
+  const PAGE_TEXT = "because it is much easier";
+
+  function pageHighlight(
+    id: string,
+    color: Highlight["color"],
+    start: number,
+    end: number,
+    text = PAGE_TEXT.slice(start, end),
+  ): Highlight {
+    return highlight({
+      id,
+      page_number: 1,
+      text,
+      color,
+      offsets: { start, end, start_offset: start, end_offset: end },
+    });
+  }
+
+  function signature(rows: Highlight[]) {
+    return rows
+      .map((row) => [
+        row.text,
+        row.color,
+        row.offsets.start,
+        row.offsets.end,
+      ])
+      .sort((left, right) => Number(left[2]) - Number(right[2]));
+  }
+
+  it("normalizes page text whitespace", () => {
+    expect(normalizePageText("  a\n\tb   c  ")).toBe("a b c");
+  });
+
+  it("fully overwrites an exact interval in place and slices page text", () => {
+    const original = pageHighlight("h1", "yellow", 0, 25);
+    const replaced = pageHighlight("h2", "green", 0, 25, "stale");
+    const resolved = resolveHighlightIntervals(
+      [original],
+      replaced,
+      PAGE_TEXT,
+    );
+
+    expect(resolved.highlights).toHaveLength(1);
+    expect(resolved.applied.id).toBe("h1");
+    expect(resolved.highlights[0]).toMatchObject({
+      id: "h1",
+      color: "green",
+      text: PAGE_TEXT,
+    });
+  });
+
+  it("trims a left overlap and removes swallowed whitespace", () => {
+    const rows = resolveHighlightIntervals(
+      [pageHighlight("h1", "yellow", 0, 25)],
+      pageHighlight("h2", "blue", 0, 10),
+      PAGE_TEXT,
+    ).highlights;
+
+    expect(signature(rows)).toEqual([
+      ["because it", "blue", 0, 10],
+      ["is much easier", "yellow", 11, 25],
+    ]);
+  });
+
+  it("trims a right overlap and removes swallowed whitespace", () => {
+    const rows = resolveHighlightIntervals(
+      [pageHighlight("h1", "yellow", 0, 25)],
+      pageHighlight("h2", "pink", 19, 25),
+      PAGE_TEXT,
+    ).highlights;
+
+    expect(signature(rows)).toEqual([
+      ["because it is much", "yellow", 0, 18],
+      ["easier", "pink", 19, 25],
+    ]);
+  });
+
+  it("splits a middle overlap into two surviving fragments", () => {
+    const rows = resolveHighlightIntervals(
+      [pageHighlight("h1", "yellow", 0, 25)],
+      pageHighlight("h2", "blue", 11, 18),
+      PAGE_TEXT,
+    ).highlights;
+
+    expect(signature(rows)).toEqual([
+      ["because it", "yellow", 0, 10],
+      ["is much", "blue", 11, 18],
+      ["easier", "yellow", 19, 25],
+    ]);
+    expect(new Set(rows.map((row) => row.id)).size).toBe(3);
+  });
+
+  it("merges adjacent same-color intervals", () => {
+    const mergeText = "alpha beta gamma";
+    const first = pageHighlight("h1", "yellow", 0, 6, "alpha");
+    const second = pageHighlight("h2", "yellow", 6, 10, "beta");
+    const rows = resolveHighlightIntervals(
+      [first],
+      second,
+      mergeText,
+    ).highlights;
+
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({
+      id: "h1",
+      color: "yellow",
+      text: "alpha beta",
+    });
+    expect(rows[0].offsets).toMatchObject({ start: 0, end: 10 });
+  });
+
+  it("partially erases a highlighted range without adding color", () => {
+    const existing = [pageHighlight("h1", "yellow", 0, 25)];
+    const remaining = eraseHighlightIntervals(existing, {
+      pageNumber: 1,
+      start: 11,
+      end: 18,
+      pageText: PAGE_TEXT,
+    });
+
+    expect(signature(remaining)).toEqual([
+      ["because it", "yellow", 0, 10],
+      ["easier", "yellow", 19, 25],
+    ]);
+
+    const afterLeftErase = eraseHighlightIntervals(remaining, {
+      pageNumber: 1,
+      start: 0,
+      end: 10,
+      pageText: PAGE_TEXT,
+    });
+    expect(signature(afterLeftErase)).toEqual([["easier", "yellow", 19, 25]]);
+  });
+
+  it("renders non-overlapping page-relative highlights and legacy rows", () => {
+    const context = {
+      page: 1,
+      pageText: PAGE_TEXT,
+      sentenceStart: 0,
+      sentenceEnd: 25,
+    };
+    const rows = resolveHighlightIntervals(
+      [pageHighlight("h1", "yellow", 0, 25)],
+      pageHighlight("h2", "blue", 11, 18),
+      PAGE_TEXT,
+    ).highlights;
+    const segments = buildSentenceSegments(
+      PAGE_TEXT,
+      "",
+      rows,
+      0,
+      context,
+    );
+
+    expect(segments.map((segment) => segment.text).join("")).toBe(PAGE_TEXT);
+    expect(
+      segments
+        .filter((segment) => segment.color)
+        .map((segment) => [segment.text, segment.color]),
+    ).toEqual([
+      ["because it", "yellow"],
+      ["is much", "blue"],
+      ["easier", "yellow"],
+    ]);
+    // Every segment carries at most one color and one owning highlight id.
+    expect(
+      segments.every(
+        (segment) =>
+          segment.color === null ||
+          typeof segment.highlightId === "string",
+      ),
+    ).toBe(true);
+  });
+
+  it("renders a cross-sentence interval inside both touched sentences", () => {
+    const pageText = "Alpha beta. Gamma delta.";
+    const sentences = ["Alpha beta.", "Gamma delta."];
+    const ranges = locateSentenceRanges(pageText, sentences);
+    expect(ranges).toEqual([
+      { start: 0, end: 11 },
+      { start: 12, end: 24 },
+    ]);
+    const row = highlight({
+      id: "cross",
+      page_number: 1,
+      text: pageText.slice(6, 17),
+      color: "green",
+      offsets: { start: 6, end: 17, start_offset: 6, end_offset: 17 },
+    });
+
+    const first = buildSentenceSegments(sentences[0], "", [row], 0, {
+      page: 1,
+      pageText,
+      sentenceStart: ranges[0].start,
+      sentenceEnd: ranges[0].end,
+    });
+    const second = buildSentenceSegments(sentences[1], "", [row], 1, {
+      page: 1,
+      pageText,
+      sentenceStart: ranges[1].start,
+      sentenceEnd: ranges[1].end,
+    });
+
+    expect(
+      first
+        .filter((segment) => segment.color)
+        .map((segment) => segment.text),
+    ).toEqual(["beta."]);
+    expect(
+      second
+        .filter((segment) => segment.color)
+        .map((segment) => segment.text),
+    ).toEqual(["Gamma"]);
+  });
+
+  it("maps DOM selections to normalized page offsets without sentence snapping", () => {
+    const pageText = "Alpha beta. Gamma delta.";
+    const domText = "Alpha beta.Gamma delta.";
+
+    expect(mapSelectionTextRange(pageText, domText, 6, 10)).toEqual({
+      start: 6,
+      end: 10,
+    });
+    expect(mapSelectionTextRange(pageText, domText, 5, 10)).toEqual({
+      start: 6,
+      end: 10,
+    });
+    expect(mapSelectionTextRange(pageText, domText, 6, 14)).toEqual({
+      start: 6,
+      end: 15,
+    });
+    expect(
+      mapSelectionTextRange("The whale swims.", "The whale swims.", 4, 7),
+    ).toEqual({ start: 4, end: 7 });
+    expect(
+      mapSelectionTextRange("## Heading text", "Heading text", 0, 4),
+    ).toEqual({ start: 3, end: 7 });
   });
 });
 

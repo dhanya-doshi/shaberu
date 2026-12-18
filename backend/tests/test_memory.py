@@ -1082,6 +1082,217 @@ class TestAnnotations:
         assert db.tables["document_highlights"] == []
         assert db.tables["document_bookmarks"] == []
 
+    def test_full_overwrite_slices_text_from_page_text(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        text = "because it is much easier"
+        document_id = service.ingest_document(make_document(text), title="Overwrite")
+        original = service.add_highlight(
+            document_id,
+            page_number=1,
+            text=text,
+            color="yellow",
+            offsets={"start": 0, "end": 25, "start_offset": 0, "end_offset": 25},
+        )
+
+        replaced = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="stale client text",
+            color="green",
+            offsets={"start": 0, "end": 25, "start_offset": 0, "end_offset": 25},
+        )
+
+        rows = service.list_highlights(document_id)
+        assert len(rows) == 1
+        assert rows[0]["id"] == original["id"] == replaced["id"]
+        assert rows[0]["color"] == "green"
+        assert rows[0]["text"] == text
+        assert len(db.tables["document_highlights"]) == 1
+
+    def test_left_overlap_trims_older_highlight_start(
+        self, service: MemoryService
+    ) -> None:
+        text = "because it is much easier"
+        document_id = service.ingest_document(make_document(text), title="Left overlap")
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text=text,
+            color="yellow",
+            offsets={"start": 0, "end": 25, "start_offset": 0, "end_offset": 25},
+        )
+
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="because it",
+            color="blue",
+            offsets={"start": 0, "end": 10, "start_offset": 0, "end_offset": 10},
+        )
+
+        rows = service.list_highlights(document_id)
+        signature = {
+            (
+                row["text"],
+                row["color"],
+                row["offsets"]["start"],
+                row["offsets"]["end"],
+            )
+            for row in rows
+        }
+        assert signature == {
+            ("because it", "blue", 0, 10),
+            ("is much easier", "yellow", 11, 25),
+        }
+
+    def test_right_overlap_trims_older_highlight_end(
+        self, service: MemoryService
+    ) -> None:
+        text = "because it is much easier"
+        document_id = service.ingest_document(make_document(text), title="Right overlap")
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text=text,
+            color="yellow",
+            offsets={"start": 0, "end": 25, "start_offset": 0, "end_offset": 25},
+        )
+
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="easier",
+            color="pink",
+            offsets={"start": 19, "end": 25, "start_offset": 19, "end_offset": 25},
+        )
+
+        rows = service.list_highlights(document_id)
+        signature = {
+            (
+                row["text"],
+                row["color"],
+                row["offsets"]["start"],
+                row["offsets"]["end"],
+            )
+            for row in rows
+        }
+        assert signature == {
+            ("easier", "pink", 19, 25),
+            ("because it is much", "yellow", 0, 18),
+        }
+
+    def test_middle_overlap_splits_into_two_surviving_fragments(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        text = "because it is much easier"
+        document_id = service.ingest_document(make_document(text), title="Split page")
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text=text,
+            color="yellow",
+            offsets={"start": 0, "end": 25, "start_offset": 0, "end_offset": 25},
+        )
+
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="is much",
+            color="blue",
+            offsets={"start": 11, "end": 18, "start_offset": 11, "end_offset": 18},
+        )
+
+        rows = service.list_highlights(document_id)
+        signature = {
+            (
+                row["text"],
+                row["color"],
+                row["offsets"]["start"],
+                row["offsets"]["end"],
+            )
+            for row in rows
+        }
+        assert signature == {
+            ("because it", "yellow", 0, 10),
+            ("is much", "blue", 11, 18),
+            ("easier", "yellow", 19, 25),
+        }
+        assert len({row["id"] for row in rows}) == 3
+        assert len(db.tables["document_highlights"]) == 3
+
+    def test_adjacent_same_color_highlights_merge(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        text = "alpha beta gamma"
+        document_id = service.ingest_document(make_document(text), title="Merge")
+        first = service.add_highlight(
+            document_id,
+            page_number=1,
+            text="alpha",
+            color="yellow",
+            offsets={"start": 0, "end": 6, "start_offset": 0, "end_offset": 6},
+        )
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text="beta",
+            color="yellow",
+            offsets={"start": 6, "end": 10, "start_offset": 6, "end_offset": 10},
+        )
+
+        rows = service.list_highlights(document_id)
+        assert len(rows) == 1
+        assert rows[0]["id"] == first["id"]
+        assert rows[0]["text"] == "alpha beta"
+        assert rows[0]["offsets"]["start"] == 0
+        assert rows[0]["offsets"]["end"] == 10
+        assert len(db.tables["document_highlights"]) == 1
+
+    def test_partial_highlight_erasure_subtracts_interval(
+        self, service: MemoryService
+    ) -> None:
+        text = "because it is much easier"
+        document_id = service.ingest_document(make_document(text), title="Erase")
+        service.add_highlight(
+            document_id,
+            page_number=1,
+            text=text,
+            color="yellow",
+            offsets={"start": 0, "end": 25, "start_offset": 0, "end_offset": 25},
+        )
+
+        remaining = service.erase_highlight(
+            document_id, page_number=1, start_offset=11, end_offset=18
+        )
+
+        signature = {
+            (
+                row["text"],
+                row["color"],
+                row["offsets"]["start"],
+                row["offsets"]["end"],
+            )
+            for row in remaining
+        }
+        assert signature == {
+            ("because it", "yellow", 0, 10),
+            ("easier", "yellow", 19, 25),
+        }
+        assert {
+            (row["text"], row["offsets"]["start"], row["offsets"]["end"])
+            for row in service.list_highlights(document_id)
+        } == {
+            ("because it", 0, 10),
+            ("easier", 19, 25),
+        }
+
+        after_left_erase = service.erase_highlight(
+            document_id, page_number=1, start_offset=0, end_offset=10
+        )
+        assert len(after_left_erase) == 1
+        assert after_left_erase[0]["text"] == "easier"
+
     def test_supabase_annotation_sql_is_idempotent(self) -> None:
         root = Path(__file__).resolve().parents[2]
         scripts = [
@@ -1707,6 +1918,59 @@ class TestDocumentEndpoints:
         assert removed.status_code == 200
         assert removed.json() == {"deleted": True, "id": body["id"]}
         assert client.get(f"/api/documents/{document_id}/highlights").json() == []
+
+    def test_highlight_erase_endpoint_subtracts_range_and_validates(
+        self, client: TestClient, service: MemoryService
+    ) -> None:
+        text = "because it is much easier"
+        document_id = service.ingest_document(make_document(text), title="Erase API")
+        created = client.post(
+            f"/api/documents/{document_id}/highlights",
+            json={
+                "page_number": 1,
+                "text": text,
+                "color": "yellow",
+                "offsets": {
+                    "start": 0,
+                    "end": 25,
+                    "start_offset": 0,
+                    "end_offset": 25,
+                },
+            },
+        )
+        assert created.status_code == 201
+
+        erased = client.post(
+            f"/api/documents/{document_id}/highlights/erase",
+            json={"page_number": 1, "start_offset": 11, "end_offset": 18},
+        )
+        assert erased.status_code == 200
+        body = erased.json()
+        assert {
+            (row["text"], row["offsets"]["start"], row["offsets"]["end"])
+            for row in body
+        } == {("because it", 0, 10), ("easier", 19, 25)}
+
+        invalid = client.post(
+            f"/api/documents/{document_id}/highlights/erase",
+            json={"page_number": 1, "start_offset": 6, "end_offset": 6},
+        )
+        assert invalid.status_code == 422
+
+        missing = client.post(
+            f"/api/documents/{uuid.uuid4()}/highlights/erase",
+            json={"page_number": 1, "start_offset": 0, "end_offset": 5},
+        )
+        assert missing.status_code == 404
+
+    def test_highlight_erase_endpoint_reports_missing_document_cleanly(
+        self, client: TestClient
+    ) -> None:
+        missing = client.post(
+            f"/api/documents/{uuid.uuid4()}/highlights/erase",
+            json={"page_number": 1, "start_offset": 0, "end_offset": 5},
+        )
+        assert missing.status_code == 404
 
     def test_highlights_endpoint_validates_color_and_document(
         self, client: TestClient, service: MemoryService

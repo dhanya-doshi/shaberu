@@ -22,6 +22,7 @@ from app.schemas import (
     DocumentSummary,
     DocumentUploadResponse,
     HighlightCreate,
+    HighlightErase,
     HighlightOut,
     Page,
     ProgressOut,
@@ -802,6 +803,35 @@ def create_highlight(
             detail=str(exc),
         ) from exc
     return HighlightOut.model_validate(row)
+
+
+@router.post(
+    "/{document_id}/highlights/erase",
+    response_model=list[HighlightOut],
+    summary="Clear a page-relative range of saved highlights",
+)
+def erase_highlight(
+    document_id: str,
+    payload: HighlightErase,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> list[HighlightOut]:
+    try:
+        rows = service.erase_highlight(
+            document_id,
+            page_number=payload.page_number,
+            start_offset=payload.start_offset,
+            end_offset=payload.end_offset,
+            identity=identity,
+        )
+    except (DocumentNotFoundError, AnnotationNotFoundError) as exc:
+        raise _not_found(exc) from exc
+    except MemoryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail=str(exc),
+        ) from exc
+    return [HighlightOut.model_validate(row) for row in rows]
 
 
 @router.delete(

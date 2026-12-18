@@ -25,7 +25,10 @@ from google import genai
 from google.genai import types
 
 from app.config import get_settings
-from app.services.highlights import resolve_highlight_state
+from app.services.highlights import (
+    erase_highlight_intervals,
+    resolve_highlight_state,
+)
 from app.services.identity import Identity
 from app.services.parser import ParsedDocument, render_pdf_cover
 from supabase import Client, create_client
@@ -1185,6 +1188,53 @@ class MemoryService:
                 ) from exc
             return self._local_highlights_for(document_id)
 
+    @staticmethod
+    def _page_text_from_rows(
+        rows: Sequence[dict[str, Any]], page_number: int
+    ) -> str | None:
+        """Return a page's stored text, accepting legacy column names."""
+        for index, row in enumerate(rows, start=1):
+            if not isinstance(row, dict):
+                continue
+            try:
+                number = int(row.get("page_number") or index)
+            except (TypeError, ValueError):
+                number = index
+            if number != page_number:
+                continue
+            text = row.get("content")
+            if text is None:
+                text = row.get("text")
+            if text is None:
+                text = row.get("body")
+            return str(text or "")
+        return None
+
+    def _page_text_for(
+        self,
+        document_id: str,
+        page_number: int,
+        identity: Identity | None,
+    ) -> str | None:
+        """Fetch a page's text so highlight fragments stay in sync."""
+        local = self._get_local(document_id, identity)
+        if self._use_memory_store():
+            if local is None:
+                return None
+            return self._page_text_from_rows(local["pages"], page_number)
+        rows: list[dict[str, Any]] = []
+        try:
+            rows = self._fetch_pages(document_id)
+        except MemoryError as exc:
+            logger.warning(
+                "Could not load page text for highlight on %s: %s",
+                document_id,
+                exc,
+            )
+        if not rows and local is not None:
+            rows = local["pages"]
+        return self._page_text_from_rows(rows, page_number)
+
     def _persist_highlight_resolution(
         self,
         document_id: str,
@@ -1267,7 +1317,12 @@ class MemoryService:
             if self._get_local(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
             existing = self._local_highlights.get(document_id, [])
-            resolution = resolve_highlight_state(existing, row)
+            page_text = self._page_text_from_rows(
+                self._local_pages.get(document_id, []), row["page_number"]
+            )
+            resolution = resolve_highlight_state(
+                existing, row, page_text=page_text
+            )
             self._local_highlights[document_id] = [
                 dict(item) for item in resolution.rows
             ]
@@ -1277,7 +1332,12 @@ class MemoryService:
             if self._fetch_document(document_id, identity) is None:
                 raise DocumentNotFoundError(f"Document {document_id} was not found.")
             existing = self.list_highlights(document_id, identity)
-            resolution = resolve_highlight_state(existing, row)
+            page_text = self._page_text_for(
+                document_id, row["page_number"], identity
+            )
+            resolution = resolve_highlight_state(
+                existing, row, page_text=page_text
+            )
             self._persist_highlight_resolution(
                 document_id, existing, resolution.rows
             )
@@ -1296,11 +1356,90 @@ class MemoryService:
                     f"Document {document_id} was not found."
                 ) from exc
             existing = self._local_highlights.get(document_id, [])
-            resolution = resolve_highlight_state(existing, row)
+            page_text = self._page_text_from_rows(
+                self._local_pages.get(document_id, []), row["page_number"]
+            )
+            resolution = resolve_highlight_state(
+                existing, row, page_text=page_text
+            )
             self._local_highlights[document_id] = [
                 dict(item) for item in resolution.rows
             ]
             return dict(resolution.applied)
+
+    def erase_highlight(
+        self,
+        document_id: str,
+        *,
+        page_number: int,
+        start_offset: int,
+        end_offset: int,
+        identity: Identity | None = None,
+    ) -> list[dict[str, Any]]:
+        """Clear a page-relative range without inserting a new color."""
+        clean_page = max(int(page_number), 1)
+        clean_start = max(int(start_offset), 0)
+        clean_end = max(int(end_offset), 0)
+        if clean_end <= clean_start:
+            raise MemoryError("Highlight erase range must not be empty.")
+
+        def local_resolution(
+            existing: Sequence[dict[str, Any]], page_text: str | None
+        ) -> list[dict[str, Any]]:
+            return erase_highlight_intervals(
+                existing,
+                page_number=clean_page,
+                start=clean_start,
+                end=clean_end,
+                page_text=page_text,
+            )
+
+        if self._use_memory_store():
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            existing = self._local_highlights.get(document_id, [])
+            page_text = self._page_text_from_rows(
+                self._local_pages.get(document_id, []), clean_page
+            )
+            resolved = local_resolution(existing, page_text)
+            self._local_highlights[document_id] = [
+                dict(item) for item in resolved
+            ]
+            return [dict(item) for item in resolved]
+
+        try:
+            if self._fetch_document(document_id, identity) is None:
+                raise DocumentNotFoundError(f"Document {document_id} was not found.")
+            existing = self.list_highlights(document_id, identity)
+            page_text = self._page_text_for(document_id, clean_page, identity)
+            resolved = local_resolution(existing, page_text)
+            self._persist_highlight_resolution(
+                document_id, existing, resolved
+            )
+            self._local_highlights[document_id] = [
+                dict(item) for item in resolved
+            ]
+            return [dict(item) for item in resolved]
+        except DocumentNotFoundError:
+            raise
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase highlight erase failed; using the in-memory store: %s",
+                exc,
+            )
+            if self._get_local(document_id, identity) is None:
+                raise DocumentNotFoundError(
+                    f"Document {document_id} was not found."
+                ) from exc
+            existing = self._local_highlights.get(document_id, [])
+            page_text = self._page_text_from_rows(
+                self._local_pages.get(document_id, []), clean_page
+            )
+            resolved = local_resolution(existing, page_text)
+            self._local_highlights[document_id] = [
+                dict(item) for item in resolved
+            ]
+            return [dict(item) for item in resolved]
 
     def delete_highlight(
         self,

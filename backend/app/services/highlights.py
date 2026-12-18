@@ -1,10 +1,17 @@
-"""Resolve overlapping highlight intervals so a single passage has one color.
+"""Resolve highlight intervals so every character has at most one color.
 
-The reader lets readers color any selection. Saving a new highlight over an
-existing one (or over a sub-range of one) must replace/split the older interval
-instead of leaving duplicate rows in storage or in the "More -> Highlights"
-list. This module is intentionally pure so both the Supabase-backed service and
-unit tests can exercise the interval math without I/O.
+Highlights use page-relative character offsets into the page's normalized text
+(whitespace collapsed to single spaces and trimmed). Saving a new highlight or
+clearing a selected sub-range updates overlapping rows deterministically:
+overlapped rows are deleted, trimmed, or split, surviving fragments keep their
+text in sync with the page text, and adjacent rows with the same color merge.
+
+Legacy sentence-scoped rows (offsets carrying a ``sentence`` index) are kept
+in their own coordinate scope so old saved rows remain readable while all new
+selections resolve against page-relative offsets.
+
+The interval math is pure so both the Supabase-backed service and unit tests can
+exercise every overlap case without I/O.
 """
 
 from __future__ import annotations
@@ -13,6 +20,26 @@ import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
+
+
+def normalize_page_text(value: Any) -> str:
+    """Return the canonical page text highlight offsets refer to."""
+    return " ".join(str(value or "").split()).strip()
+
+
+def highlight_interval_from_offsets(
+    offsets: Mapping[str, Any] | None,
+) -> tuple[int, int] | None:
+    """Return a validated ``(start, end)`` range from an offsets mapping."""
+    if not isinstance(offsets, Mapping):
+        return None
+    raw_start = offsets.get("start_offset", offsets.get("start"))
+    raw_end = offsets.get("end_offset", offsets.get("end"))
+    start = _non_negative_int(raw_start)
+    end = _non_negative_int(raw_end)
+    if start is None or end is None or end <= start:
+        return None
+    return start, end
 
 
 def _clone_row(row: Mapping[str, Any]) -> dict[str, Any]:
@@ -26,6 +53,10 @@ def _clone_row(row: Mapping[str, Any]) -> dict[str, Any]:
 def _non_negative_int(value: Any) -> int | None:
     if isinstance(value, bool) or value is None:
         return None
+    if isinstance(value, float):
+        if value.is_integer() and value >= 0:
+            return int(value)
+        return None
     try:
         number = int(value)
     except (TypeError, ValueError):
@@ -33,57 +64,120 @@ def _non_negative_int(value: Any) -> int | None:
     return number if number >= 0 else None
 
 
-def _interval(row: Mapping[str, Any]) -> tuple[int, int, int | None] | None:
-    """Return ``(start, end, sentence)`` for an offset-anchored highlight."""
+def _interval(row: Mapping[str, Any]) -> tuple[int, int] | None:
+    """Return ``(start, end)`` from a row's offsets."""
+    return highlight_interval_from_offsets(row.get("offsets"))
+
+
+def _sentence_scope(row: Mapping[str, Any]) -> int | None:
     offsets = row.get("offsets")
     if not isinstance(offsets, Mapping):
         return None
-    start = _non_negative_int(offsets.get("start", offsets.get("start_offset")))
-    end = _non_negative_int(offsets.get("end", offsets.get("end_offset")))
-    if start is None or end is None or end <= start:
-        return None
-    sentence_raw = offsets.get(
-        "sentence", offsets.get("sentence_index", offsets.get("sentenceIndex"))
+    return _non_negative_int(
+        offsets.get(
+            "sentence",
+            offsets.get("sentence_index", offsets.get("sentenceIndex")),
+        )
     )
-    sentence = _non_negative_int(sentence_raw)
-    return start, end, sentence
 
 
-def _normalized_text(value: Any) -> str:
-    return " ".join(str(value or "").split()).strip()
+def _scope(row: Mapping[str, Any]) -> tuple[str, int | None]:
+    sentence = _sentence_scope(row)
+    if sentence is not None:
+        return ("sentence", sentence)
+    return ("page", None)
 
 
-def _same_page(left: Mapping[str, Any], right: Mapping[str, Any]) -> bool:
+def _page_key(row: Mapping[str, Any]) -> int:
     try:
-        return int(left.get("page_number") or 1) == int(right.get("page_number") or 1)
+        return max(int(row.get("page_number") or 1), 1)
     except (TypeError, ValueError):
-        return False
-
-
-def _intervals_compatible(
-    left: tuple[int, int, int | None], right: tuple[int, int, int | None]
-) -> bool:
-    # Clean Text View offsets are sentence-relative (and always carry a
-    # sentence index), while PDF offsets are page-relative (no sentence).
-    # Never compare intervals from different coordinate spaces.
-    return left[2] == right[2]
+        return 1
 
 
 def _fragment_offsets(
-    offsets: Mapping[str, Any], start: int, end: int, sentence: int | None
+    offsets: Mapping[str, Any], start: int, end: int, *, keep_rects: bool = False
 ) -> dict[str, Any]:
     updated = dict(offsets)
-    if "start_offset" in updated or "end_offset" in updated:
+    if not keep_rects:
+        updated.pop("rects", None)
+    if "start_offset" in updated:
         updated["start_offset"] = start
+    if "end_offset" in updated:
         updated["end_offset"] = end
     updated["start"] = start
     updated["end"] = end
-    # Old bounding boxes describe the whole pre-split highlight; recompute
-    # geometry for fragments from their exact offsets instead of reusing it.
-    updated.pop("rects", None)
-    if sentence is not None:
-        updated["sentence"] = sentence
     return updated
+
+
+def _slice_page_text(
+    page_text: str | None, start: int, end: int
+) -> str | None:
+    """Return the exact normalized-page slice for ``[start, end)``."""
+    if page_text is None or start < 0 or end <= start or end > len(page_text):
+        return None
+    return page_text[start:end]
+
+
+def _raw_fragment(
+    fallback_text: str, old_start: int, old_end: int, start: int, end: int
+) -> str:
+    raw = str(fallback_text or "")
+    span = max(old_end - old_start, 0)
+    if span > 0 and len(raw) == span:
+        return raw[max(0, start - old_start) : max(0, end - old_start)]
+    return ""
+
+
+def _fragment_text(
+    page_text: str | None,
+    *,
+    start: int,
+    end: int,
+    fallback_text: str,
+    old_start: int,
+    old_end: int,
+) -> str:
+    exact = _slice_page_text(page_text, start, end)
+    if exact is not None:
+        return exact
+    raw = str(fallback_text or "")
+    span = max(old_end - old_start, 0)
+    if span > 0 and len(raw) == span:
+        return raw[max(0, start - old_start) : max(0, end - old_start)]
+    return raw
+
+
+def _trimmed_bounds(
+    page_text: str | None,
+    *,
+    start: int,
+    end: int,
+    fallback_text: str,
+    old_start: int,
+    old_end: int,
+) -> tuple[int, int] | None:
+    """Trim whitespace at a split fragment's edges and keep offsets aligned."""
+    if end <= start:
+        return None
+    exact = _slice_page_text(page_text, start, end)
+    raw = exact if exact is not None else _raw_fragment(
+        fallback_text, old_start, old_end, start, end
+    )
+    if not raw:
+        return None
+    trimmed = raw.strip()
+    if not trimmed:
+        return None
+    leading = len(raw) - len(raw.lstrip())
+    trailing = len(raw) - len(raw.rstrip())
+    adjusted_start = start + leading
+    adjusted_end = end - trailing
+    if adjusted_end <= adjusted_start:
+        adjusted_end = min(old_end, adjusted_start + len(trimmed))
+    if adjusted_end <= adjusted_start:
+        return None
+    return adjusted_start, adjusted_end
 
 
 def _fragment(
@@ -92,58 +186,57 @@ def _fragment(
     row_id: str,
     start: int,
     end: int,
-    text: str,
-    sentence: int | None,
+    page_text: str | None,
+    old_start: int | None = None,
+    old_end: int | None = None,
 ) -> dict[str, Any]:
     row = _clone_row(base)
     row["id"] = row_id
-    row["text"] = text
-    offsets = row.get("offsets")
-    row["offsets"] = _fragment_offsets(
-        offsets if isinstance(offsets, Mapping) else {}, start, end, sentence
+    offsets = base.get("offsets")
+    offset_map = offsets if isinstance(offsets, Mapping) else {}
+    row["offsets"] = _fragment_offsets(offset_map, start, end)
+    if old_start is None or old_end is None:
+        old_interval = _interval(base)
+        old_start, old_end = (
+            old_interval if old_interval is not None else (start, end)
+        )
+    row["text"] = _fragment_text(
+        page_text,
+        start=start,
+        end=end,
+        fallback_text=str(base.get("text") or ""),
+        old_start=old_start,
+        old_end=old_end,
     )
     return row
 
 
-def _has_rects(row: Mapping[str, Any]) -> bool:
-    offsets = row.get("offsets")
-    if not isinstance(offsets, Mapping):
-        return False
-    rects = offsets.get("rects")
-    return (
-        isinstance(rects, Sequence)
-        and not isinstance(rects, (str, bytes))
-        and bool(rects)
+def _merge_rows(
+    previous: Mapping[str, Any],
+    current: Mapping[str, Any],
+    page_text: str | None,
+) -> dict[str, Any]:
+    prev_interval = _interval(previous)
+    cur_interval = _interval(current)
+    if prev_interval is None or cur_interval is None:
+        return _clone_row(previous)
+    start = prev_interval[0]
+    end = max(prev_interval[1], cur_interval[1])
+    merged = _clone_row(previous)
+    previous_offsets = previous.get("offsets")
+    merged["offsets"] = _fragment_offsets(
+        previous_offsets if isinstance(previous_offsets, Mapping) else {},
+        start,
+        end,
     )
-
-
-def _trimmed_fragment(
-    source_text: str,
-    *,
-    base_start: int,
-    base_end: int,
-    start: int,
-    end: int,
-) -> tuple[str, int, int] | None:
-    """Slice ``source_text`` for ``[start, end)`` and trim edge whitespace.
-
-    Offsets are adjusted for the trimmed characters so the stored text and
-    offsets stay aligned with the rendered sentence.
-    """
-    source = str(source_text or "")
-    raw = source[max(0, start - base_start) : max(start - base_start, end - base_start)]
-    if not raw:
-        return None
-    leading = len(raw) - len(raw.lstrip())
-    trailing = len(raw) - len(raw.rstrip())
-    trimmed = raw.strip()
-    if not trimmed:
-        return None
-    adjusted_start = start + leading
-    adjusted_end = end - trailing
-    if adjusted_end <= adjusted_start:
-        adjusted_end = min(base_end, adjusted_start + len(trimmed))
-    return trimmed, adjusted_start, adjusted_end
+    exact = _slice_page_text(page_text, start, end)
+    if exact is not None:
+        merged["text"] = exact
+    else:
+        merged["text"] = (
+            f"{previous.get('text') or ''}{current.get('text') or ''}"
+        )
+    return merged
 
 
 @dataclass
@@ -154,164 +247,307 @@ class HighlightResolution:
     applied: dict[str, Any]
 
 
-def resolve_highlight_state(
-    existing: Sequence[Mapping[str, Any]],
-    incoming: Mapping[str, Any],
-) -> HighlightResolution:
-    new_row = _clone_row(incoming)
-    if not new_row.get("id"):
-        new_row["id"] = str(uuid.uuid4())
-    incoming_id = str(new_row.get("id"))
-    new_interval = _interval(new_row)
-    new_text = _normalized_text(new_row.get("text"))
+def _coalesce_rows(
+    rows: list[dict[str, Any]],
+    page_text: str | None,
+    applied: dict[str, Any] | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    """Keep sorted intervals non-overlapping and merge adjacent equal colors."""
+    loose: list[dict[str, Any]] = []
+    groups: dict[tuple[int, str, int | None], list[dict[str, Any]]] = {}
+    for row in rows:
+        if _interval(row) is None:
+            loose.append(row)
+            continue
+        groups.setdefault(
+            (_page_key(row), *_scope(row)), []
+        ).append(row)
 
-    rows = [
+    applied_id = str(applied.get("id")) if applied is not None else None
+    final: list[dict[str, Any]] = []
+    for key in sorted(
+        groups,
+        key=lambda item: (item[0], item[1], item[2] if item[2] is not None else -1),
+    ):
+        group = sorted(
+            groups[key],
+            key=lambda row: (
+                _interval(row)[0] if _interval(row) else 0,
+                _interval(row)[1] if _interval(row) else 0,
+                str(row.get("created_at") or ""),
+                str(row.get("id") or ""),
+            ),
+        )
+        kept: list[dict[str, Any]] = []
+        for row in group:
+            current = _clone_row(row)
+            interval = _interval(current)
+            if interval is None:
+                continue
+            start, end = interval
+            if kept:
+                previous = kept[-1]
+                prev_interval = _interval(previous)
+                if prev_interval is not None:
+                    _, prev_end = prev_interval
+                    if start < prev_end:
+                        if end <= prev_end:
+                            if (
+                                applied_id
+                                and str(current.get("id")) == applied_id
+                            ):
+                                applied = previous
+                                applied_id = str(previous.get("id"))
+                            continue
+                        start = prev_end
+                        current = _fragment(
+                            current,
+                            row_id=str(current.get("id") or uuid.uuid4()),
+                            start=start,
+                            end=end,
+                            page_text=page_text,
+                            old_start=interval[0],
+                            old_end=interval[1],
+                        )
+                        if (
+                            applied_id
+                            and str(current.get("id")) == applied_id
+                        ):
+                            applied = current
+                    elif (
+                        start == prev_end
+                        and str(previous.get("color") or "")
+                        == str(current.get("color") or "")
+                    ):
+                        merged = _merge_rows(previous, current, page_text)
+                        kept[-1] = merged
+                        if applied_id and applied_id in {
+                            str(previous.get("id") or ""),
+                            str(current.get("id") or ""),
+                        }:
+                            applied = merged
+                            applied_id = str(merged.get("id") or "")
+                        continue
+            kept.append(current)
+            if (
+                applied_id
+                and str(current.get("id") or "") == applied_id
+            ):
+                applied = current
+        final.extend(kept)
+
+    final.extend(loose)
+    if applied is not None:
+        applied_id = str(applied.get("id") or "")
+        if applied_id:
+            match = next(
+                (
+                    row
+                    for row in final
+                    if str(row.get("id") or "") == applied_id
+                ),
+                None,
+            )
+            if match is not None:
+                applied = match
+    return final, applied
+
+
+def _apply_interval(
+    existing: Sequence[Mapping[str, Any]],
+    *,
+    page_number: int,
+    start: int,
+    end: int,
+    incoming: Mapping[str, Any] | None,
+    page_text: str | None,
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    normalized_page = (
+        normalize_page_text(page_text) if page_text is not None else None
+    )
+    new_row = _clone_row(incoming) if incoming is not None else None
+    incoming_scope = _scope(new_row) if new_row is not None else ("page", None)
+    if new_row is not None:
+        if not new_row.get("id"):
+            new_row["id"] = str(uuid.uuid4())
+        new_row["page_number"] = max(int(page_number), 1)
+        offsets = new_row.get("offsets")
+        offset_map = offsets if isinstance(offsets, Mapping) else {}
+        # Canonicalize the interval keys while keeping any extra metadata such
+        # as legacy sentence scoping or brand-new PDF rectangle geometry.
+        new_row["offsets"] = _fragment_offsets(
+            offset_map,
+            start,
+            end,
+            keep_rects=bool(offset_map.get("rects")),
+        )
+        exact_text = _slice_page_text(normalized_page, start, end)
+        if exact_text is not None:
+            new_row["text"] = exact_text
+
+    incoming_id = str(new_row.get("id") or "") if new_row is not None else ""
+    rows: list[dict[str, Any]] = [
         _clone_row(row)
         for row in existing
-        if isinstance(row, Mapping) and str(row.get("id") or "") != incoming_id
+        if isinstance(row, Mapping)
+        and not (new_row is not None and str(row.get("id") or "") == incoming_id)
     ]
 
     result: list[dict[str, Any]] = []
-    seen_ids: set[str] = set()
-    placed = False
-    applied: dict[str, Any] | None = None
-
-    def add_row(row: dict[str, Any]) -> None:
-        candidate = row
-        row_id = str(candidate.get("id") or "")
-        if not row_id:
-            candidate = {**row, "id": str(uuid.uuid4())}
-            row_id = str(candidate["id"])
-        if row_id in seen_ids:
-            return
-        seen_ids.add(row_id)
-        result.append(candidate)
-
-    def update_from_incoming(base: Mapping[str, Any]) -> dict[str, Any]:
-        updated = _clone_row(new_row)
-        updated["id"] = base.get("id") or new_row.get("id")
-        updated["document_id"] = base.get("document_id") or updated.get(
-            "document_id", ""
-        )
-        if base.get("created_at") is not None:
-            updated["created_at"] = base.get("created_at")
-        return updated
-
+    exact_base: dict[str, Any] | None = None
     for row in rows:
-        if not _same_page(row, new_row):
-            add_row(row)
+        same_page = _page_key(row) == max(int(page_number), 1)
+        old_interval = _interval(row)
+        if not same_page or old_interval is None or _scope(row) != incoming_scope:
+            result.append(row)
             continue
 
-        old_interval = _interval(row)
-        old_text = _normalized_text(row.get("text"))
-        emitted: list[dict[str, Any]] = []
-        replaced = False
+        old_start, old_end = old_interval
+        pieces: list[tuple[int, int]] = []
+        if old_start < start:
+            pieces.append((old_start, min(old_end, start)))
+        if old_end > end:
+            pieces.append((max(old_start, end), old_end))
+        pieces = [
+            (piece_start, piece_end)
+            for piece_start, piece_end in pieces
+            if piece_end > piece_start
+        ]
 
-        if old_interval is not None and new_interval is not None:
-            if _intervals_compatible(old_interval, new_interval):
-                old_start, old_end, old_sentence = old_interval
-                new_start, new_end, _ = new_interval
-                overlap_start = max(old_start, new_start)
-                overlap_end = min(old_end, new_end)
-                if overlap_start < overlap_end:
-                    if old_start == new_start and old_end == new_end:
-                        if not placed:
-                            updated = update_from_incoming(row)
-                            placed = True
-                            applied = updated
-                            emitted.append(updated)
-                        else:
-                            # A duplicate legacy row already replaced.
-                            replaced = True
-                            continue
-                    else:
-                        left = _trimmed_fragment(
-                            str(row.get("text") or ""),
-                            base_start=old_start,
-                            base_end=old_end,
-                            start=old_start,
-                            end=min(new_start, old_end),
-                        )
-                        right = _trimmed_fragment(
-                            str(row.get("text") or ""),
-                            base_start=old_start,
-                            base_end=old_end,
-                            start=max(new_end, old_start),
-                            end=old_end,
-                        )
-                        fragments = [fragment for fragment in (left, right) if fragment]
-                        for index, (frag_text, frag_start, frag_end) in enumerate(
-                            fragments
-                        ):
-                            emitted.append(
-                                _fragment(
-                                    row,
-                                    row_id=str(row.get("id"))
-                                    if index == 0
-                                    else str(uuid.uuid4()),
-                                    start=frag_start,
-                                    end=frag_end,
-                                    text=frag_text,
-                                    sentence=old_sentence,
-                                )
-                            )
-                    replaced = True
-        elif new_text and old_text:
-            if old_text == new_text:
-                if not placed:
-                    updated = update_from_incoming(row)
-                    placed = True
-                    applied = updated
-                    emitted.append(updated)
-                replaced = True
-            elif old_text in new_text and old_interval is None:
-                # The incoming highlight fully covers the older text highlight.
-                replaced = True
-            elif new_text in old_text and new_interval is None:
-                replaced = True
-                if not _has_rects(row):
-                    index = old_text.find(new_text)
-                    fragments_text: list[tuple[str, bool]] = []
-                    if index > 0:
-                        prefix = old_text[:index].strip()
-                        if prefix:
-                            fragments_text.append((prefix, True))
-                    tail = old_text[index + len(new_text) :].strip()
-                    if tail:
-                        fragments_text.append((tail, False))
-                    for text_value, keep_id in fragments_text:
-                        fragment = _clone_row(row)
-                        if not keep_id:
-                            fragment["id"] = str(uuid.uuid4())
-                        fragment["text"] = text_value
-                        emitted.append(fragment)
+        if len(pieces) == 1 and pieces[0] == old_interval:
+            # No overlap: leave the untouched row exactly as it was.
+            result.append(row)
+            continue
 
-        if replaced:
-            for fragment in emitted:
-                add_row(fragment)
+        if (
+            new_row is not None
+            and old_start == start
+            and old_end == end
+            and exact_base is None
+        ):
+            exact_base = row
+
+        # The overlapped row is removed; surviving left/right fragments replace
+        # it, trimmed so split boundaries never swallow adjacent whitespace.
+        for index, (piece_start, piece_end) in enumerate(pieces):
+            bounds = _trimmed_bounds(
+                normalized_page,
+                start=piece_start,
+                end=piece_end,
+                fallback_text=str(row.get("text") or ""),
+                old_start=old_start,
+                old_end=old_end,
+            )
+            if bounds is None:
+                continue
+            trimmed_start, trimmed_end = bounds
+            if (trimmed_start, trimmed_end) == old_interval:
+                result.append(row)
+                continue
+            fragment_id = (
+                str(row.get("id") or uuid.uuid4())
+                if index == 0
+                else str(uuid.uuid4())
+            )
+            result.append(
+                _fragment(
+                    row,
+                    row_id=fragment_id,
+                    start=trimmed_start,
+                    end=trimmed_end,
+                    page_text=normalized_page,
+                    old_start=old_start,
+                    old_end=old_end,
+                )
+            )
+
+    applied: dict[str, Any] | None = None
+    if new_row is not None:
+        if exact_base is not None:
+            applied = _clone_row(new_row)
+            applied["id"] = exact_base.get("id") or new_row.get("id")
+            applied["document_id"] = exact_base.get(
+                "document_id"
+            ) or new_row.get("document_id", "")
+            if exact_base.get("created_at") is not None:
+                applied["created_at"] = exact_base.get("created_at")
         else:
-            add_row(row)
+            applied = new_row
+        result.append(applied)
 
-    if not placed:
-        if not any(str(row.get("id")) == incoming_id for row in result):
-            result.append(new_row)
-        applied = next(
-            (row for row in result if str(row.get("id")) == incoming_id),
-            new_row,
-        )
+    result, applied = _coalesce_rows(result, normalized_page, applied)
+    return result, applied
 
-    if applied is None:
-        applied = next(
-            (row for row in result if str(row.get("id")) == incoming_id),
-            new_row,
-        )
 
-    return HighlightResolution(rows=result, applied=dict(applied))
+def resolve_highlight_state(
+    existing: Sequence[Mapping[str, Any]],
+    incoming: Mapping[str, Any],
+    page_text: str | None = None,
+) -> HighlightResolution:
+    """Apply ``incoming`` over ``existing`` and return all resolved rows.
+
+    When ``page_text`` is supplied, every affected fragment's ``text`` is the
+    exact slice of the normalized page text at its offsets.
+    """
+    incoming_row = _clone_row(incoming)
+    if not incoming_row.get("id"):
+        incoming_row["id"] = str(uuid.uuid4())
+    interval = _interval(incoming_row)
+    if interval is None:
+        # Legacy rows without an interval are still accepted; the new row is
+        # appended without guessing an interval.
+        rows = [
+            _clone_row(row)
+            for row in existing
+            if isinstance(row, Mapping)
+            and str(row.get("id") or "") != str(incoming_row.get("id") or "")
+        ]
+        rows.append(incoming_row)
+        return HighlightResolution(rows=rows, applied=dict(incoming_row))
+
+    start, end = interval
+    try:
+        page_number = max(int(incoming_row.get("page_number") or 1), 1)
+    except (TypeError, ValueError):
+        page_number = 1
+    rows, applied = _apply_interval(
+        existing,
+        page_number=page_number,
+        start=start,
+        end=end,
+        incoming=incoming_row,
+        page_text=page_text,
+    )
+    return HighlightResolution(
+        rows=rows,
+        applied=dict(applied) if applied is not None else dict(incoming_row),
+    )
 
 
 def resolve_highlight_intervals(
     existing: Sequence[Mapping[str, Any]],
     incoming: Mapping[str, Any],
+    page_text: str | None = None,
 ) -> list[dict[str, Any]]:
     """Return highlight rows after applying ``incoming`` over ``existing``."""
-    return resolve_highlight_state(existing, incoming).rows
+    return resolve_highlight_state(existing, incoming, page_text).rows
+
+
+def erase_highlight_intervals(
+    existing: Sequence[Mapping[str, Any]],
+    *,
+    page_number: int,
+    start: int,
+    end: int,
+    page_text: str | None = None,
+) -> list[dict[str, Any]]:
+    """Subtract ``[start, end)`` from a page's highlights without adding color."""
+    rows, _ = _apply_interval(
+        existing,
+        page_number=max(int(page_number), 1),
+        start=max(int(start), 0),
+        end=max(int(end), 0),
+        incoming=None,
+        page_text=page_text,
+    )
+    return rows

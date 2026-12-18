@@ -31,8 +31,10 @@ import type {
 } from "./types";
 import {
   createLocalAnnotationId,
+  eraseHighlightIntervals,
   isHighlightColor,
   isLocalAnnotationId,
+  normalizePageText,
   readLocalBookmarks,
   readLocalHighlights,
   resolveHighlightIntervals,
@@ -605,6 +607,7 @@ function warnAnnotationFallback(action: string, cause: unknown): void {
 function mergeServerWithPendingHighlights(
   documentId: string,
   serverRows: Highlight[],
+  pageTextFor?: (pageNumber: number) => string | null | undefined,
 ): Highlight[] {
   const pendingLocal = readLocalHighlights(documentId).filter((row) =>
     isLocalAnnotationId(row.id),
@@ -612,12 +615,23 @@ function mergeServerWithPendingHighlights(
   let merged = [...serverRows];
   for (const row of pendingLocal) {
     if (merged.some((item) => item.id === row.id)) continue;
+    const pageText = pageTextFor?.(Number(row.page_number)) ?? null;
     // Offline highlights may overlap rows saved on the server; resolve them
     // through the interval splitter so the list never duplicates a phrase.
-    merged = resolveHighlightIntervals(merged, row).highlights;
+    merged = resolveHighlightIntervals(merged, row, pageText).highlights;
   }
   writeLocalHighlights(documentId, merged);
   return merged;
+}
+
+function pageTextLookup(pages?: PageText[]) {
+  if (!Array.isArray(pages) || pages.length === 0) return undefined;
+  return (pageNumber: number): string | null => {
+    const entry = pages.find(
+      (page) => page && Number(page.page) === Number(pageNumber),
+    );
+    return entry ? normalizePageText(entry.text) : null;
+  };
 }
 
 function mergeServerWithPendingBookmarks(
@@ -636,7 +650,10 @@ function mergeServerWithPendingBookmarks(
   return merged;
 }
 
-export async function listHighlights(id: string): Promise<Highlight[]> {
+export async function listHighlights(
+  id: string,
+  pages?: PageText[],
+): Promise<Highlight[]> {
   const documentId = requireDocumentId(id);
   try {
     const rows = await request<unknown[]>(
@@ -647,7 +664,11 @@ export async function listHighlights(id: string): Promise<Highlight[]> {
           .map(normalizeHighlight)
           .filter((row): row is Highlight => row !== null)
       : [];
-    return mergeServerWithPendingHighlights(documentId, normalized);
+    return mergeServerWithPendingHighlights(
+      documentId,
+      normalized,
+      pageTextLookup(pages),
+    );
   } catch (cause) {
     warnAnnotationFallback("Highlights", cause);
     return readLocalHighlights(documentId);
@@ -662,6 +683,7 @@ export async function createHighlight(
     color: HighlightColor;
     offsets?: Record<string, unknown>;
   },
+  pageText?: string | null,
 ): Promise<Highlight> {
   const documentId = requireDocumentId(id);
   try {
@@ -674,6 +696,7 @@ export async function createHighlight(
     const resolved = resolveHighlightIntervals(
       readLocalHighlights(documentId),
       normalized,
+      pageText,
     );
     writeLocalHighlights(documentId, resolved.highlights);
     return resolved.applied;
@@ -691,9 +714,56 @@ export async function createHighlight(
     const resolved = resolveHighlightIntervals(
       readLocalHighlights(documentId),
       local,
+      pageText,
     );
     writeLocalHighlights(documentId, resolved.highlights);
     return resolved.applied;
+  }
+}
+
+export async function eraseHighlight(
+  id: string,
+  payload: {
+    page_number: number;
+    start_offset: number;
+    end_offset: number;
+  },
+  pageText?: string | null,
+): Promise<Highlight[]> {
+  const documentId = requireDocumentId(id);
+  const eraseLocal = (): Highlight[] => {
+    const rows = eraseHighlightIntervals(readLocalHighlights(documentId), {
+      pageNumber: payload.page_number,
+      start: payload.start_offset,
+      end: payload.end_offset,
+      pageText,
+    });
+    writeLocalHighlights(documentId, rows);
+    return rows;
+  };
+  try {
+    const response = await request<unknown[]>(
+      `/api/documents/${encodeURIComponent(documentId)}/highlights/erase`,
+      jsonInit(payload, "POST"),
+    );
+    const normalized = Array.isArray(response)
+      ? response
+          .map(normalizeHighlight)
+          .filter((row): row is Highlight => row !== null)
+      : [];
+    return mergeServerWithPendingHighlights(
+      documentId,
+      normalized,
+      pageText != null
+        ? (pageNumber) =>
+            Number(pageNumber) === Number(payload.page_number)
+              ? pageText
+              : null
+        : undefined,
+    );
+  } catch (cause) {
+    warnAnnotationFallback("Clearing a highlight", cause);
+    return eraseLocal();
   }
 }
 
