@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
 
 import { AddContentModal } from "@/components/add-content-modal";
 import { AppearanceSettingsPanel } from "@/components/appearance-settings";
@@ -315,7 +315,9 @@ export default function LibraryPage() {
     [refresh],
   );
 
-  const recent = recentDocuments(documents);
+  // Memoized: recentDocuments filters + sorts + allocates Dates per compare,
+  // so it must not re-run on unrelated LibraryPage renders (tab, notice, …).
+  const recent = useMemo(() => recentDocuments(documents), [documents]);
   const featured = recent[0] ?? null;
   const featuredProgress = featured
     ? (progressById[featured.id || featured.document_id || ""] ?? null)
@@ -347,13 +349,16 @@ export default function LibraryPage() {
         )
       : 0;
 
-  const visibleDocuments =
-    modeFilter === "all"
-      ? documents
-      : documents.filter(
-          (document) =>
-            modes[document.id || document.document_id || ""] === modeFilter,
-        );
+  const visibleDocuments = useMemo(
+    () =>
+      modeFilter === "all"
+        ? documents
+        : documents.filter(
+            (document) =>
+              modes[document.id || document.document_id || ""] === modeFilter,
+          ),
+    [documents, modeFilter, modes],
+  );
 
   const hasUsage =
     Boolean(usageDashboard?.highlight_of_week) ||

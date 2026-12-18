@@ -613,9 +613,10 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   overflow-x: auto;
   border: 1px solid rgb(var(--shaberu-line-rgb));
   border-radius: 9999px;
-  background: rgb(var(--shaberu-bg-rgb) / 0.86);
+  /* Crisp translucent solid instead of a backdrop-filter: the pill floats over
+     a scrolling grid, and blurring it re-rasterized every scroll frame. */
+  background: rgb(var(--shaberu-bg-rgb) / 0.96);
   padding: 0.3rem;
-  backdrop-filter: blur(14px);
   scrollbar-width: none;
 }
 
@@ -631,7 +632,7 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   background: rgb(var(--shaberu-accent-rgb) / 0.16);
   box-shadow: inset 0 0 0 1px rgb(var(--shaberu-accent-rgb) / 0.45);
   transition: transform 300ms cubic-bezier(0.22, 1, 0.36, 1), width 300ms cubic-bezier(0.22, 1, 0.36, 1), opacity 180ms ease;
-  will-change: transform, width;
+  will-change: transform;
 }
 
 .library-tab {
@@ -693,7 +694,9 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   width: clamp(7rem, 23vw, 9.5rem);
   height: clamp(9.25rem, 30vw, 12.5rem);
   transform-origin: 50% 60%;
-  will-change: transform, opacity, filter;
+  /* No `filter` here: the drag blur was removed in favour of crisp scale /
+     opacity, so promoting a blurred layer per card is gone. */
+  will-change: transform, opacity;
   cursor: pointer;
 }
 
@@ -708,11 +711,10 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   inset-inline: 0.4rem;
   bottom: 0.4rem;
   border-radius: 0.6rem;
-  background: rgb(0 0 0 / 0.68);
+  background: rgb(0 0 0 / 0.82);
   padding: 0.35rem 0.5rem;
   color: white;
   font-size: 0.62rem;
-  backdrop-filter: blur(8px);
 }
 
 .depth-carousel-dots {
@@ -775,14 +777,13 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   top: 0.6rem;
   border-radius: 9999px;
   border: 1px solid rgb(var(--shaberu-line-rgb));
-  background: rgb(0 0 0 / 0.72);
+  background: rgb(0 0 0 / 0.85);
   padding: 0.2rem 0.5rem;
   color: rgb(var(--shaberu-accent-rgb));
   font-size: 0.58rem;
   font-weight: 700;
   letter-spacing: 0.12em;
   text-transform: uppercase;
-  backdrop-filter: blur(8px);
 }
 
 .document-card-meta {
@@ -888,12 +889,11 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   height: 1.6rem;
   width: 1.6rem;
   border-radius: 0.5rem;
-  background: rgb(0 0 0 / 0.55);
-  backdrop-filter: blur(6px);
+  background: rgb(0 0 0 / 0.8);
 }
 
 html[data-theme="warm"] .document-tile-actions .document-card-action {
-  background: rgb(255 255 255 / 0.72);
+  background: rgb(255 255 255 / 0.88);
 }
 
 .document-tile-mode {
@@ -907,11 +907,10 @@ html[data-theme="warm"] .document-tile-actions .document-card-action {
   justify-content: center;
   border-radius: 9999px;
   border: 1px solid rgb(var(--shaberu-secondary-rgb) / 0.6);
-  background: rgb(0 0 0 / 0.6);
+  background: rgb(0 0 0 / 0.82);
   color: rgb(var(--shaberu-secondary-rgb));
   font-size: 0.55rem;
   font-weight: 700;
-  backdrop-filter: blur(6px);
 }
 
 .document-tile-label {
@@ -1087,7 +1086,8 @@ html[data-theme="warm"] .document-tile-actions .document-card-action {
   display: flex;
   flex-direction: column;
   transition: transform 320ms cubic-bezier(0.22, 1, 0.36, 1);
-  will-change: transform;
+  /* No blanket will-change: every digit reel used to get its own permanent
+     compositor layer. The browser promotes during the short roll instead. */
 }
 
 .odometer-digit {
@@ -1110,7 +1110,8 @@ html[data-theme="warm"] .document-tile-actions .document-card-action {
   border-radius: 1rem;
   border: 1px solid rgb(var(--shaberu-line-rgb));
   background: rgb(var(--shaberu-ink-rgb) / 0.025);
-  will-change: transform;
+  /* Blanket will-change removed — one permanent layer per queue row added up
+     fast; drag reordering is rAF-throttled so it stays smooth regardless. */
 }
 
 .queue-row.is-active {
@@ -1213,154 +1214,10 @@ html[data-theme="warm"] .document-tile-actions .document-card-action {
   text-align: center;
 }
 
-.voice-fan {
-  position: fixed;
-  left: max(0.75rem, env(safe-area-inset-left, 0px));
-  bottom: calc(1rem + env(safe-area-inset-bottom, 0px));
-  z-index: 45;
-}
-
-.voice-fan.is-reader {
-  bottom: calc(10.5rem + env(safe-area-inset-bottom, 0px));
-}
-
-.voice-fan-trigger {
-  display: block;
-  height: 3.25rem;
-  width: 3.25rem;
-  overflow: hidden;
-  border-radius: 9999px;
-  border: 1px solid rgb(var(--shaberu-line-rgb));
-  background: rgb(var(--shaberu-bg-rgb) / 0.9);
-  box-shadow: 0 14px 34px rgb(0 0 0 / 0.35);
-  transition: transform 200ms cubic-bezier(0.22, 1, 0.36, 1), border-color 180ms ease;
-}
-
-.voice-fan.is-open .voice-fan-trigger,
-.voice-fan-trigger:hover {
-  border-color: rgb(var(--shaberu-accent-rgb) / 0.75);
-  transform: scale(1.04);
-}
-
 .voice-avatar {
   display: block;
   height: 100%;
   width: 100%;
-}
-
-.voice-fan-panel {
-  position: absolute;
-  left: 0;
-  bottom: calc(100% + 0.75rem);
-  width: min(21rem, calc(100vw - 1.5rem));
-  max-height: min(24rem, calc(100vh - 8rem));
-  overflow-y: auto;
-  border: 1px solid rgb(var(--shaberu-line-rgb));
-  border-radius: 1.25rem;
-  background: rgb(var(--shaberu-bg-rgb) / 0.96);
-  padding: 0.75rem;
-  box-shadow: 0 24px 60px rgb(0 0 0 / 0.45);
-  backdrop-filter: blur(16px);
-  animation: voice-fan-enter 260ms cubic-bezier(0.22, 1, 0.36, 1) both;
-}
-
-@keyframes voice-fan-enter {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 12px, 0) scale(0.96);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-
-.voice-fan-item {
-  position: relative;
-  display: inline-flex;
-  width: 4.25rem;
-  height: 5.5rem;
-  flex-direction: column;
-  align-items: center;
-  gap: 0.25rem;
-  margin: 0.25rem;
-  border-radius: 9999px;
-  animation: voice-fan-item-enter 320ms cubic-bezier(0.22, 1, 0.36, 1) both;
-  animation-delay: var(--fan-delay, 0ms);
-}
-
-@keyframes voice-fan-item-enter {
-  from {
-    opacity: 0;
-    transform: translate3d(0, 18px, 0) scale(0.7);
-  }
-  to {
-    opacity: 1;
-    transform: translate3d(0, 0, 0) scale(1);
-  }
-}
-
-.voice-fan-avatar {
-  height: 3.25rem;
-  width: 3.25rem;
-  border-radius: 9999px;
-  box-shadow: 0 8px 18px rgb(0 0 0 / 0.3);
-}
-
-.voice-fan-item.is-active .voice-fan-avatar {
-  box-shadow: 0 0 0 2px rgb(var(--shaberu-accent-rgb)), 0 0 0 5px rgb(var(--shaberu-accent-rgb) / 0.22);
-}
-
-.voice-fan-badge {
-  max-width: 5.5rem;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  border-radius: 9999px;
-  background: rgb(0 0 0 / 0.72);
-  padding: 0.15rem 0.4rem;
-  color: white;
-  font-size: 0.55rem;
-  font-weight: 600;
-}
-
-@media (min-width: 768px) {
-  .voice-fan-panel {
-    width: 25rem;
-  }
-
-  .voice-fan-item {
-    position: absolute;
-    left: 2.625rem;
-    top: 2.625rem;
-    margin: 0;
-    transform: translate3d(var(--fan-x, 0px), var(--fan-y, 0px), 0);
-  }
-
-  .voice-fan-item:hover {
-    transform: translate3d(var(--fan-x, 0px), calc(var(--fan-y, 0px) - 4px), 0) scale(1.06);
-  }
-
-  .voice-fan-panel {
-    min-height: 21rem;
-  }
-}
-
-@media (max-width: 640px) {
-  .voice-fan {
-    bottom: calc(6.25rem + env(safe-area-inset-bottom, 0px));
-  }
-
-  .voice-fan-panel {
-    display: grid;
-    grid-template-columns: repeat(4, minmax(0, 1fr));
-    gap: 0.25rem;
-  }
-
-  .voice-fan-item {
-    width: 100%;
-    margin: 0;
-  }
 }
 
 :root {
@@ -1401,8 +1258,6 @@ html[data-theme="warm"] .document-tile-actions .document-card-action {
 
 @media (prefers-reduced-motion: reduce) {
   .tab-panel,
-  .voice-fan-panel,
-  .voice-fan-item,
   ::view-transition-new(root),
   .theme-radial-wipe-fallback {
     animation: none !important;

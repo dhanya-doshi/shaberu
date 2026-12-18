@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { DocumentCover } from "@/components/document-cover";
 import { HoldToConfirmButton } from "@/components/hold-to-confirm-button";
@@ -57,7 +57,7 @@ interface DocumentCardProps {
  * glyph (text sources), a one-to-two-line label, and hover/card actions.
  * Deliberately small so the grid stays a calm shelf instead of a wall of cards.
  */
-export function DocumentCard({
+function DocumentCardBase({
   document,
   mode = null,
   onRename,
@@ -324,3 +324,11 @@ export function DocumentCard({
     </article>
   );
 }
+
+/**
+ * Memoized so an unrelated LibraryPage re-render (tab switch, notice, usage
+ * dashboard, progress bookkeeping) does not re-render every tile. The
+ * `document` object identity and the callback props are stable between data
+ * refreshes, so tiles skip re-rendering while the library is idle.
+ */
+export const DocumentCard = memo(DocumentCardBase);

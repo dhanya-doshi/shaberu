@@ -420,6 +420,93 @@ export function deviceSpeechForPlayback(
 }
 
 /**
+ * Adaptive engine selection.
+ *
+ * On slower phones/CPUs the in-browser Kokoro model can synthesize more
+ * slowly than real time, which would stall gapless playback. A one-phrase
+ * warm-up measures the compute speed; when Kokoro cannot beat the
+ * ~1.5x-real-time bar, playback permanently prefers the instant native Web
+ * Speech engine (and the worker is terminated to free memory) so listening
+ * never stalls.
+ */
+export const ADAPTIVE_SPEED_THRESHOLD = 1.5;
+
+let preferDeviceEngine = false;
+let warmupAttempted = false;
+
+export function getPreferDeviceEngine(): boolean {
+  return preferDeviceEngine;
+}
+
+export function setPreferDeviceEngine(value: boolean): void {
+  preferDeviceEngine = value;
+}
+
+/**
+ * True when synthesizing one phrase took longer than `threshold` times the
+ * phrase's own real-time duration — i.e. the model cannot keep up with
+ * playback on this device, so Web Speech is the safer narrator.
+ */
+export function shouldPreferDeviceEngine(
+  synthesisMs: number,
+  phraseDurationMs: number,
+  threshold: number = ADAPTIVE_SPEED_THRESHOLD,
+): boolean {
+  if (!Number.isFinite(phraseDurationMs) || phraseDurationMs <= 0) return false;
+  if (!Number.isFinite(synthesisMs) || synthesisMs <= 0) return false;
+  return synthesisMs > phraseDurationMs * threshold;
+}
+
+/** Stop the worker and reset engine state (used when preferring Web Speech). */
+export function terminateLocalTts(): void {
+  if (worker) {
+    try {
+      worker.terminate();
+    } catch {
+      // Ignore teardown races.
+    }
+    worker = null;
+  }
+  if (readyTimer !== null) {
+    clearTimeout(readyTimer);
+    readyTimer = null;
+  }
+  rejectAllPending(new LocalTtsError("worker-error", "Speech worker terminated."));
+  readyPromise = null;
+  readyResolve = null;
+  setStatus({ state: "idle", device: null, progress: null, error: null });
+}
+
+const WARMUP_PHRASE = "This is a short warm-up phrase.";
+
+/**
+ * Warm the singleton Kokoro worker as soon as a document opens (not only after
+ * pressing Play), then time one phrase to decide whether this device is fast
+ * enough for neural speech. When it is not, the device engine is preferred and
+ * the worker is released. Runs at most once per session.
+ */
+export async function runAdaptiveWarmup(
+  phrase: string = WARMUP_PHRASE,
+): Promise<void> {
+  if (preferDeviceEngine || warmupAttempted) return;
+  warmupAttempted = true;
+  const loaded = await ensureLocalTts();
+  if (loaded.state !== "ready") return; // No Kokoro; per-sentence device fallback covers it.
+  const phraseDurationMs = estimateSentenceDurationMs(phrase);
+  const startedAt = Date.now();
+  try {
+    await requestSynthesis(phrase, DEFAULT_SHABERU_VOICE_ID);
+  } catch {
+    return; // Warm-up synthesis failed; leave the call to per-sentence fallback.
+  }
+  const synthesisMs = Date.now() - startedAt;
+  if (shouldPreferDeviceEngine(synthesisMs, phraseDurationMs)) {
+    setPreferDeviceEngine(true);
+    terminateLocalTts();
+  }
+}
+
+/**
  * Synthesize one sentence with the best available engine.
  *
  * Falls back to the instant Web Speech engine while Kokoro downloads and for
@@ -433,6 +520,11 @@ export async function synthesizeForPlayback(
   const preset = findVoice(voiceId) ?? findVoice(DEFAULT_SHABERU_VOICE_ID);
   if (!preset) {
     throw new LocalTtsError("unknown-voice", `Unknown voice "${voiceId}".`);
+  }
+  if (getPreferDeviceEngine()) {
+    // Adaptive fallback: warm-up proved Kokoro synthesizes too slowly to keep
+    // up on this device, so the instant Web Speech engine narrates instead.
+    return deviceSpeech(text, preset, speed);
   }
   if (resolveSentenceEngine(preset) !== "kokoro") {
     return deviceSpeech(text, preset, speed);

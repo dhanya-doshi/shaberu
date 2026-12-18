@@ -62,10 +62,19 @@ export function QueuePanel({ className = "" }: QueuePanelProps) {
     pointerId: number;
   } | null>(null);
   const undoTimerRef = useRef<number | null>(null);
+  // Row centers captured once at drag start (stable during a drag), plus an
+  // rAF gate so pointermove bursts coalesce into one state update per frame
+  // instead of forcing layout on every row per event.
+  const centersRef = useRef<number[]>([]);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragRef = useRef<{ delta: number; dropIndex: number | null } | null>(
+    null,
+  );
 
   useEffect(
     () => () => {
       if (undoTimerRef.current !== null) window.clearTimeout(undoTimerRef.current);
+      if (dragRafRef.current !== null) window.cancelAnimationFrame(dragRafRef.current);
     },
     [],
   );
@@ -103,6 +112,7 @@ export function QueuePanel({ className = "" }: QueuePanelProps) {
     setDragIndex(index);
     setDropIndex(index);
     setDragDelta(0);
+    centersRef.current = centers();
     dragRef.current = {
       id: entry.id,
       index,
@@ -116,14 +126,33 @@ export function QueuePanel({ className = "" }: QueuePanelProps) {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
     const delta = event.clientY - drag.startY;
-    setDragDelta(delta);
-    setDropIndex(computeDropIndex(centers(), event.clientY));
+    // Reuse the centers captured at drag start (rows don't reflow while the
+    // dragged row is transform-shifted), and coalesce into one frame.
+    const dropIndexNext = computeDropIndex(centersRef.current, event.clientY);
+    pendingDragRef.current = { delta, dropIndex: dropIndexNext };
+    if (dragRafRef.current === null) {
+      dragRafRef.current = window.requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        const pending = pendingDragRef.current;
+        if (pending) {
+          setDragDelta(pending.delta);
+          setDropIndex(pending.dropIndex);
+          pendingDragRef.current = null;
+        }
+      });
+    }
   };
 
   const onDragEnd = (event: React.PointerEvent) => {
     const drag = dragRef.current;
     if (!drag || drag.pointerId !== event.pointerId) return;
-    const target = dropIndex ?? drag.index;
+    if (dragRafRef.current !== null) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    pendingDragRef.current = null;
+    const finalDrop = computeDropIndex(centersRef.current, event.clientY);
+    const target = finalDrop ?? dropIndex ?? drag.index;
     dragRef.current = null;
     setDragId(null);
     setDragIndex(null);
