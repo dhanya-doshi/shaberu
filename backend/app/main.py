@@ -19,6 +19,18 @@ logger = logging.getLogger(__name__)
 settings = get_settings()
 STARTED_AT = time.monotonic()
 
+# Anchored origin patterns for the CORS middleware:
+# - any Vercel-hosted frontend (production + preview deployments);
+# - local dev servers on any loopback host/port, so `npm run dev` works
+#   against the deployed API without touching ALLOWED_ORIGINS. Loopback
+#   origins can only be scripts running on the developer's own machine.
+# Anchoring matters: an unanchored pattern would also match lookalike
+# origins such as ``https://shaberu.vercel.app.evil.com``.
+ALLOWED_ORIGIN_REGEX = (
+    r"^https://[a-z0-9.-]+\.vercel\.app$"
+    r"|^http://(localhost|127\.0\.0\.1|\[::1\])(:\d+)?$"
+)
+
 MemoryDep = Annotated[MemoryService, Depends(get_memory_service)]
 
 app = FastAPI(
@@ -30,7 +42,7 @@ app = FastAPI(
 app.add_middleware(
     CORSMiddleware,
     allow_origins=list(settings.allowed_origins),
-    allow_origin_regex=r"https://.*\.vercel\.app",
+    allow_origin_regex=ALLOWED_ORIGIN_REGEX,
     allow_credentials=settings.allow_credentials,
     # "*" includes DELETE (document removal) and the OPTIONS preflight browsers
     # send before it, so cross-origin library mutations are never blocked.
