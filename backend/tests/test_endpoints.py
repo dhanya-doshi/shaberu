@@ -412,3 +412,42 @@ def test_upload_preflight_rejects_unknown_origin() -> None:
 
     assert response.status_code == 400
     assert "access-control-allow-origin" not in response.headers
+
+
+@pytest.mark.parametrize(
+    "origin",
+    [
+        "http://localhost:3000",
+        "http://localhost",
+        "http://127.0.0.1:5173",
+        "http://[::1]:3000",
+    ],
+)
+def test_upload_preflight_allows_local_dev_origins(origin: str) -> None:
+    """`npm run dev` against the deployed API must not hit a CORS wall."""
+    response = client.options(
+        "/api/documents/upload",
+        headers={
+            "Origin": origin,
+            "Access-Control-Request-Method": "POST",
+            "Access-Control-Request-Headers": "x-guest-id,content-type",
+        },
+    )
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == origin
+    assert "x-guest-id" in response.headers["access-control-allow-headers"].lower()
+
+
+def test_upload_preflight_rejects_vercel_lookalike_origin() -> None:
+    """The regex is anchored: suffix lookalikes must not slip through."""
+    response = client.options(
+        "/api/documents/upload",
+        headers={
+            "Origin": "https://shaberu.vercel.app.evil.com",
+            "Access-Control-Request-Method": "POST",
+        },
+    )
+
+    assert response.status_code == 400
+    assert "access-control-allow-origin" not in response.headers
