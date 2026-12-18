@@ -17,8 +17,9 @@ interface DepthCarouselProps {
  * Recently Viewed 3D depth carousel.
  *
  * Cards are positioned with transforms only. The centre card is crisp;
- * neighbours progressively scale, blur and fade. Touch/pointer drag, wheel and
- * arrow keys snap back with a CSS spring-like transition.
+ * neighbours progressively scale and fade (no live blur filters). Touch/
+ * pointer drag is rAF-throttled; wheel and arrow keys snap back with a CSS
+ * spring-like transition.
  */
 export function DepthCarousel({ documents }: DepthCarouselProps) {
   const router = useRouter();
@@ -28,11 +29,23 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
   const trackRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{ startX: number; pointerId: number } | null>(null);
   const movedRef = useRef(false);
+  const dragRafRef = useRef<number | null>(null);
+  const pendingDragRef = useRef<number | null>(null);
   const items = documents.slice(0, VISIBLE_FLANK * 2 + 1);
 
   useEffect(() => {
     setActive((current) => Math.min(Math.max(current, 0), Math.max(items.length - 1, 0)));
   }, [items.length]);
+
+  // Cancel any in-flight drag frame on unmount.
+  useEffect(() => {
+    return () => {
+      if (dragRafRef.current !== null) {
+        window.cancelAnimationFrame(dragRafRef.current);
+        dragRafRef.current = null;
+      }
+    };
+  }, []);
 
   const glide = useCallback((next: number) => {
     setSettling(true);
@@ -54,7 +67,18 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
     if (!dragState || dragState.pointerId !== event.pointerId) return;
     const delta = event.clientX - dragState.startX;
     if (Math.abs(delta) > 6) movedRef.current = true;
-    setDrag(delta);
+    // Coalesce pointermove bursts (which can fire far faster than the display
+    // refresh) into a single state update per animation frame.
+    pendingDragRef.current = delta;
+    if (dragRafRef.current === null) {
+      dragRafRef.current = window.requestAnimationFrame(() => {
+        dragRafRef.current = null;
+        if (pendingDragRef.current !== null) {
+          setDrag(pendingDragRef.current);
+          pendingDragRef.current = null;
+        }
+      });
+    }
   };
 
   const onPointerUp = (event: React.PointerEvent<HTMLDivElement>) => {
@@ -62,6 +86,11 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
     if (!dragState || dragState.pointerId !== event.pointerId) return;
     const delta = event.clientX - dragState.startX;
     dragRef.current = null;
+    if (dragRafRef.current !== null) {
+      window.cancelAnimationFrame(dragRafRef.current);
+      dragRafRef.current = null;
+    }
+    pendingDragRef.current = null;
     const width = trackRef.current?.clientWidth ?? 320;
     const step = Math.min(Math.max(width * 0.3, 88), 168);
     const projected = active - Math.round(delta / step);
@@ -114,7 +143,9 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
           const visible = distance <= VISIBLE_FLANK + 0.5;
           const centered = Math.abs(offset) < 0.5;
           const scale = centered ? 1 : Math.max(0.72, 0.84 - (distance - 1) * 0.035);
-          const blur = centered ? 0 : Math.min(2.5 + (distance - 1) * 0.85, 5);
+          // Depth is conveyed with crisp scale + opacity (and a subtle dark
+          // tint), never a live `filter: blur()` — blurring 11 cards every
+          // drag frame was the single biggest interaction cost.
           const opacity = centered ? 1 : Math.max(0.28, 0.82 - distance * 0.12);
           const translateX = offset * 98;
           const translateZ = -Math.min(distance, 5) * 30;
@@ -129,12 +160,11 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
               className={`depth-carousel-card ${isActive ? "is-active" : ""}`}
               style={{
                 transform: `translate3d(calc(-50% + ${translateX}px), 0, ${translateZ}px) rotateY(${rotateY}deg) scale(${scale})`,
-                filter: blur > 0 ? `blur(${blur}px)` : undefined,
                 opacity: visible ? opacity : 0,
                 zIndex: 20 - Math.round(distance),
                 pointerEvents: visible ? "auto" : "none",
                 transition: settling
-                  ? "transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease, filter 320ms ease"
+                  ? "transform 420ms cubic-bezier(0.22, 1, 0.36, 1), opacity 320ms ease"
                   : undefined,
               }}
               onClick={() => {

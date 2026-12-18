@@ -38,6 +38,7 @@ import { SpeedPopover } from "@/components/speed-control";
 import { StudyDrawer, type StudyTab } from "@/components/study-drawer";
 import { TimelineTree } from "@/components/timeline-tree";
 import { TocDrawer } from "@/components/toc-drawer";
+import { VoicePicker } from "@/components/voice-picker";
 import { VoiceStudioModal } from "@/components/voice-studio-modal";
 import {
   API_URL,
@@ -53,6 +54,7 @@ import {
   recordUsageSession,
 } from "@/lib/api";
 import {
+  runAdaptiveWarmup,
   synthesizeChapter,
 } from "@/lib/local-tts";
 import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
@@ -1503,8 +1505,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
     : null;
   const toc = useMemo(() => book.toc ?? [], [book.toc]);
   const voiceId = player.voiceId;
-  const activeVoiceName =
-    SHABERU_VOICE_CATALOG.find((voice) => voice.id === voiceId)?.name ?? "Voice";
 
   // --- OpenFolio timeline studio derived values --------------------------
   const timelinePages = useMemo(
@@ -1599,6 +1599,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
     if (savedAutoScroll !== null) setAutoScroll(savedAutoScroll !== "false");
   }, [refreshOffline]);
+
+  // Warm the singleton Kokoro worker the moment a document opens (not only
+  // after pressing Play), and time one phrase to decide whether this device is
+  // fast enough for neural speech or should prefer instant Web Speech.
+  useEffect(() => {
+    void runAdaptiveWarmup();
+  }, []);
 
   useEffect(() => {
     lastReadingActivityRef.current = Date.now();
@@ -2383,7 +2390,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         timelineOpen ? "lg:pl-[300px]" : ""
       } ${studyOpen ? "lg:pr-[340px]" : ""}`}
     >
-      <header className="sticky top-0 z-30 border-b border-line bg-black/95 backdrop-blur">
+      <header className="sticky top-0 z-30 border-b border-line bg-black/95">
         <div className="mx-auto flex max-w-3xl items-center gap-1.5 px-3 py-2.5 sm:gap-2 sm:px-4 sm:py-3">
           <Link href="/" className="icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10" aria-label="Back to library">
             <ChevronLeftIcon className="h-4 w-4" />
@@ -2742,14 +2749,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
         )}
       </main>
 
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 backdrop-blur safe-bottom">
+      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 safe-bottom">
         <div
           className={`mx-auto max-w-3xl px-4 pb-3 pt-3 ${
             timelineOpen ? "lg:pl-[300px]" : ""
           } ${studyOpen ? "lg:pr-[340px]" : ""}`}
         >
-          {/* Progress scrubber with tabular estimated elapsed / total */}
+          {/* Voice avatar · progress scrubber with tabular elapsed / total */}
           <div className="flex items-center gap-2.5">
+            <VoicePicker
+              selectedId={player.voiceId}
+              onSelect={player.setVoiceId}
+              showName
+              className="shrink-0"
+            />
             <span className="shrink-0 font-mono text-mono-sm tabular-nums text-white/45">
               {formatTimelineClock(elapsedSeconds)}
             </span>
@@ -2762,8 +2775,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
               aria-label="Reading progress"
             >
               <div
-                className="h-full rounded-full bg-accent transition-[width] duration-500"
-                style={{ width: `${Math.round(readingFraction * 100)}%` }}
+                className="h-full w-full rounded-full bg-accent transition-transform duration-500"
+                style={{
+                  transform: `scaleX(${readingFraction})`,
+                  transformOrigin: "left",
+                }}
               />
             </div>
             <span className="shrink-0 font-mono text-mono-sm tabular-nums text-white/45">
@@ -2828,19 +2844,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
               </button>
             </div>
 
-            <div className="justify-self-end">
-              <button
-                type="button"
-                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-line bg-surface-low px-3 py-2 text-white/75 transition hover:border-accent/60 hover:text-accent"
-                aria-label="Open voice studio"
-                onClick={() => setVoiceOpen(true)}
-              >
-                <MicIcon className="h-4 w-4 shrink-0" />
-                <span className="hidden max-w-24 truncate font-label text-label-sm sm:inline">
-                  {activeVoiceName}
-                </span>
-              </button>
-            </div>
+            {/* The voice picker lives beside the scrubber above; this slot stays
+                empty so the transport remains centered at every width. */}
+            <div aria-hidden="true" />
           </div>
 
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
@@ -3009,7 +3015,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
       {timelineOpen && isDesktop && (
         <aside
           aria-label="Document reading timeline"
-          className="fixed bottom-0 left-0 top-0 z-40 hidden w-[300px] flex-col border-r border-line bg-black/95 px-4 pb-44 pt-4 backdrop-blur lg:flex"
+          className="fixed bottom-0 left-0 top-0 z-40 hidden w-[300px] flex-col border-r border-line bg-black/95 px-4 pb-44 pt-4 lg:flex"
         >
           <TimelineTree
             toc={timelineToc}

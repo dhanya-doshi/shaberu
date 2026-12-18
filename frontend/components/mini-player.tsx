@@ -94,7 +94,7 @@ export function MiniPlayer() {
     <div className="pointer-events-none fixed inset-x-0 bottom-0 z-40 flex justify-center px-2 pb-[max(0.5rem,env(safe-area-inset-bottom))] sm:px-3 sm:pb-[max(0.75rem,env(safe-area-inset-bottom))]">
       <div
         ref={container}
-        className="pointer-events-auto relative w-full max-w-2xl rounded-2xl border border-line bg-black/95 px-2.5 py-2 shadow-2xl backdrop-blur sm:px-3 sm:py-2.5"
+        className="pointer-events-auto relative w-full max-w-2xl rounded-2xl border border-line bg-black/95 px-2.5 py-2 shadow-2xl sm:px-3 sm:py-2.5"
         role="region"
         aria-label="Mini player"
       >
