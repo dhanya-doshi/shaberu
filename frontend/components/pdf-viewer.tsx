@@ -8,7 +8,13 @@ import "react-pdf/dist/Page/TextLayer.css";
 
 import { useAppearance } from "@/components/appearance-provider";
 import { getRequestHeaders } from "@/lib/identity";
-import { highlightColorMeta } from "@/lib/annotations";
+import {
+  highlightColorMeta,
+  highlightIntervalFromOffsets,
+  highlightSentenceScope,
+  normalizePageText,
+  selectionPageRange,
+} from "@/lib/annotations";
 import type { Highlight } from "@/lib/types";
 
 // The worker is bundled by Next so the reader renders real PDF pages without a
@@ -56,6 +62,8 @@ interface PdfViewerProps {
   activeSentence: string | null;
   autoScroll: boolean;
   onPageCount?: (count: number) => void;
+  /** Canonical page text from the document pages, for exact offsets. */
+  pageText?: string | null;
   /** Saved highlights for the document; only this page's are rendered. */
   highlights?: Highlight[];
   /** Active in-book search term to highlight on the rendered page. */
@@ -271,6 +279,7 @@ export function PdfViewer({
   activeSentence,
   autoScroll,
   onPageCount,
+  pageText,
   highlights = [],
   searchTerm = null,
   onTextSelect,
@@ -457,6 +466,11 @@ export function PdfViewer({
 
   const savedRects = useMemo(() => {
     const result: Array<{ rect: HighlightRect; color: string; id: string }> = [];
+    const canonicalHaystack = normalizePageText(pageText ?? "").toLowerCase();
+    const layoutMatchesPage =
+      !canonicalHaystack ||
+      !layout ||
+      canonicalHaystack === layout.haystack;
     for (const highlight of highlights) {
       if (highlight.page_number !== pageNumber) continue;
       const offsets = highlight.offsets ?? {};
@@ -465,29 +479,16 @@ export function PdfViewer({
       // text matching for rows saved before exact geometry was stored.
       let boxes: HighlightRect[] = storedRects(offsets);
       if (boxes.length === 0) {
-        const rawSentence =
-          offsets.sentence ?? offsets.sentence_index ?? offsets.sentenceIndex;
-        const sentenceScoped =
-          rawSentence !== undefined &&
-          rawSentence !== null &&
-          Number.isFinite(Number(rawSentence)) &&
-          Number(rawSentence) >= 0;
-        const rawStart = offsets.start ?? offsets.start_offset;
-        const rawEnd = offsets.end ?? offsets.end_offset;
-        const start = Number(rawStart);
-        const end = Number(rawEnd);
+        const sentenceScoped = highlightSentenceScope(offsets) !== null;
+        const interval = highlightIntervalFromOffsets(offsets);
         if (
           !sentenceScoped &&
           layout &&
-          rawStart !== undefined &&
-          rawEnd !== undefined &&
-          Number.isFinite(start) &&
-          Number.isFinite(end) &&
-          start >= 0 &&
-          end > start &&
-          end <= layout.haystack.length
+          interval &&
+          layoutMatchesPage &&
+          interval.end <= layout.haystack.length
         ) {
-          boxes = rectsForRange(layout, start, end);
+          boxes = rectsForRange(layout, interval.start, interval.end);
         }
       }
       if (boxes.length === 0) {
@@ -498,7 +499,7 @@ export function PdfViewer({
       }
     }
     return result;
-  }, [highlights, layout, pageNumber]);
+  }, [highlights, layout, pageNumber, pageText]);
 
   const searchRects = useMemo(
     () => matchRects(layout, searchTerm),
@@ -572,13 +573,21 @@ export function PdfViewer({
         height: (bounds.height / frameRect.height) * 100,
       };
       const located = locateTextRange(layout, text, target);
-      if (located) {
+      const canonical = pageText
+        ? selectionPageRange(container, range, pageText)
+        : null;
+      if (canonical) {
+        offsets.start = canonical.start;
+        offsets.end = canonical.end;
+        offsets.start_offset = canonical.start;
+        offsets.end_offset = canonical.end;
+      } else if (located) {
         offsets.start = located.start;
         offsets.end = located.end;
         offsets.start_offset = located.start;
         offsets.end_offset = located.end;
-        if (rects.length === 0) rects = located.rects;
       }
+      if (rects.length === 0 && located) rects = located.rects;
     }
     offsets.rects = rects;
     onTextSelect(text, bounds, offsets);
@@ -706,8 +715,9 @@ export function PdfViewer({
                     height: `${rect.height}%`,
                     minWidth: "0.4%",
                     minHeight: "0.6%",
-                    backgroundColor: "rgba(59, 130, 246, 0.36)",
-                    boxShadow: "inset 0 -2px 0 rgba(37, 99, 235, 0.9)",
+                    backgroundColor: "transparent",
+                    boxShadow:
+                      "inset 0 0 0 1px rgba(37, 99, 235, 0.7), inset 0 -2px 0 rgba(37, 99, 235, 0.95)",
                   }}
                 />
               ))}

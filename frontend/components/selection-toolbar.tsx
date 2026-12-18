@@ -2,6 +2,7 @@
 
 import { useEffect } from "react";
 
+import { TrashIcon } from "@/components/icons";
 import {
   HIGHLIGHT_COLORS,
   HIGHLIGHT_COLOR_META,
@@ -18,10 +19,12 @@ export interface PendingSelection {
 export function SelectionToolbar({
   selection,
   onPick,
+  onErase,
   onDismiss,
 }: {
   selection: PendingSelection;
   onPick: (color: HighlightColor) => void;
+  onErase: () => void;
   onDismiss: () => void;
 }) {
   const viewportWidth =
@@ -29,7 +32,7 @@ export function SelectionToolbar({
   const viewportHeight =
     typeof window === "undefined" ? 768 : window.innerHeight;
   const center = selection.rect.left + selection.rect.width / 2;
-  const halfWidth = 138;
+  const halfWidth = 172;
   const left = Math.min(
     Math.max(center, halfWidth + 8),
     Math.max(viewportWidth - halfWidth - 8, halfWidth + 8),
@@ -103,6 +106,18 @@ export function SelectionToolbar({
             />
           );
         })}
+        <button
+          type="button"
+          title="Clear Highlight"
+          aria-label="Clear Highlight"
+          data-highlight-erase="true"
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={onErase}
+          className="inline-flex h-6 items-center gap-1 rounded-full border border-white/20 px-2 text-[10px] font-medium text-white/70 transition hover:border-white/40 hover:text-white focus:outline-none focus-visible:ring-2 focus-visible:ring-white/60"
+        >
+          <TrashIcon className="h-3 w-3" />
+          Clear
+        </button>
         <button
           type="button"
           aria-label="Dismiss highlight picker"

@@ -137,6 +137,14 @@ html[data-theme="warm"] .btn-primary {
     0 0 0 1px rgb(0 0 0 / 0.08);
 }
 
+/* Keep the spoken word distinct when it also carries a saved highlight. */
+.reader-word-active mark,
+.reader-word-active:hover mark,
+.reader-word-active:focus-visible mark {
+  outline: 2px solid rgba(255, 255, 255, 0.9);
+  outline-offset: -1px;
+}
+
 /* ---------------------------------------------------------------------
  * Structured semantic blocks and auto-skip muted styling
  * ------------------------------------------------------------------- */

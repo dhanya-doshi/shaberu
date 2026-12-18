@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 HIGHLIGHT_COLORS = ("yellow", "blue", "green", "pink", "purple")
 
@@ -220,6 +220,20 @@ class HighlightCreate(BaseModel):
                 f"color must be one of: {', '.join(HIGHLIGHT_COLORS)}"
             )
         return clean
+
+
+class HighlightErase(BaseModel):
+    """Payload for clearing a page-relative range of saved highlights."""
+
+    page_number: int = Field(..., ge=1)
+    start_offset: int = Field(..., ge=0)
+    end_offset: int = Field(..., ge=0)
+
+    @model_validator(mode="after")
+    def _range_must_not_be_empty(self) -> HighlightErase:
+        if self.end_offset <= self.start_offset:
+            raise ValueError("end_offset must be greater than start_offset")
+        return self
 
 
 class HighlightOut(BaseModel):

@@ -44,6 +44,7 @@ import {
   createHighlight,
   deleteBookmark,
   deleteHighlight,
+  eraseHighlight,
   errorMessage,
   getRecap,
   listBookmarks,
@@ -60,17 +61,24 @@ import {
   buildSentenceSegments,
   DEFAULT_AUTO_SKIP_OVERRIDES,
   bookmarkForPage,
+  eraseHighlightIntervals,
   findSentenceForText,
   highlightsForSentence,
   isLocalAnnotationId,
+  locateSentenceRanges,
   normalizeBookPages,
+  normalizePageText,
+  pageTextOf,
   readAutoSkipOverrides,
   removeAutoSkipOverrides,
   resolveHighlightIntervals,
   searchBook,
+  selectionPageRange,
   skippedBlockFlags,
   splitAutoSkipSpans,
   writeAutoSkipOverrides,
+  type SentencePageContext,
+  type TextRange,
 } from "@/lib/annotations";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
 import {
@@ -144,6 +152,8 @@ interface ParagraphChunkProps {
   highlightSignature: string;
   searchTerm: string;
   activeSearchSentence: number;
+  pageText: string;
+  sentenceRanges: TextRange[];
   fontFamily: string;
   fontSize: number;
   bold: boolean;
@@ -162,6 +172,7 @@ interface SentenceSpansProps {
   searchTerm: string;
   isActiveSearch: boolean;
   muted: boolean;
+  pageContext?: SentencePageContext;
   autoSkipOverrides: AutoSkipOverrides;
   onSelectSentence: (page: number, sentence: number, wordIndex?: number) => void;
 }
@@ -176,6 +187,7 @@ function SentenceSpans({
   searchTerm,
   isActiveSearch,
   muted,
+  pageContext,
   autoSkipOverrides,
   onSelectSentence,
 }: SentenceSpansProps) {
@@ -183,6 +195,8 @@ function SentenceSpans({
     highlights,
     page,
     sentence,
+    localIndex,
+    pageContext,
   );
   const primaryColor = sentenceHighlights[0]?.color;
   const segments = buildSentenceSegments(
@@ -190,6 +204,7 @@ function SentenceSpans({
     searchTerm,
     sentenceHighlights,
     localIndex,
+    pageContext,
   );
   const spans = splitAutoSkipSpans(sentence, autoSkipOverrides);
   const className = `reader-sentence mr-1 inline align-baseline ${
@@ -214,6 +229,15 @@ function SentenceSpans({
 
   if (hasMarkdownSyntax(sentence)) {
     const tokens = tokenizeFormattedSentence(sentence);
+    const displayText = tokens.map((token) => token.text).join("");
+    const formattedSegments = buildSentenceSegments(
+      displayText,
+      searchTerm,
+      sentenceHighlights,
+      localIndex,
+      pageContext,
+    );
+    let displayCursor = 0;
     return (
       <span
         data-page={page}
@@ -228,9 +252,17 @@ function SentenceSpans({
         className={className}
       >
         {tokens.map((token, tokenIndex) => {
+          const tokenStart = displayCursor;
+          displayCursor += token.text.length;
           if (token.type === "space") {
             return <span key={`space-${tokenIndex}`}>{token.text}</span>;
           }
+          const pieces = sliceSegmentsForWord(
+            displayText,
+            tokenStart,
+            displayCursor,
+            formattedSegments,
+          );
           const word = (
             <span
               role="button"
@@ -251,7 +283,23 @@ function SentenceSpans({
               }}
               className="reader-word"
             >
-              {token.text}
+              {pieces.map((piece, pieceIndex) => {
+                if (!piece.color && !piece.match) {
+                  return <span key={pieceIndex}>{piece.text}</span>;
+                }
+                return (
+                  <mark
+                    key={`${pieceIndex}-${piece.text}`}
+                    data-highlight-color={piece.color ?? undefined}
+                    data-search-match={piece.match ? "true" : undefined}
+                    className={`rounded-[2px] ${
+                      piece.match ? "ring-1 ring-yellow-300/80" : ""
+                    }`}
+                  >
+                    {piece.text}
+                  </mark>
+                );
+              })}
             </span>
           );
           let content = word;
@@ -374,6 +422,8 @@ const ParagraphChunk = memo(
     highlights,
     searchTerm,
     activeSearchSentence,
+    pageText,
+    sentenceRanges,
     fontFamily,
     fontSize,
     bold,
@@ -394,6 +444,16 @@ const ParagraphChunk = memo(
       >
         {sentences.map((sentence, sentenceIndex) => {
           const localIndex = firstLocal + sentenceIndex;
+          const located = sentenceRanges[localIndex];
+          const pageContext: SentencePageContext | undefined =
+            located && located.start >= 0
+              ? {
+                  page,
+                  pageText,
+                  sentenceStart: located.start,
+                  sentenceEnd: located.end,
+                }
+              : undefined;
           return (
             <SentenceSpans
               key={sentenceIndex}
@@ -406,6 +466,7 @@ const ParagraphChunk = memo(
               searchTerm={searchTerm}
               isActiveSearch={activeSearchSentence === localIndex}
               muted={Boolean(skippedSentences?.[localIndex])}
+              pageContext={pageContext}
               autoSkipOverrides={autoSkipOverrides}
               onSelectSentence={onSelectSentence}
             />
@@ -429,6 +490,8 @@ const ParagraphChunk = memo(
     if (previous.activeSentenceLocal !== next.activeSentenceLocal) return false;
     if (previous.highlightSignature !== next.highlightSignature) return false;
     if (previous.searchTerm !== next.searchTerm) return false;
+    if (previous.pageText !== next.pageText) return false;
+    if (previous.sentenceRanges !== next.sentenceRanges) return false;
     if (previous.activeSearchSentence !== next.activeSearchSentence) {
       return false;
     }
@@ -458,6 +521,8 @@ interface SemanticBlockChunkProps {
   highlights: Highlight[];
   searchTerm: string;
   activeSearchSentence: number;
+  pageText: string;
+  sentenceRanges: TextRange[];
   fontFamily: string;
   fontSize: number;
   bold: boolean;
@@ -479,6 +544,8 @@ const SemanticBlockChunk = memo(
     highlights,
     searchTerm,
     activeSearchSentence,
+    pageText,
+    sentenceRanges,
     fontFamily,
     fontSize,
     bold,
@@ -555,6 +622,16 @@ const SemanticBlockChunk = memo(
               <li key={itemIndex}>
                 {itemSentences.map((sentence, sentenceIndex) => {
                   const localIndex = firstLocal + itemStart + sentenceIndex;
+                  const located = sentenceRanges[localIndex];
+                  const pageContext: SentencePageContext | undefined =
+                    located && located.start >= 0
+                      ? {
+                          page,
+                          pageText,
+                          sentenceStart: located.start,
+                          sentenceEnd: located.end,
+                        }
+                      : undefined;
                   return (
                     <SentenceSpans
                       key={sentenceIndex}
@@ -569,6 +646,7 @@ const SemanticBlockChunk = memo(
                       searchTerm={searchTerm}
                       isActiveSearch={activeSearchSentence === localIndex}
                       muted={muted}
+                      pageContext={pageContext}
                       autoSkipOverrides={autoSkipOverrides}
                       onSelectSentence={onSelectSentence}
                     />
@@ -618,6 +696,16 @@ const SemanticBlockChunk = memo(
     } ${muted ? "autoskip-block" : ""}`;
     const content = sentences.map((sentence, sentenceIndex) => {
       const localIndex = firstLocal + sentenceIndex;
+      const located = sentenceRanges[localIndex];
+      const pageContext: SentencePageContext | undefined =
+        located && located.start >= 0
+          ? {
+              page,
+              pageText,
+              sentenceStart: located.start,
+              sentenceEnd: located.end,
+            }
+          : undefined;
       return (
         <SentenceSpans
           key={localIndex}
@@ -630,6 +718,7 @@ const SemanticBlockChunk = memo(
           searchTerm={searchTerm}
           isActiveSearch={activeSearchSentence === localIndex}
           muted={muted || Boolean(skippedSentenceFlags?.[localIndex])}
+          pageContext={pageContext}
           autoSkipOverrides={autoSkipOverrides}
           onSelectSentence={onSelectSentence}
         />
@@ -761,6 +850,8 @@ const SemanticBlockChunk = memo(
     }
     if (previous.highlights !== next.highlights) return false;
     if (previous.searchTerm !== next.searchTerm) return false;
+    if (previous.pageText !== next.pageText) return false;
+    if (previous.sentenceRanges !== next.sentenceRanges) return false;
     if (previous.activeSearchSentence !== next.activeSearchSentence) {
       return false;
     }
@@ -816,6 +907,11 @@ const PageParagraphs = memo(function PageParagraphs({
   const fontFamily = readerFontFamily(appearance.font);
   const fontSize = appearance.fontSize;
   const bold = appearance.bold;
+  const normalizedPageText = useMemo(() => normalizePageText(text), [text]);
+  const sentenceRanges = useMemo(
+    () => locateSentenceRanges(normalizedPageText, pageSentences),
+    [normalizedPageText, pageSentences],
+  );
 
   const structured = useMemo(() => {
     if (!semanticBlocks || semanticBlocks.length === 0) return null;
@@ -861,10 +957,28 @@ const PageParagraphs = memo(function PageParagraphs({
     );
     return baseBlocks.map((block) => {
       const relevant = pageHighlights.filter((highlight) =>
-        block.sentences.some(
-          (sentence) =>
-            highlightsForSentence([highlight], page, sentence).length > 0,
-        ),
+        block.sentences.some((sentence, sentenceOffset) => {
+          const localIndex = block.firstLocal + sentenceOffset;
+          const located = sentenceRanges[localIndex];
+          const context: SentencePageContext | undefined =
+            located && located.start >= 0
+              ? {
+                  page,
+                  pageText: normalizedPageText,
+                  sentenceStart: located.start,
+                  sentenceEnd: located.end,
+                }
+              : undefined;
+          return (
+            highlightsForSentence(
+              [highlight],
+              page,
+              sentence,
+              localIndex,
+              context,
+            ).length > 0
+          );
+        }),
       );
       const highlightSignature = relevant
         .map(
@@ -876,7 +990,7 @@ const PageParagraphs = memo(function PageParagraphs({
         .join("|");
       return { ...block, highlights: relevant, highlightSignature };
     });
-  }, [baseBlocks, highlights, page]);
+  }, [baseBlocks, highlights, page, normalizedPageText, sentenceRanges]);
 
   if (structured) {
     const { units, consumed } = structured;
@@ -912,6 +1026,8 @@ const PageParagraphs = memo(function PageParagraphs({
               highlights={highlights}
               searchTerm={searchTerm}
               activeSearchSentence={activeSearchLocal}
+              pageText={normalizedPageText}
+              sentenceRanges={sentenceRanges}
               fontFamily={fontFamily}
               fontSize={fontSize}
               bold={bold}
@@ -936,6 +1052,8 @@ const PageParagraphs = memo(function PageParagraphs({
               .join("|")}
             searchTerm={searchTerm}
             activeSearchSentence={activeSearchLocal}
+            pageText={normalizedPageText}
+            sentenceRanges={sentenceRanges}
             fontFamily={fontFamily}
             fontSize={fontSize}
             bold={bold}
@@ -970,6 +1088,8 @@ const PageParagraphs = memo(function PageParagraphs({
             activeSearchSentence={
               activeSearchPage === page ? activeSearchSentence : -1
             }
+            pageText={normalizedPageText}
+            sentenceRanges={sentenceRanges}
             fontFamily={fontFamily}
             fontSize={fontSize}
             bold={bold}
@@ -1048,6 +1168,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
       }),
     [book.pages],
   );
+  const pagesRef = useRef(pages);
+  useEffect(() => {
+    pagesRef.current = pages;
+  }, [pages]);
   const totalPages = pages.length;
   const progressPage = book.progress?.current_page ?? 0;
   const progressSentence = Math.max(book.progress?.sentence_index ?? 0, 0);
@@ -1149,8 +1273,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
     const range = selection.getRangeAt(0);
     const rawSelected = range.toString();
-    const text = rawSelected.replace(/\s+/g, " ").trim();
-    if (!text) {
+    const selectedDisplayText = rawSelected.replace(/\s+/g, " ").trim();
+    if (!selectedDisplayText) {
       setPendingSelection(null);
       return;
     }
@@ -1159,37 +1283,33 @@ export function Reader({ book }: { book: DocumentDetail }) {
       startContainer.nodeType === Node.TEXT_NODE
         ? startContainer.parentElement
         : (startContainer as Element | null);
-    const pageButton = startElement?.closest<HTMLElement>("[data-page]");
-    if (!pageButton) return;
-    const pageNumber = Number(pageButton.dataset.page);
-    if (!Number.isFinite(pageNumber) || pageNumber < 1) return;
-
-    const sentenceElement =
-      startElement?.closest<HTMLElement>("[data-sentence]");
-    const sentenceNumber = Number(sentenceElement?.dataset.sentence);
-    const rect = range.getBoundingClientRect();
-    let start = range.startOffset;
-    let end = start + rawSelected.length;
-    const trimmedRaw = rawSelected.trim();
-    if (sentenceElement) {
-      try {
-        const preRange = document.createRange();
-        preRange.selectNodeContents(sentenceElement);
-        preRange.setEnd(range.startContainer, range.startOffset);
-        const leading = rawSelected.length - rawSelected.trimStart().length;
-        start = preRange.toString().length + leading;
-        end = start + trimmedRaw.length;
-      } catch {
-        // Keep the browser's range offsets if range arithmetic fails.
-      }
+    const pageContainer =
+      startElement?.closest<HTMLElement>("[data-page-container]");
+    if (!pageContainer) {
+      setPendingSelection(null);
+      return;
     }
+    const pageNumber = Number(pageContainer.dataset.pageContainer);
+    if (!Number.isFinite(pageNumber) || pageNumber < 1) {
+      setPendingSelection(null);
+      return;
+    }
+    const entry = pages.find((row) => Number(row.page) === pageNumber);
+    const sourceText = entry ? pageTextOf(entry) : "";
+    const mapped = selectionPageRange(pageContainer, range, sourceText);
+    if (!mapped) {
+      setPendingSelection(null);
+      return;
+    }
+    const normalizedPage = normalizePageText(sourceText);
+    const text = normalizedPage.slice(mapped.start, mapped.end) || selectedDisplayText;
     const offsets: Record<string, unknown> = {
-      start,
-      end,
-      start_offset: start,
-      end_offset: end,
+      start: mapped.start,
+      end: mapped.end,
+      start_offset: mapped.start,
+      end_offset: mapped.end,
     };
-    if (Number.isFinite(sentenceNumber)) offsets.sentence = sentenceNumber;
+    const rect = range.getBoundingClientRect();
     setPendingSelection({
       page: pageNumber,
       text,
@@ -1202,7 +1322,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
       },
       offsets,
     });
-  }, [mode]);
+  }, [mode, pages]);
 
   const pageSentenceLists = useMemo<PlaybackPageSentences[]>(
     () =>
@@ -1458,7 +1578,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setAnnotationError(null);
     try {
       const [nextHighlights, nextBookmarks] = await Promise.all([
-        listHighlights(book.id),
+        listHighlights(book.id, pagesRef.current),
         listBookmarks(book.id),
       ]);
       setHighlights(nextHighlights);
@@ -1924,20 +2044,35 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   };
 
+  const sourcePageText = useCallback(
+    (pageNumber: number): string => {
+      const entry = pages.find((row) => Number(row.page) === Number(pageNumber));
+      return entry ? pageTextOf(entry) : "";
+    },
+    [pages],
+  );
+
   const saveHighlight = async (color: HighlightColor) => {
     const selection = pendingSelection;
     if (!selection) return;
     setPendingSelection(null);
     setAnnotationError(null);
+    const pageSourceText = sourcePageText(selection.page);
     try {
-      const created = await createHighlight(book.id, {
-        page_number: selection.page,
-        text: selection.text,
-        color,
-        offsets: selection.offsets ?? {},
-      });
-      setHighlights((current) =>
-        resolveHighlightIntervals(current, created).highlights,
+      const created = await createHighlight(
+        book.id,
+        {
+          page_number: selection.page,
+          text: selection.text,
+          color,
+          offsets: selection.offsets ?? {},
+        },
+        pageSourceText,
+      );
+      setHighlights(
+        (current) =>
+          resolveHighlightIntervals(current, created, pageSourceText)
+            .highlights,
       );
       window.getSelection()?.removeAllRanges();
       showToast(
@@ -1948,10 +2083,57 @@ export function Reader({ book }: { book: DocumentDetail }) {
       if (!isLocalAnnotationId(created.id)) {
         // Reconcile split-fragment IDs returned by the server without
         // re-showing a loading state or blocking the UI.
-        void listHighlights(book.id)
+        void listHighlights(book.id, pages)
           .then((rows) => setHighlights(rows))
           .catch(() => {});
       }
+    } catch (cause) {
+      const message = errorMessage(cause);
+      setAnnotationError(message);
+      showToast(message, "error");
+    }
+  };
+
+  const clearSelectedHighlight = async () => {
+    const selection = pendingSelection;
+    if (!selection) return;
+    setPendingSelection(null);
+    setAnnotationError(null);
+    const offsets = selection.offsets ?? {};
+    const rawStart =
+      offsets.start_offset !== undefined
+        ? offsets.start_offset
+        : offsets.start;
+    const rawEnd =
+      offsets.end_offset !== undefined ? offsets.end_offset : offsets.end;
+    const start = Math.max(0, Math.trunc(Number(rawStart)));
+    const end = Math.max(start, Math.trunc(Number(rawEnd)));
+    if (!Number.isFinite(start) || !Number.isFinite(end) || end <= start) {
+      showToast("Select highlighted text to clear", "error");
+      return;
+    }
+    const pageSourceText = sourcePageText(selection.page);
+    setHighlights((current) =>
+      eraseHighlightIntervals(current, {
+        pageNumber: selection.page,
+        start,
+        end,
+        pageText: pageSourceText,
+      }),
+    );
+    try {
+      const rows = await eraseHighlight(
+        book.id,
+        {
+          page_number: selection.page,
+          start_offset: start,
+          end_offset: end,
+        },
+        pageSourceText,
+      );
+      setHighlights(rows);
+      window.getSelection()?.removeAllRanges();
+      showToast("Highlight cleared");
     } catch (cause) {
       const message = errorMessage(cause);
       setAnnotationError(message);
@@ -2327,6 +2509,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
               activeSentence={activePdfSentence}
               autoScroll={autoScroll && !isUserBrowsing}
               onPageCount={setPdfPageCount}
+              pageText={pageText}
               highlights={highlights}
               searchTerm={
                 activeMatch && activeMatch.page === displayPage
@@ -2549,6 +2732,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         <SelectionToolbar
           selection={pendingSelection}
           onPick={(color) => void saveHighlight(color)}
+          onErase={() => void clearSelectedHighlight()}
           onDismiss={dismissSelection}
         />
       )}
