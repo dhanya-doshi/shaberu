@@ -1,6 +1,7 @@
 export type ThemeId = "black-blue" | "warm";
 
 export type ReaderFontId =
+  | "source-serif"
   | "inter"
   | "literata"
   | "atkinson"
@@ -13,8 +14,14 @@ export interface ReaderFontOption {
   family: string;
 }
 
-/** The five reader types loaded from Google Fonts in the root layout. */
+/** The reader types loaded from Google Fonts in the root layout. */
 export const READER_FONTS: ReaderFontOption[] = [
+  {
+    id: "source-serif",
+    label: "Source Serif 4",
+    family:
+      "'Source Serif 4', Georgia, Cambria, 'Times New Roman', serif",
+  },
   {
     id: "inter",
     label: "Inter",
@@ -53,19 +60,21 @@ export const THEME_OPTIONS: Array<{
 }> = [
   {
     id: "black-blue",
-    label: "Black & Blue",
-    description: "Obsidian black panels with electric blue accents.",
-    swatches: ["#000000", "#0B1220", "#3B82F6"],
+    label: "Midnight Folio",
+    description: "Deep charcoal paper with rose-crimson and ochre accents.",
+    swatches: ["#141310", "#20201C", "#FFB4AC"],
   },
   {
     id: "warm",
-    label: "Warm",
-    description: "Cream paper tones with warm amber accents.",
-    swatches: ["#F5EBDD", "#E8D5BA", "#A84E0B"],
+    label: "Warm Ivory",
+    description: "Ivory paper with crimson ink and burnt-ochre highlights.",
+    swatches: ["#FDF9F3", "#F1EDE7", "#760009"],
   },
 ];
 
 export const CURSOR_COLOR_PRESETS = [
+  "#9B4500",
+  "#760009",
   "#3B82F6",
   "#A84E0B",
   "#F59E0B",
@@ -94,10 +103,10 @@ export interface AppearanceSettings {
 export const DEFAULT_APPEARANCE: AppearanceSettings = {
   theme: "black-blue",
   applyThemeToPdf: false,
-  font: "inter",
+  font: "source-serif",
   fontSize: DEFAULT_READER_FONT_SIZE,
   bold: false,
-  cursorColor: "#3B82F6",
+  cursorColor: "#9B4500",
 };
 
 export interface AppearanceStorage {
@@ -201,7 +210,7 @@ export function readerFontFamily(font: ReaderFontId): string {
 }
 
 export function themeLabel(theme: ThemeId): string {
-  return theme === "warm" ? "Warm" : "Black & Blue";
+  return theme === "warm" ? "Warm Ivory" : "Midnight Folio";
 }
 
 export function hexToRgb(hex: string): { r: number; g: number; b: number } {

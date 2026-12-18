@@ -41,6 +41,42 @@ function MarkdownView({ markdown }: { markdown: string }) {
   );
 }
 
+/**
+ * The grounded recap body, shared by the standalone modal and the tabbed
+ * Study drawer. Anchored to the reader's current timeline position with
+ * retrieved chunk citations.
+ */
+export function RecapBody({
+  loading,
+  recap,
+  error,
+}: {
+  loading: boolean;
+  recap: Recap | null;
+  error: string | null;
+}) {
+  return (
+    <div className="hide-scrollbar flex-1 overflow-y-auto px-4 py-4">
+      {loading && (
+        <div className="space-y-3 py-6">
+          {[0, 1, 2, 3].map((key) => (
+            <div
+              key={key}
+              className="h-4 animate-pulse rounded bg-white/[0.04]"
+              style={{ width: `${90 - key * 12}%` }}
+            />
+          ))}
+          <p className="pt-2 text-xs text-white/40">Reading up to your bookmark…</p>
+        </div>
+      )}
+
+      {error && <p className="py-4 text-sm text-white/60">{error}</p>}
+
+      {!loading && !error && recap && <MarkdownView markdown={recap.markdown} />}
+    </div>
+  );
+}
+
 export function RecapPanel({
   open,
   loading,
@@ -84,24 +120,7 @@ export function RecapPanel({
           </button>
         </header>
 
-        <div className="hide-scrollbar flex-1 overflow-y-auto px-5 py-4">
-          {loading && (
-            <div className="space-y-3 py-6">
-              {[0, 1, 2, 3].map((key) => (
-                <div
-                  key={key}
-                  className="h-4 animate-pulse rounded bg-white/[0.04]"
-                  style={{ width: `${90 - key * 12}%` }}
-                />
-              ))}
-              <p className="pt-2 text-xs text-white/40">Reading up to your bookmark…</p>
-            </div>
-          )}
-
-          {error && <p className="py-4 text-sm text-white/60">{error}</p>}
-
-          {!loading && !error && recap && <MarkdownView markdown={recap.markdown} />}
-        </div>
+        <RecapBody loading={loading} recap={recap} error={error} />
 
         {recap && (
           <footer className="safe-bottom border-t border-line px-5 py-4">

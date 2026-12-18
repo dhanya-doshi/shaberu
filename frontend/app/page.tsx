@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useState, type FormEvent } from "react";
 
 import { AddContentModal } from "@/components/add-content-modal";
 import { AppearanceSettingsPanel } from "@/components/appearance-settings";
@@ -13,20 +13,25 @@ import {
   BookIcon,
   ChartIcon,
   HeadphonesIcon,
+  LinkIcon,
   ListIcon,
+  MicIcon,
   PaletteIcon,
   PlusIcon,
+  UploadIcon,
 } from "@/components/icons";
 import { LibraryTabs } from "@/components/library-tabs";
 import { QueuePanel } from "@/components/queue-panel";
 import { usePlayback } from "@/components/playback-provider";
 import { ReportIssueButton } from "@/components/report-issue";
 import { OdometerNumber } from "@/components/odometer-number";
+import { VoiceStudioModal } from "@/components/voice-studio-modal";
 import {
   ApiError,
   deleteDocument,
   errorMessage,
   getUsageDashboard,
+  ingestUrl,
   listDocuments,
   renameDocument,
 } from "@/lib/api";
@@ -36,8 +41,19 @@ import {
   getUsageTimezoneOffsetMinutes,
   readLocalUsageSessions,
 } from "@/lib/usage-analytics";
-import type { DocumentSummary, UsageDashboard } from "@/lib/types";
+import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
 import {
+  clearReadingMode,
+  listReadingModes,
+  readingModeLabel,
+  setReadingMode,
+  type ModeRegistry,
+  type ReadingMode,
+} from "@/lib/reading-modes";
+import { formatListeningDuration } from "@/lib/timeline";
+import type { DocumentSummary, Progress, UsageDashboard } from "@/lib/types";
+import {
+  readDocumentProgress,
   readLibraryCache,
   removeCachedDocument,
   updateCachedDocument,
@@ -46,6 +62,15 @@ import {
 } from "@/lib/library-cache";
 
 type TabId = "library" | "queue" | "stats" | "themes";
+type ModeFilter = "all" | ReadingMode;
+
+const LISTENING_WORDS_PER_MINUTE = 200;
+
+const MODE_FILTERS: Array<{ id: ModeFilter; label: string }> = [
+  { id: "all", label: "All reading" },
+  { id: "fiction", label: "Fiction" },
+  { id: "nonfiction", label: "Non-fiction" },
+];
 
 function recentDocuments(documents: DocumentSummary[]): DocumentSummary[] {
   return documents
@@ -58,6 +83,14 @@ function recentDocuments(documents: DocumentSummary[]): DocumentSummary[] {
     .slice(0, 11);
 }
 
+function sourceLabel(source: string): string {
+  if (source === "pdf") return "PDF";
+  if (source === "url") return "Article";
+  if (source === "docx") return "Word";
+  if (source === "txt") return "Text";
+  return source.toUpperCase();
+}
+
 export default function LibraryPage() {
   const [documents, setDocuments] = useState<DocumentSummary[]>([]);
   const [loading, setLoading] = useState(true);
@@ -65,6 +98,14 @@ export default function LibraryPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [tab, setTab] = useState<TabId>("library");
+  const [modeFilter, setModeFilter] = useState<ModeFilter>("all");
+  const [modes, setModes] = useState<ModeRegistry>({});
+  const [progressById, setProgressById] = useState<Record<string, Progress | null>>({});
+  const [urlDraft, setUrlDraft] = useState("");
+  const [importing, setImporting] = useState(false);
+  const [importError, setImportError] = useState<string | null>(null);
+  const [voiceStudioOpen, setVoiceStudioOpen] = useState(false);
+  const [autoDetect, setAutoDetect] = useState(true);
   const [usageDashboard, setUsageDashboard] = useState<UsageDashboard | null>(
     null,
   );
@@ -118,6 +159,40 @@ export default function LibraryPage() {
     return () => window.removeEventListener(LIBRARY_CHANGED_EVENT, onLibraryChanged);
   }, [refresh]);
 
+  // Reading-mode badges and per-document progress live in localStorage; they
+  // are loaded after mount so server render and hydration always agree.
+  useEffect(() => {
+    setModes(listReadingModes());
+    const savedAutoDetect = window.localStorage.getItem("shaberu.autodetect");
+    if (savedAutoDetect !== null) setAutoDetect(savedAutoDetect === "true");
+  }, []);
+
+  useEffect(() => {
+    const next: Record<string, Progress | null> = {};
+    for (const document of documents) {
+      const id = document.id || document.document_id;
+      if (id) next[id] = readDocumentProgress(id);
+    }
+    setProgressById(next);
+  }, [documents]);
+
+  const handleSetMode = useCallback((id: string, mode: ReadingMode | null) => {
+    if (mode) {
+      setReadingMode(id, mode);
+    } else {
+      clearReadingMode(id);
+    }
+    setModes((current) => {
+      const nextRegistry = { ...current };
+      if (mode) {
+        nextRegistry[id] = mode;
+      } else {
+        delete nextRegistry[id];
+      }
+      return nextRegistry;
+    });
+  }, []);
+
   const handleAdded = useCallback(
     (message: string, document?: DocumentSummary) => {
       if (document?.id) {
@@ -132,6 +207,34 @@ export default function LibraryPage() {
       void refresh();
     },
     [refresh],
+  );
+
+  const handleFetchArticle = useCallback(
+    async (event: FormEvent<HTMLFormElement>) => {
+      event.preventDefault();
+      const target = urlDraft.trim();
+      if (!target || importing) return;
+      setImporting(true);
+      setImportError(null);
+      try {
+        const article = await ingestUrl(target, "classic");
+        if (!article.persisted) {
+          setImportError(
+            "Article extracted, but persistent storage is not configured on the server.",
+          );
+          return;
+        }
+        setUrlDraft("");
+        setNotice(`Added “${article.title || "Article"}”.`);
+        setError(null);
+        await refresh();
+      } catch (cause) {
+        setImportError(errorMessage(cause));
+      } finally {
+        setImporting(false);
+      }
+    },
+    [importing, refresh, urlDraft],
   );
 
   const handleRename = useCallback(
@@ -203,12 +306,53 @@ export default function LibraryPage() {
           : "Document deleted.",
       );
       setError(null);
-      void refresh();
+      if (!alreadyGone) {
+        void refresh();
+      }
     },
     [refresh],
   );
 
   const recent = recentDocuments(documents);
+  const featured = recent[0] ?? null;
+  const featuredProgress = featured
+    ? (progressById[featured.id || featured.document_id || ""] ?? null)
+    : null;
+  const featuredMode = featured
+    ? (modes[featured.id || featured.document_id || ""] ?? null)
+    : null;
+  const featuredPages = Math.max(featured?.total_pages || 1, 1);
+  const featuredPercent = featuredProgress
+    ? Math.min(
+        Math.max(
+          Math.round((featuredProgress.current_page / featuredPages) * 100),
+          0,
+        ),
+        100,
+      )
+    : 0;
+  const featuredWords = featured?.word_count ?? 0;
+  const featuredRemaining =
+    featured && featuredWords > 0
+      ? Math.round(
+          ((featuredWords *
+            (1 -
+              (featuredProgress
+                ? Math.min(featuredProgress.current_page / featuredPages, 1)
+                : 0))) /
+            (LISTENING_WORDS_PER_MINUTE * Math.max(player.rate, 0.1))) *
+            60,
+        )
+      : 0;
+
+  const visibleDocuments =
+    modeFilter === "all"
+      ? documents
+      : documents.filter(
+          (document) =>
+            modes[document.id || document.document_id || ""] === modeFilter,
+        );
+
   const hasUsage =
     Boolean(usageDashboard?.highlight_of_week) ||
     Boolean(usageDashboard?.today_input.today.documents) ||
@@ -223,9 +367,23 @@ export default function LibraryPage() {
           <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-accent/40 bg-accent/10 text-lg font-semibold text-accent">
             喋
           </div>
-          <p className="truncate text-base font-semibold tracking-tight">Shaberu</p>
+          <p className="truncate font-headline text-base font-semibold tracking-tight">
+            Shaberu
+          </p>
+          <span className="hidden items-center rounded-full border border-line bg-surface-low px-2.5 py-1 font-mono text-[10px] text-white/55 sm:inline-flex">
+            Open Code · Free Forever
+          </span>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            className="hidden items-center gap-1.5 rounded-full border border-line bg-surface-low px-3 py-1.5 font-mono text-[10px] text-white/60 transition hover:border-accent/60 hover:text-accent md:inline-flex"
+            aria-label="Open Voice Studio"
+            onClick={() => setVoiceStudioOpen(true)}
+          >
+            <MicIcon className="h-3.5 w-3.5 text-ochre" />
+            Voice Studio · Edge &amp; Cloned
+          </button>
           <ReportIssueButton compact className="hidden sm:inline-flex" />
           <AuthButton />
           <button
@@ -282,11 +440,157 @@ export default function LibraryPage() {
 
       {tab === "library" && (
         <div key="library" className="tab-panel mt-6">
-          <DepthCarousel documents={recent} />
+          {/* Editorial welcome + unified multi-format import strip */}
+          <section aria-labelledby="library-heading" className="flex flex-col gap-5">
+            <div className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
+              <div>
+                <h1
+                  id="library-heading"
+                  className="font-display text-2xl font-semibold tracking-tight text-balance md:text-3xl"
+                >
+                  Your reading timelines
+                </h1>
+                <p className="mt-1.5 max-w-prose text-sm leading-relaxed text-white/55 text-pretty">
+                  Upload PDF or TXT files, paste any article URL, and listen as a
+                  continuous timeline with grounded AI recaps and companion chat.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn-primary shrink-0 rounded-full"
+                onClick={() => setAddOpen(true)}
+              >
+                <UploadIcon className="h-4 w-4" />
+                Upload PDF or TXT
+              </button>
+            </div>
+
+            <form
+              className="flex flex-col items-stretch gap-3 rounded-xl border border-line bg-surface-low p-4 md:flex-row md:items-end md:p-5"
+              onSubmit={handleFetchArticle}
+            >
+              <label className="flex flex-1 flex-col gap-1.5">
+                <span className="text-xs font-medium text-white/70">
+                  Paste an article URL or drop a document
+                </span>
+                <span className="relative flex items-center">
+                  <LinkIcon className="pointer-events-none absolute left-3 h-4 w-4 text-white/40" />
+                  <input
+                    type="url"
+                    inputMode="url"
+                    placeholder="https://aeon.co/essays/... or paste text directly"
+                    className="input rounded bg-black py-2.5 pl-10"
+                    value={urlDraft}
+                    disabled={importing}
+                    onChange={(event) => setUrlDraft(event.target.value)}
+                  />
+                </span>
+              </label>
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  className="btn-ghost rounded-full"
+                  disabled={importing || !urlDraft.trim()}
+                >
+                  {importing ? "Fetching…" : "Fetch article"}
+                </button>
+              </div>
+            </form>
+            {importError && (
+              <p className="rounded-xl border border-red-400/30 bg-red-400/10 px-4 py-3 text-xs text-red-200">
+                {importError}
+              </p>
+            )}
+          </section>
+
+          {/* Featured currently-reading banner */}
+          {featured && (
+            <section aria-labelledby="continue-heading" className="mt-8">
+              <h2
+                id="continue-heading"
+                className="font-headline text-lg font-semibold tracking-tight"
+              >
+                Continue listening
+              </h2>
+              <article className="mt-3 flex flex-col justify-between gap-4 rounded-xl border border-line bg-surface-low p-5 md:flex-row md:items-center">
+                <div className="flex max-w-prose flex-col gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full bg-surface-variant px-2.5 py-0.5 text-[10px] font-semibold uppercase tracking-[0.14em] text-white/65">
+                      {featuredMode
+                        ? `${readingModeLabel(featuredMode)} · Reading`
+                        : "Reading now"}
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-white/45">
+                      {sourceLabel(featured.source_type)} · {featuredPercent}%
+                      {featuredRemaining > 0
+                        ? ` · ${formatListeningDuration(featuredRemaining)} left`
+                        : ""}
+                    </span>
+                  </div>
+                  <h3 className="font-headline text-xl font-semibold tracking-tight">
+                    {featured.title}
+                  </h3>
+                  <p className="text-xs leading-relaxed text-white/50">
+                    {featuredProgress
+                      ? `Page ${Math.min(featuredProgress.current_page, featuredPages)} of ${featuredPages} · position saved at ${player.rate.toFixed(2)}x`
+                      : `${featuredWords > 0 ? `${featuredWords.toLocaleString()} words · ` : ""}${featuredPages} page${featuredPages === 1 ? "" : "s"}`}
+                  </p>
+                  <div className="mt-1 h-1.5 w-full max-w-md overflow-hidden rounded-full bg-surface-variant/60">
+                    <div
+                      className="h-full rounded-full bg-accent transition-[width] duration-500"
+                      style={{ width: `${featuredPercent}%` }}
+                    />
+                  </div>
+                </div>
+                <Link
+                  href={`/read/${featured.id || featured.document_id}`}
+                  className="btn-primary shrink-0 rounded-full"
+                >
+                  <HeadphonesIcon className="h-4 w-4" />
+                  Resume chapter
+                </Link>
+              </article>
+            </section>
+          )}
+
+          <div className="mt-8">
+            <DepthCarousel documents={recent} />
+          </div>
 
           <section className="mt-8" aria-label="Library">
+            <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+              <h2 className="font-headline text-lg font-semibold tracking-tight">
+                All documents
+              </h2>
+              <div
+                role="tablist"
+                aria-label="Filter library by reading mode"
+                className="inline-flex flex-wrap items-center gap-1 rounded-full border border-line bg-surface-low p-1"
+              >
+                {MODE_FILTERS.map((filter) => {
+                  const active = modeFilter === filter.id;
+                  return (
+                    <button
+                      key={filter.id}
+                      role="tab"
+                      aria-selected={active}
+                      type="button"
+                      className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors duration-state-change ${
+                        active
+                          ? "bg-accent"
+                          : "text-white/55 hover:text-white"
+                      }`}
+                      onClick={() => setModeFilter(filter.id)}
+                    >
+                      {filter.label}
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+
             {loading ? (
-              <div className="grid gap-4 sm:grid-cols-3 lg:grid-cols-4">
+              <div className="mt-4 grid gap-4 sm:grid-cols-3 lg:grid-cols-4">
                 {[0, 1, 2, 3].map((key) => (
                   <div
                     key={key}
@@ -295,26 +599,44 @@ export default function LibraryPage() {
                 ))}
               </div>
             ) : documents.length === 0 ? (
-              <div className="flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">
+              <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">
                 <BookIcon className="h-7 w-7 text-white/25" />
+                <p className="mt-4 max-w-sm text-sm text-white/55">
+                  Your library is empty. Import a PDF, a TXT file, or any article
+                  URL to start a reading timeline.
+                </p>
                 <button
                   type="button"
                   data-tour="add-content"
-                  className="btn-primary mt-6"
+                  className="btn-primary mt-6 rounded-full"
                   onClick={() => setAddOpen(true)}
                 >
                   <PlusIcon className="h-4 w-4" />
-                  Add content
+                  Import document
                 </button>
               </div>
+            ) : visibleDocuments.length === 0 ? (
+              <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-14 text-center">
+                <BookIcon className="h-6 w-6 text-white/25" />
+                <p className="mt-3 max-w-sm text-sm text-white/55">
+                  No {modeFilter === "fiction" ? "fiction" : "non-fiction"} titles
+                  yet. Tag documents from the card menu (⋮) to sort them into
+                  modes.
+                </p>
+              </div>
             ) : (
-              <ul className="grid gap-4 sm:grid-cols-3 lg:grid-cols-4">
-                {documents.map((document) => (
+              <ul className="mt-4 grid gap-4 sm:grid-cols-3 lg:grid-cols-4">
+                {visibleDocuments.map((document) => (
                   <li key={document.id}>
                     <DocumentCard
                       document={document}
+                      mode={modes[document.id || document.document_id || ""] ?? null}
+                      progress={
+                        progressById[document.id || document.document_id || ""] ?? null
+                      }
                       onRename={handleRename}
                       onDelete={handleDelete}
+                      onSetMode={handleSetMode}
                     />
                   </li>
                 ))}
@@ -434,6 +756,22 @@ export default function LibraryPage() {
       )}
 
       <AddContentModal open={addOpen} onClose={() => setAddOpen(false)} onAdded={handleAdded} />
+
+      <VoiceStudioModal
+        open={voiceStudioOpen}
+        voices={SHABERU_VOICE_CATALOG}
+        selectedId={player.voiceId}
+        autoDetect={autoDetect}
+        onToggleAutoDetect={(next) => {
+          setAutoDetect(next);
+          window.localStorage.setItem("shaberu.autodetect", String(next));
+        }}
+        onClose={() => setVoiceStudioOpen(false)}
+        onSelect={(id) => player.setVoiceId(id)}
+        // Cloned voices are preview-only for now: narration runs on the
+        // copyright-clean Kokoro catalog and on-device voices.
+        onCloned={() => undefined}
+      />
     </main>
   );
 }

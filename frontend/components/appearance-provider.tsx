@@ -79,7 +79,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
         runThemeWipe(
           () => setSettings(next),
           origin,
-          next.theme === "warm" ? "#F5EBDD" : "#000000",
+          next.theme === "warm" ? "#FDF9F3" : "#141310",
         );
         return;
       }

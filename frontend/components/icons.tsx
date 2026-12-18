@@ -334,3 +334,24 @@ export function CompassIcon(props: IconProps) {
     </svg>
   );
 }
+
+export function TimelineIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M6 4v16" />
+      <circle cx="6" cy="7" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="6" cy="12.5" r="1.6" fill="currentColor" stroke="none" />
+      <circle cx="6" cy="18" r="1.6" fill="currentColor" stroke="none" />
+      <path d="M10.5 7H19M10.5 12.5H17M10.5 18H19" />
+    </svg>
+  );
+}
+
+export function NotesIcon(props: IconProps) {
+  return (
+    <svg {...base(props)}>
+      <path d="M7 3.5h10a1.5 1.5 0 0 1 1.5 1.5v14a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V5A1.5 1.5 0 0 1 7 3.5Z" />
+      <path d="M9 8.5h6M9 12h6M9 15.5h3.5" />
+    </svg>
+  );
+}

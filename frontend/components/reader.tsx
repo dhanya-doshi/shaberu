@@ -4,7 +4,6 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { CompanionDrawer } from "@/components/companion-drawer";
 import { AppearanceSettingsModal } from "@/components/appearance-settings";
 import { useAppearance } from "@/components/appearance-provider";
 import { SleepTimerButton } from "@/components/sleep-timer-control";
@@ -20,22 +19,24 @@ import {
   ListIcon,
   MicIcon,
   MoreIcon,
+  NotesIcon,
   PaletteIcon,
   PauseIcon,
   PlayIcon,
   Skip15Icon,
-  SparklesIcon,
+  TimelineIcon,
   XIcon,
 } from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
 import { ReaderMoreDrawer } from "@/components/reader-more-drawer";
-import { RecapPanel } from "@/components/recap-panel";
 import {
   SelectionToolbar,
   type PendingSelection,
 } from "@/components/selection-toolbar";
 import { OdometerNumber } from "@/components/odometer-number";
-import { SpeedControl } from "@/components/speed-control";
+import { SpeedPopover } from "@/components/speed-control";
+import { StudyDrawer, type StudyTab } from "@/components/study-drawer";
+import { TimelineTree } from "@/components/timeline-tree";
 import { TocDrawer } from "@/components/toc-drawer";
 import { VoiceStudioModal } from "@/components/voice-studio-modal";
 import {
@@ -99,6 +100,12 @@ import {
   readResumePosition,
   type PlaybackPageSentences,
 } from "@/lib/playback";
+import {
+  countPageWords,
+  estimatePageSeconds,
+  formatTimelineClock,
+  type TimelineTocEntry,
+} from "@/lib/timeline";
 import { sliceSegmentsForWord, tokenizeSentence } from "@/lib/words";
 import {
   USAGE_HEARTBEAT_INTERVAL_MS,
@@ -1190,9 +1197,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [voices] = useState<VoicePreset[]>(SHABERU_VOICE_CATALOG);
   const [voiceOpen, setVoiceOpen] = useState(false);
   const [autoDetect, setAutoDetect] = useState(true);
-  const [companionOpen, setCompanionOpen] = useState(false);
   const [recap, setRecap] = useState<Recap | null>(null);
-  const [recapOpen, setRecapOpen] = useState(false);
   const [recapLoading, setRecapLoading] = useState(false);
   const [recapError, setRecapError] = useState<string | null>(null);
   const [offlinePages, setOfflinePages] = useState<number[]>([]);
@@ -1222,8 +1227,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
     message: string;
     tone: "success" | "error";
   } | null>(null);
+  const [timelineOpen, setTimelineOpen] = useState(false);
+  const [studyOpen, setStudyOpen] = useState(false);
+  const [studyTab, setStudyTab] = useState<StudyTab>("recap");
+  const [dockSpeedOpen, setDockSpeedOpen] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
   const selectionTimerRef = useRef<number | null>(null);
+  const dockSpeedRef = useRef<HTMLDivElement | null>(null);
   const isUserBrowsingRef = useRef(false);
   const lastReadingActivityRef = useRef(Date.now());
 
@@ -1262,6 +1272,43 @@ export function Reader({ book }: { book: DocumentDetail }) {
     },
     [],
   );
+
+  // Dismiss the dock speed popover on outside click or Escape.
+  useEffect(() => {
+    if (!dockSpeedOpen) return;
+    const onPointerDown = (event: MouseEvent | TouchEvent) => {
+      if (
+        dockSpeedRef.current &&
+        event.target instanceof Node &&
+        !dockSpeedRef.current.contains(event.target)
+      ) {
+        setDockSpeedOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setDockSpeedOpen(false);
+    };
+    document.addEventListener("mousedown", onPointerDown);
+    document.addEventListener("touchstart", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("mousedown", onPointerDown);
+      document.removeEventListener("touchstart", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [dockSpeedOpen]);
+
+  // The three-zone studio renders the timeline/study panels once — as fixed
+  // sidebars on desktop and as sheets on mobile — so exactly one instance is
+  // mounted at a time and neither double-fetches its data.
+  const [isDesktop, setIsDesktop] = useState(false);
+  useEffect(() => {
+    const mql = window.matchMedia("(min-width: 1024px)");
+    const update = () => setIsDesktop(mql.matches);
+    update();
+    mql.addEventListener("change", update);
+    return () => mql.removeEventListener("change", update);
+  }, []);
 
   const captureCleanSelection = useCallback(() => {
     if (mode !== "clean") return;
@@ -1454,8 +1501,86 @@ export function Reader({ book }: { book: DocumentDetail }) {
       ? `${API_URL}${pdfUrl}`
       : pdfUrl
     : null;
-  const toc = book.toc ?? [];
+  const toc = useMemo(() => book.toc ?? [], [book.toc]);
   const voiceId = player.voiceId;
+  const activeVoiceName =
+    SHABERU_VOICE_CATALOG.find((voice) => voice.id === voiceId)?.name ?? "Voice";
+
+  // --- OpenFolio timeline studio derived values --------------------------
+  const timelinePages = useMemo(
+    () =>
+      pages.map((entry, index) => ({
+        page: entry.page,
+        sentences: pageSentenceLists[index]?.sentences ?? [],
+      })),
+    [pages, pageSentenceLists],
+  );
+  // Chapters come from the embedded PDF outline; text documents fall back to
+  // their top-level heading blocks, and anything else is one full chapter.
+  const timelineToc = useMemo(() => {
+    if (toc.length > 0) return toc;
+    const entries: TimelineTocEntry[] = [];
+    for (const entry of pages) {
+      const heading = (entry.blocks ?? []).find(
+        (block) => block.block_type === "heading" && (block.level ?? 1) <= 2,
+      );
+      const title = String(heading?.text ?? "").trim();
+      if (title) entries.push({ title, page: entry.page });
+    }
+    return entries;
+  }, [toc, pages]);
+  // Estimated clock at the start of each page, from word counts at the
+  // default listening pace; feeds timeline nodes and the dock scrubber.
+  const timelinePageClocks = useMemo(() => {
+    const clocks: number[] = [];
+    let running = 0;
+    for (const entry of pageSentenceLists) {
+      clocks.push(running);
+      const words = entry.sentences.reduce(
+        (sum, sentence) => sum + countPageWords(sentence),
+        0,
+      );
+      running += estimatePageSeconds(words);
+    }
+    return clocks;
+  }, [pageSentenceLists]);
+  const timelineTotalSeconds = useMemo(() => {
+    const lastPage = pageSentenceLists[pageSentenceLists.length - 1];
+    const lastClock = timelinePageClocks[timelinePageClocks.length - 1] ?? 0;
+    if (!lastPage) return 0;
+    const words = lastPage.sentences.reduce(
+      (sum, sentence) => sum + countPageWords(sentence),
+      0,
+    );
+    return lastClock + estimatePageSeconds(words);
+  }, [pageSentenceLists, timelinePageClocks]);
+  const totalSentences = useMemo(
+    () => pageSentenceLists.reduce((sum, entry) => sum + entry.sentences.length, 0),
+    [pageSentenceLists],
+  );
+  const timelineActivePage =
+    providerActive && playbackPageIndex >= 0 && spokenSentence >= 0
+      ? (pages[playbackPageIndex]?.page ?? -1)
+      : -1;
+  const readingFraction =
+    totalSentences > 0
+      ? Math.min(
+          Math.max(
+            providerActive && globalSentence >= 0
+              ? globalSentence / totalSentences
+              : resumePage > 0
+                ? ((sentenceOffsets[
+                    Math.min(Math.max(resumePage, 1), Math.max(totalPages, 1)) - 1
+                  ] ?? 0) +
+                    resume.sentence) /
+                  totalSentences
+                : 0,
+            0,
+          ),
+          1,
+        )
+      : 0;
+  const elapsedSeconds = Math.round(timelineTotalSeconds * readingFraction);
 
   const refreshOffline = useCallback(async () => {
     try {
@@ -1945,24 +2070,39 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   };
 
-  const openRecap = async (autoplay: boolean) => {
-    setRecapOpen(true);
+  const loadRecap = async (): Promise<Recap | null> => {
     setRecapError(null);
-    if (recap) {
-      if (autoplay) await playNarration(recap);
-      return;
-    }
     setRecapLoading(true);
     try {
       const data = await getRecap(book.id);
       setRecap(data);
-      if (autoplay) await playNarration(data);
+      return data;
     } catch (cause) {
       setRecapError(errorMessage(cause));
+      return null;
     } finally {
       setRecapLoading(false);
     }
   };
+
+  // Unified study assistant: opens the tabbed Recap/Companion drawer and,
+  // for the recap tab, lazily loads (and optionally narrates) the grounded
+  // summary anchored to the current timeline position.
+  const openStudy = (tab: StudyTab, autoplayRecap = false) => {
+    setStudyTab(tab);
+    setStudyOpen(true);
+    if (tab !== "recap") return;
+    if (recap) {
+      if (autoplayRecap) void playNarration(recap);
+      return;
+    }
+    if (recapLoading) return;
+    void loadRecap().then((data) => {
+      if (autoplayRecap && data) void playNarration(data);
+    });
+  };
+
+  const openTimeline = () => setTimelineOpen((current) => !current);
 
   const handleCloned = () => {
     // Cloned voices are preview-only for now: narration runs on the
@@ -2238,19 +2378,45 @@ export function Reader({ book }: { book: DocumentDetail }) {
   };
 
   return (
-    <div className="reader min-h-screen bg-black pb-48">
+    <div
+      className={`reader min-h-screen bg-black pb-48 ${
+        timelineOpen ? "lg:pl-[300px]" : ""
+      } ${studyOpen ? "lg:pr-[340px]" : ""}`}
+    >
       <header className="sticky top-0 z-30 border-b border-line bg-black/95 backdrop-blur">
         <div className="mx-auto flex max-w-3xl items-center gap-1.5 px-3 py-2.5 sm:gap-2 sm:px-4 sm:py-3">
           <Link href="/" className="icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10" aria-label="Back to library">
             <ChevronLeftIcon className="h-4 w-4" />
           </Link>
           <div className="min-w-0 flex-1 px-1">
-            <p className="truncate text-[13px] font-semibold sm:text-sm">{title}</p>
-            <p className="truncate text-[10px] text-white/40 sm:text-[11px]">
-              {maxPage} pages ·{" "}
-              {mode === "clean" ? "Clean Text View" : `Document View · Page ${displayPage}`}
+            <p className="truncate font-headline text-[13px] font-semibold sm:text-sm">{title}</p>
+            <p className="truncate font-mono text-[10px] tabular-nums text-white/40 sm:text-[11px]">
+              {providerActive
+                ? `Timeline · ${formatTimelineClock(elapsedSeconds)} / ${formatTimelineClock(timelineTotalSeconds)}`
+                : `${maxPage} pages`}
+              {" · "}
+              {mode === "clean"
+                ? "Clean Text View"
+                : `Document View · Page ${displayPage}`}
             </p>
           </div>
+          {offline && (
+            <span className="hidden shrink-0 items-center gap-1 rounded-full border border-line bg-surface-low px-2.5 py-1 font-mono text-[10px] text-tertiary sm:inline-flex">
+              <CheckIcon className="h-3 w-3" />
+              Offline cached
+            </span>
+          )}
+          <button
+            type="button"
+            className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${
+              timelineOpen ? "border-accent/60 text-accent" : ""
+            }`}
+            aria-label="Reading timeline"
+            aria-expanded={timelineOpen}
+            onClick={openTimeline}
+          >
+            <TimelineIcon className="h-4 w-4" />
+          </button>
           <button
             type="button"
             className="icon-button hidden shrink-0 sm:inline-flex"
@@ -2274,6 +2440,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
           >
             <BookmarkIcon filled={Boolean(currentBookmark)} className="h-4 w-4" />
           </button>
+          <button
+            type="button"
+            className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${
+              studyOpen ? "border-accent/60 text-accent" : ""
+            }`}
+            aria-label="Study assistant: recap and companion"
+            aria-expanded={studyOpen}
+            onClick={() => {
+              if (studyOpen) setStudyOpen(false);
+              else openStudy("recap");
+            }}
+          >
+            <NotesIcon className="h-4 w-4" />
+          </button>
           {toc.length > 0 && (
             <button
               type="button"
@@ -2286,28 +2466,12 @@ export function Reader({ book }: { book: DocumentDetail }) {
           )}
           <button
             type="button"
-            className="icon-button hidden shrink-0 sm:inline-flex"
-            aria-label="Open recap"
-            onClick={() => void openRecap(false)}
-          >
-            <HeadphonesIcon className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
             data-tour="reader-voice"
             className="icon-button hidden shrink-0 sm:inline-flex"
             aria-label="Voice studio"
             onClick={() => setVoiceOpen(true)}
           >
             <MicIcon className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            className="icon-button hidden shrink-0 sm:inline-flex"
-            aria-label="AI Companion"
-            onClick={() => setCompanionOpen(true)}
-          >
-            <SparklesIcon className="h-4 w-4" />
           </button>
           <button
             type="button"
@@ -2340,8 +2504,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </p>
             <button
               type="button"
-              className="btn-primary mt-4 px-4 py-2.5 text-xs"
-              onClick={() => void openRecap(true)}
+              className="btn-primary mt-4 rounded-full px-4 py-2.5 text-xs"
+              onClick={() => openStudy("recap", true)}
             >
               <HeadphonesIcon className="h-4 w-4" />
               Listen to Recap
@@ -2449,7 +2613,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         )}
 
         {mode === "clean" ? (
-          <div className="space-y-5 pb-8 pt-2">
+          <div className="mx-auto w-full max-w-prose space-y-5 pb-8 pt-2">
             {pages.map((entry, index) => {
               const pageStart = sentenceOffsets[index] ?? 0;
               const pageEnd = sentenceOffsets[index + 1] ?? Infinity;
@@ -2462,6 +2626,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   id={`page-${entry.page}`}
                   data-page-container={entry.page}
                 >
+                  <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/30">
+                    Page {entry.page} · Timeline{" "}
+                    {formatTimelineClock(timelinePageClocks[index] ?? 0)}
+                  </p>
                   <PageParagraphs
                     page={entry.page}
                     text={entry.text}
@@ -2575,41 +2743,104 @@ export function Reader({ book }: { book: DocumentDetail }) {
       </main>
 
       <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 backdrop-blur safe-bottom">
-        <div className="mx-auto max-w-3xl px-4 pb-3 pr-24 pt-3">
-          <div className="flex items-center justify-between gap-4">
-            <button
-              type="button"
-              className="icon-button h-11 w-11"
-              aria-label="Skip back 15 seconds"
-              onClick={() => player.skip(-15)}
+        <div
+          className={`mx-auto max-w-3xl px-4 pb-3 pt-3 ${
+            timelineOpen ? "lg:pl-[300px]" : ""
+          } ${studyOpen ? "lg:pr-[340px]" : ""}`}
+        >
+          {/* Progress scrubber with tabular estimated elapsed / total */}
+          <div className="flex items-center gap-2.5">
+            <span className="shrink-0 font-mono text-mono-sm tabular-nums text-white/45">
+              {formatTimelineClock(elapsedSeconds)}
+            </span>
+            <div
+              className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-variant/60"
+              role="progressbar"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={Math.round(readingFraction * 100)}
+              aria-label="Reading progress"
             >
-              <Skip15Icon back className="h-6 w-6" />
-            </button>
+              <div
+                className="h-full rounded-full bg-accent transition-[width] duration-500"
+                style={{ width: `${Math.round(readingFraction * 100)}%` }}
+              />
+            </div>
+            <span className="shrink-0 font-mono text-mono-sm tabular-nums text-white/45">
+              {formatTimelineClock(timelineTotalSeconds)}
+            </span>
+          </div>
 
-            <button
-              type="button"
-              onClick={() => void handlePlay()}
-              disabled={player.loading}
-              aria-label={player.playing ? "Pause" : "Play"}
-              className="flex h-14 w-14 items-center justify-center rounded-full bg-accent text-white shadow-glow transition hover:bg-accent-strong disabled:opacity-50"
-            >
-              {player.loading ? (
-                <span className="h-5 w-5 animate-spin rounded-full border-2 border-white/40 border-t-white" />
-              ) : player.playing ? (
-                <PauseIcon className="h-6 w-6" />
-              ) : (
-                <PlayIcon className="ml-0.5 h-6 w-6" />
+          {/* Speed pill · transport · voice selector */}
+          <div ref={dockSpeedRef} className="relative mt-2.5 grid grid-cols-3 items-center gap-2">
+            <div className="justify-self-start">
+              <button
+                type="button"
+                className="inline-flex min-h-11 items-center rounded-full border border-line bg-surface-low px-3.5 py-2 font-mono text-mono-sm tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent"
+                aria-label={`Playback speed ${player.rate.toFixed(2)} times`}
+                aria-expanded={dockSpeedOpen}
+                onClick={() => setDockSpeedOpen((open) => !open)}
+              >
+                {player.rate.toFixed(2)}x
+              </button>
+              {dockSpeedOpen && (
+                <SpeedPopover
+                  rate={player.rate}
+                  onChange={player.setRate}
+                  className="absolute bottom-full left-0 z-50 mb-3 w-64 max-w-[calc(100vw-1.5rem)]"
+                />
               )}
-            </button>
+            </div>
 
-            <button
-              type="button"
-              className="icon-button h-11 w-11"
-              aria-label="Skip forward 15 seconds"
-              onClick={() => player.skip(15)}
-            >
-              <Skip15Icon className="h-6 w-6" />
-            </button>
+            <div className="flex items-center justify-self-center">
+              <button
+                type="button"
+                className="icon-button h-11 w-11"
+                aria-label="Skip back 15 seconds"
+                onClick={() => player.skip(-15)}
+              >
+                <Skip15Icon back className="h-6 w-6" />
+              </button>
+
+              <button
+                type="button"
+                onClick={() => void handlePlay()}
+                disabled={player.loading}
+                aria-label={player.playing ? "Pause" : "Play"}
+                className="mx-1 flex h-14 w-14 items-center justify-center rounded-full bg-accent shadow-glow transition hover:bg-accent-strong disabled:opacity-50"
+              >
+                {player.loading ? (
+                  <span className="h-5 w-5 animate-spin rounded-full border-2 border-white/40 border-t-white" />
+                ) : player.playing ? (
+                  <PauseIcon className="h-6 w-6" />
+                ) : (
+                  <PlayIcon className="ml-0.5 h-6 w-6" />
+                )}
+              </button>
+
+              <button
+                type="button"
+                className="icon-button h-11 w-11"
+                aria-label="Skip forward 15 seconds"
+                onClick={() => player.skip(15)}
+              >
+                <Skip15Icon className="h-6 w-6" />
+              </button>
+            </div>
+
+            <div className="justify-self-end">
+              <button
+                type="button"
+                className="inline-flex min-h-11 items-center gap-1.5 rounded-full border border-line bg-surface-low px-3 py-2 text-white/75 transition hover:border-accent/60 hover:text-accent"
+                aria-label="Open voice studio"
+                onClick={() => setVoiceOpen(true)}
+              >
+                <MicIcon className="h-4 w-4 shrink-0" />
+                <span className="hidden max-w-24 truncate font-label text-label-sm sm:inline">
+                  {activeVoiceName}
+                </span>
+              </button>
+            </div>
           </div>
 
           <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
@@ -2721,8 +2952,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
         </div>
       )}
 
-      <SpeedControl rate={player.rate} onChange={player.setRate} />
-
       <AppearanceSettingsModal
         open={appearanceOpen}
         onClose={() => setAppearanceOpen(false)}
@@ -2762,9 +2991,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onAutoSkipReset={resetAutoSkipOverrides}
         onTitleChange={setTitle}
         onOpenToc={toc.length > 0 ? () => setTocOpen(true) : undefined}
-        onOpenRecap={() => void openRecap(false)}
+        onOpenRecap={() => openStudy("recap")}
         onOpenVoice={() => setVoiceOpen(true)}
-        onOpenCompanion={() => setCompanionOpen(true)}
+        onOpenCompanion={() => openStudy("companion")}
       />
 
       <TocDrawer
@@ -2775,24 +3004,85 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onSelect={(target) => goToPage(target)}
       />
 
-      <RecapPanel
-        open={recapOpen}
-        loading={recapLoading}
-        recap={recap}
-        error={recapError}
-        onClose={() => setRecapOpen(false)}
-        onPlay={() => {
-          if (recap) void playNarration(recap);
-        }}
-      />
+      {/* Immersive 3-stage reading timeline: fixed sidebar on desktop,
+          sheet on mobile; exclusive chapters → pages → sentences drill-down. */}
+      {timelineOpen && isDesktop && (
+        <aside
+          aria-label="Document reading timeline"
+          className="fixed bottom-0 left-0 top-0 z-40 hidden w-[300px] flex-col border-r border-line bg-black/95 px-4 pb-44 pt-4 backdrop-blur lg:flex"
+        >
+          <TimelineTree
+            toc={timelineToc}
+            pages={timelinePages}
+            pageClocks={timelinePageClocks}
+            bookmarks={bookmarks}
+            highlights={highlights}
+            currentPage={displayPage}
+            activePage={timelineActivePage}
+            activeSentence={timelineActivePage >= 0 ? spokenSentence : -1}
+            onSelectPage={(page) => goToPage(page)}
+            onPlaySentence={(page, sentenceIndex) =>
+              jumpToSentence(page, sentenceIndex)
+            }
+            onClose={() => setTimelineOpen(false)}
+            variant="sidebar"
+          />
+        </aside>
+      )}
+      {timelineOpen && !isDesktop && (
+        <div
+          className="fixed inset-0 z-50 lg:hidden"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Reading timeline"
+        >
+          <button
+            type="button"
+            aria-label="Close timeline"
+            className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+            onClick={() => setTimelineOpen(false)}
+          />
+          <section className="absolute inset-y-0 left-0 flex w-[85%] max-w-[320px] flex-col border-r border-line bg-black px-4 pb-6 pt-4">
+            <TimelineTree
+              toc={timelineToc}
+              pages={timelinePages}
+              pageClocks={timelinePageClocks}
+              bookmarks={bookmarks}
+              highlights={highlights}
+              currentPage={displayPage}
+              activePage={timelineActivePage}
+              activeSentence={timelineActivePage >= 0 ? spokenSentence : -1}
+              onSelectPage={(page) => goToPage(page)}
+              onPlaySentence={(page, sentenceIndex) =>
+                jumpToSentence(page, sentenceIndex)
+              }
+              onClose={() => setTimelineOpen(false)}
+              variant="sheet"
+            />
+          </section>
+        </div>
+      )}
 
-      <CompanionDrawer
-        open={companionOpen}
-        documentId={book.id}
-        title={title}
-        voiceId={voiceId}
-        onClose={() => setCompanionOpen(false)}
-      />
+      {/* Unified tabbed study assistant: Recap + Companion chat. */}
+      {studyOpen && (
+        <StudyDrawer
+          open={studyOpen}
+          variant={isDesktop ? "sidebar" : "sheet"}
+          tab={studyTab}
+          onTabChange={setStudyTab}
+          onClose={() => setStudyOpen(false)}
+          recap={recap}
+          recapLoading={recapLoading}
+          recapError={recapError}
+          onRefreshRecap={() => void loadRecap()}
+          onPlayRecap={() => {
+            if (recap) void playNarration(recap);
+          }}
+          documentId={book.id}
+          title={title}
+          voiceId={voiceId}
+        />
+      )}
 
       <VoiceStudioModal
         open={voiceOpen}

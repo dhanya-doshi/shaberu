@@ -277,6 +277,16 @@ export function readCachedDocumentPages(id: string): PageText[] | null {
   return record ? record.pages : null;
 }
 
+/**
+ * Read only the saved reading progress for one document (page/sentence),
+ * used by the library cards and the "Continue listening" banner without
+ * paying the cost of parsing the cached page snapshots.
+ */
+export function readDocumentProgress(id: string): Progress | null {
+  const record = readCachedDocumentRecord(id);
+  return record?.progress ?? null;
+}
+
 /** Persist just the page text for a document while keeping its metadata. */
 export function writeCachedDocumentPages(id: string, pages: PageText[]): void {
   const cleanId = (id ?? "").trim();

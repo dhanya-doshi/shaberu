@@ -26,15 +26,18 @@ class MemoryStorage {
 }
 
 describe("appearance settings", () => {
-  it("exposes the five Google Fonts reader options", () => {
+  it("exposes the Google Fonts reader options with Source Serif 4 first", () => {
     expect(READER_FONTS.map((font) => font.label)).toEqual([
+      "Source Serif 4",
       "Inter",
       "Literata",
       "Atkinson Hyperlegible",
       "Merriweather",
       "JetBrains Mono",
     ]);
+    expect(readerFontFamily("source-serif")).toContain("Source Serif 4");
     expect(readerFontFamily("literata")).toContain("Literata");
+    expect(DEFAULT_APPEARANCE.font).toBe("source-serif");
   });
 
   it("normalizes colors and clamps font sizes", () => {
