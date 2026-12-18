@@ -81,8 +81,10 @@ export function MiniPlayer() {
 
   const info = (
     <div className="min-w-0 text-left">
-      <p className="truncate text-[13px] font-semibold text-white sm:text-sm">{title}</p>
-      <p className="mt-0.5 truncate text-[10px] uppercase tracking-[0.14em] text-white/45 sm:text-[11px]">
+      <p className="truncate font-headline text-[13px] font-semibold text-white sm:text-sm">
+        {title}
+      </p>
+      <p className="mt-0.5 truncate font-mono text-[10px] tabular-nums text-white/45 sm:text-[11px]">
         {position}
       </p>
     </div>

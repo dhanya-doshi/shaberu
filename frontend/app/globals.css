@@ -2,30 +2,49 @@
 @tailwind components;
 @tailwind utilities;
 
+/* ---------------------------------------------------------------------
+ * OpenFolio design system tokens.
+ *
+ * The dark theme maps the OpenFolio "dark" palette (deep charcoal paper,
+ * rose-crimson primary, warm ochre secondary); the Warm theme maps the
+ * "light" palette (ivory paper #FDF9F3, crimson ink #760009, burnt ochre
+ * #9B4500). Every component reads these variables, so a theme switch
+ * repaints the whole folio without per-component branching.
+ * ------------------------------------------------------------------- */
 :root {
   color-scheme: dark;
-  --shaberu-bg-rgb: 0 0 0;
-  --shaberu-ink-rgb: 255 255 255;
-  --shaberu-line-rgb: 17 17 17;
-  --shaberu-accent-rgb: 59 130 246;
-  --shaberu-accent-strong-rgb: 37 99 235;
-  --shaberu-on-accent-rgb: 255 255 255;
-  --reader-cursor: #3b82f6;
-  --reader-cursor-soft: rgba(59, 130, 246, 0.28);
-  --shaberu-selection-bg: rgba(59, 130, 246, 0.32);
+  --shaberu-bg-rgb: 20 19 16;
+  --shaberu-ink-rgb: 230 226 220;
+  --shaberu-line-rgb: 89 65 62;
+  --shaberu-accent-rgb: 255 180 172;
+  --shaberu-accent-strong-rgb: 232 154 146;
+  --shaberu-on-accent-rgb: 105 0 7;
+  --shaberu-secondary-rgb: 255 182 142;
+  --shaberu-tertiary-rgb: 148 204 255;
+  --shaberu-surface-low-rgb: 28 28 24;
+  --shaberu-surface-variant-rgb: 89 65 62;
+  --reader-cursor: #ffb68e;
+  --reader-cursor-soft: rgba(255, 182, 142, 0.28);
+  --shaberu-selection-bg: rgba(255, 180, 172, 0.3);
   /* Keep runtime checks happy even if react-pdf's CSS chunk loads late. */
   --react-pdf-text-layer: 1;
 }
 
 html[data-theme="warm"] {
   color-scheme: light;
-  --shaberu-bg-rgb: 245 235 221;
-  --shaberu-ink-rgb: 42 28 17;
-  --shaberu-line-rgb: 217 196 165;
-  --shaberu-accent-rgb: 168 78 11;
-  --shaberu-accent-strong-rgb: 138 62 8;
-  --shaberu-on-accent-rgb: 255 249 240;
-  --shaberu-selection-bg: rgba(217, 119, 6, 0.28);
+  --shaberu-bg-rgb: 253 249 243;
+  --shaberu-ink-rgb: 28 28 24;
+  --shaberu-line-rgb: 225 191 187;
+  --shaberu-accent-rgb: 118 0 9;
+  --shaberu-accent-strong-rgb: 153 27 27;
+  --shaberu-on-accent-rgb: 255 255 255;
+  --shaberu-secondary-rgb: 155 69 0;
+  --shaberu-tertiary-rgb: 0 58 92;
+  --shaberu-surface-low-rgb: 247 243 237;
+  --shaberu-surface-variant-rgb: 254 218 214;
+  --reader-cursor: #9b4500;
+  --reader-cursor-soft: rgba(155, 69, 0, 0.24);
+  --shaberu-selection-bg: rgba(155, 69, 0, 0.26);
 }
 
 html,
@@ -42,12 +61,8 @@ body {
 }
 
 ::selection {
-  background: rgba(59, 130, 246, 0.32);
+  background: var(--shaberu-selection-bg);
   color: inherit;
-}
-
-html[data-theme="warm"] ::selection {
-  background: rgba(217, 119, 6, 0.28);
 }
 
 body {
@@ -61,10 +76,11 @@ html[data-theme="warm"] .bg-black\/80 {
   background-color: rgb(42 25 10 / 0.58);
 }
 
-/* Buttons on accent fills always keep light-on-accent contrast in Warm mode. */
-html[data-theme="warm"] .bg-accent,
-html[data-theme="warm"] .bg-accent-strong,
-html[data-theme="warm"] .btn-primary {
+/* Buttons on accent fills always keep the palette's on-accent ink, in both
+ * themes (crimson fill → white ink; rose fill → deep maroon ink). */
+.bg-accent,
+.bg-accent-strong,
+.btn-primary {
   color: rgb(var(--shaberu-on-accent-rgb));
 }
 
@@ -510,13 +526,7 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
 /* Selection colors match the active theme in both reader and PDF text. */
 .textLayer ::selection,
 .pdf-page-frame .textLayer ::selection {
-  background: rgba(59, 130, 246, 0.32) !important;
-  color: inherit;
-}
-
-html[data-theme="warm"] .textLayer ::selection,
-html[data-theme="warm"] .pdf-page-frame .textLayer ::selection {
-  background: rgba(217, 119, 6, 0.28) !important;
+  background: var(--shaberu-selection-bg) !important;
   color: inherit;
 }
 
@@ -1259,5 +1269,13 @@ html[data-theme="warm"] .pdf-page-frame .textLayer ::selection {
 
   .depth-carousel-card {
     transition: none !important;
+  }
+
+  /* OpenFolio timeline carousel and study drawer surfaces stay calm. */
+  [data-timeline-stage] button,
+  [data-study-panel],
+  [data-study-panel] * {
+    transition: none !important;
+    animation: none !important;
   }
 }

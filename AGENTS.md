@@ -54,6 +54,16 @@ chore(repo): initialize CI pipeline
 Allowed types include `feat`, `fix`, `chore`, `docs`, `test`, `refactor`,
 `perf`, `build`, and `ci`.
 
+## 6. Follow the UI design system
+
+Before changing anything under `frontend/` (pages, components, theme tokens,
+Tailwind config, or global CSS), read **`docs/UI_DESIGN.md`**. It is the
+canonical, persistent design context for Shaberu's OpenFolio design system:
+color/typography/spacing/motion tokens, the screen map (Library & Import Hub,
+Active Reader timeline studio, Study Assistant, audio dock), the component
+inventory, and the ground rules for accessible, theme-token-driven UI. Keep
+that file in sync when the design system changes.
+
 ## Enforcement
 
 - CI runs on every Pull Request to `main` (see `.github/workflows/ci.yml`).
