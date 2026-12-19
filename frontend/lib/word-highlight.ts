@@ -33,10 +33,10 @@ export function wordHighlightId(
 function clearDomHighlight(): void {
   if (typeof document === "undefined") return;
   const previous = document.querySelectorAll<HTMLElement>(
-    ".reader-word-active",
+    ".reader-word.is-speaking",
   );
   for (const element of previous) {
-    element.classList.remove("reader-word-active");
+    element.classList.remove("is-speaking");
     element.style.removeProperty("color");
   }
 }
@@ -50,7 +50,7 @@ function applyDomHighlight(position: ActiveWordPosition): void {
   )}"]`;
   const target = document.querySelector<HTMLElement>(selector);
   if (!target) return;
-  target.classList.add("reader-word-active");
+  target.classList.add("is-speaking");
   if (position.color) target.style.color = position.color;
 }
 

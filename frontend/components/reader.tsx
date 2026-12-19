@@ -4,9 +4,7 @@ import Link from "next/link";
 import dynamic from "next/dynamic";
 import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import { AppearanceSettingsModal } from "@/components/appearance-settings";
 import { useAppearance } from "@/components/appearance-provider";
-import { SleepTimerButton } from "@/components/sleep-timer-control";
 import {
   ArrowDownIcon,
   BookIcon,
@@ -14,16 +12,14 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
-  DownloadIcon,
   HeadphonesIcon,
   ListIcon,
-  MicIcon,
   MoreIcon,
+  NextSentenceIcon,
   NotesIcon,
-  PaletteIcon,
   PauseIcon,
   PlayIcon,
-  Skip15Icon,
+  PreviousSentenceIcon,
   TimelineIcon,
   XIcon,
 } from "@/components/icons";
@@ -1131,8 +1127,9 @@ function liveReadingPhrase(sentence: string, wordIndex: number): string {
 }
 
 /**
- * Live-reading phrase text. Subscribes to active-word DOM updates on its own,
- * so word ticks only re-render this small pill span rather than the book.
+ * Live-reading phrase text. Word ticks update the span's textContent directly
+ * through the active-word subscription, so playback never triggers a React
+ * state update — not even in this small pill.
  */
 function LiveReadingPhrase({
   sentence,
@@ -1143,26 +1140,31 @@ function LiveReadingPhrase({
   page: number;
   sentenceIndex: number;
 }) {
-  const [wordIndex, setWordIndex] = useState(0);
+  const spanRef = useRef<HTMLSpanElement | null>(null);
   useEffect(() => {
     const sync = (
       position: { page: number; sentence: number; wordIndex: number } | null,
     ) => {
-      if (
+      const node = spanRef.current;
+      if (!node) return;
+      const wordIndex =
         position &&
         position.page === page &&
         position.sentence === sentenceIndex
-      ) {
-        setWordIndex(position.wordIndex);
-      } else {
-        setWordIndex(0);
-      }
+          ? position.wordIndex
+          : 0;
+      const phrase = liveReadingPhrase(sentence, wordIndex);
+      const next = `“${phrase || "…"}”`;
+      if (node.textContent !== next) node.textContent = next;
     };
     sync(getActiveWord());
     return subscribeActiveWord(sync);
-  }, [page, sentenceIndex]);
-  const phrase = liveReadingPhrase(sentence, wordIndex);
-  return <span className="text-white/90">“{phrase || "…"}”</span>;
+  }, [page, sentence, sentenceIndex]);
+  return (
+    <span ref={spanRef} className="text-white/90">
+      “{liveReadingPhrase(sentence, 0) || "…"}”
+    </span>
+  );
 }
 
 export function Reader({ book }: { book: DocumentDetail }) {
@@ -1212,7 +1214,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [resumeReady, setResumeReady] = useState(false);
   const [title, setTitle] = useState(book.title);
   const [moreOpen, setMoreOpen] = useState(false);
-  const [appearanceOpen, setAppearanceOpen] = useState(false);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [annotationsLoading, setAnnotationsLoading] = useState(true);
@@ -2384,6 +2385,19 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setAutoSkipOverrides(removeAutoSkipOverrides(book.id));
   };
 
+  // Clean Text View is windowed around the displayed page instead of mounting
+  // every page's word spans. A 500+ page PDF therefore renders ~3 pages of DOM
+  // while navigation, search, resume and auto-scroll still target real page /
+  // sentence ids (the target page mounts as soon as currentPage changes).
+  const cleanWindowStart = Math.max(
+    0,
+    Math.min(
+      (displayPageIndex >= 0 ? displayPageIndex : 0) - 1,
+      Math.max(pages.length - 3, 0),
+    ),
+  );
+  const cleanWindowPages = pages.slice(cleanWindowStart, cleanWindowStart + 3);
+
   return (
     <div
       className={`reader min-h-screen bg-black pb-48 ${
@@ -2426,14 +2440,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </button>
           <button
             type="button"
-            className="icon-button hidden shrink-0 sm:inline-flex"
-            aria-label="Appearance settings"
-            onClick={() => setAppearanceOpen(true)}
-          >
-            <PaletteIcon className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
             data-tour="reader-bookmark"
             className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${currentBookmark ? "text-accent" : ""}`}
             aria-label={
@@ -2461,34 +2467,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
           >
             <NotesIcon className="h-4 w-4" />
           </button>
-          {toc.length > 0 && (
-            <button
-              type="button"
-              className="icon-button hidden shrink-0 sm:inline-flex"
-              aria-label="Table of contents"
-              onClick={() => setTocOpen(true)}
-            >
-              <ListIcon className="h-4 w-4" />
-            </button>
-          )}
-          <button
-            type="button"
-            data-tour="reader-voice"
-            className="icon-button hidden shrink-0 sm:inline-flex"
-            aria-label="Voice studio"
-            onClick={() => setVoiceOpen(true)}
-          >
-            <MicIcon className="h-4 w-4" />
-          </button>
-          <button
-            type="button"
-            className="icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10"
-            aria-label="More"
-            aria-haspopup="dialog"
-            onClick={() => setMoreOpen(true)}
-          >
-            <MoreIcon className="h-4 w-4" />
-          </button>
         </div>
       </header>
 
@@ -2498,7 +2476,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onTouchEnd={captureCleanSelection}
       >
         {resumePage > 0 && (
-          <section className="mt-5 overflow-hidden rounded-2xl border border-accent/40 bg-gradient-to-r from-accent/15 via-black to-black p-5">
+          <section className="mt-5 overflow-hidden rounded-2xl border border-accent/40 bg-surface-low p-5">
             <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-accent">
               Welcome back
             </p>
@@ -2621,7 +2599,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
         {mode === "clean" ? (
           <div className="mx-auto w-full max-w-prose space-y-5 pb-8 pt-2">
-            {pages.map((entry, index) => {
+            {cleanWindowPages.map((entry, windowIndex) => {
+              const index = cleanWindowStart + windowIndex;
               const pageStart = sentenceOffsets[index] ?? 0;
               const pageEnd = sentenceOffsets[index + 1] ?? Infinity;
               const ownsActive =
@@ -2749,23 +2728,60 @@ export function Reader({ book }: { book: DocumentDetail }) {
         )}
       </main>
 
+      {/* Immersive single-row audio dock: 36px voice avatar, transport, inline
+          timeline scrubber + page position, speed and More. Offline download
+          and the sleep timer live in the More drawer. */}
       <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 safe-bottom">
         <div
-          className={`mx-auto max-w-3xl px-4 pb-3 pt-3 ${
+          className={`mx-auto flex h-16 max-w-3xl items-center gap-1 px-2.5 sm:gap-1.5 sm:px-4 ${
             timelineOpen ? "lg:pl-[300px]" : ""
           } ${studyOpen ? "lg:pr-[340px]" : ""}`}
         >
-          {/* Voice avatar · progress scrubber with tabular elapsed / total */}
-          <div className="flex items-center gap-2.5">
-            <VoicePicker
-              selectedId={player.voiceId}
-              onSelect={player.setVoiceId}
-              showName
-              className="shrink-0"
-            />
-            <span className="shrink-0 font-mono text-mono-sm tabular-nums text-white/45">
-              {formatTimelineClock(elapsedSeconds)}
-            </span>
+          <VoicePicker
+            selectedId={player.voiceId}
+            onSelect={player.setVoiceId}
+            className="shrink-0"
+          />
+
+          <span className="mx-0.5 hidden h-6 w-px shrink-0 bg-line sm:block" aria-hidden="true" />
+
+          <div className="flex shrink-0 items-center gap-0.5">
+            <button
+              type="button"
+              className="icon-button h-9 w-9"
+              aria-label="Previous sentence"
+              disabled={!player.hasQueue}
+              onClick={() => player.previousSentence()}
+            >
+              <PreviousSentenceIcon className="h-4 w-4" />
+            </button>
+            <button
+              type="button"
+              onClick={() => void handlePlay()}
+              disabled={player.loading}
+              aria-label={player.playing ? "Pause" : "Play"}
+              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50"
+            >
+              {player.loading ? (
+                <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
+              ) : player.playing ? (
+                <PauseIcon className="h-5 w-5" />
+              ) : (
+                <PlayIcon className="ml-0.5 h-5 w-5" />
+              )}
+            </button>
+            <button
+              type="button"
+              className="icon-button h-9 w-9"
+              aria-label="Next sentence"
+              disabled={!player.hasQueue}
+              onClick={() => player.nextSentence()}
+            >
+              <NextSentenceIcon className="h-4 w-4" />
+            </button>
+          </div>
+
+          <div className="flex min-w-0 flex-1 items-center gap-2 px-1 sm:px-2">
             <div
               className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-variant/60"
               role="progressbar"
@@ -2782,123 +2798,39 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 }}
               />
             </div>
-            <span className="shrink-0 font-mono text-mono-sm tabular-nums text-white/45">
-              {formatTimelineClock(timelineTotalSeconds)}
+            <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-white/45 sm:text-[11px]">
+              Page <OdometerNumber value={displayPage} />/<OdometerNumber value={maxPage} />
             </span>
           </div>
 
-          {/* Speed pill · transport · voice selector */}
-          <div ref={dockSpeedRef} className="relative mt-2.5 grid grid-cols-3 items-center gap-2">
-            <div className="justify-self-start">
-              <button
-                type="button"
-                className="inline-flex min-h-11 items-center rounded-full border border-line bg-surface-low px-3.5 py-2 font-mono text-mono-sm tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent"
-                aria-label={`Playback speed ${player.rate.toFixed(2)} times`}
-                aria-expanded={dockSpeedOpen}
-                onClick={() => setDockSpeedOpen((open) => !open)}
-              >
-                {player.rate.toFixed(2)}x
-              </button>
-              {dockSpeedOpen && (
-                <SpeedPopover
-                  rate={player.rate}
-                  onChange={player.setRate}
-                  className="absolute bottom-full left-0 z-50 mb-3 w-64 max-w-[calc(100vw-1.5rem)]"
-                />
-              )}
-            </div>
-
-            <div className="flex items-center justify-self-center">
-              <button
-                type="button"
-                className="icon-button h-11 w-11"
-                aria-label="Skip back 15 seconds"
-                onClick={() => player.skip(-15)}
-              >
-                <Skip15Icon back className="h-6 w-6" />
-              </button>
-
-              <button
-                type="button"
-                onClick={() => void handlePlay()}
-                disabled={player.loading}
-                aria-label={player.playing ? "Pause" : "Play"}
-                className="mx-1 flex h-14 w-14 items-center justify-center rounded-full bg-accent shadow-glow transition hover:bg-accent-strong disabled:opacity-50"
-              >
-                {player.loading ? (
-                  <span className="h-5 w-5 animate-spin rounded-full border-2 border-white/40 border-t-white" />
-                ) : player.playing ? (
-                  <PauseIcon className="h-6 w-6" />
-                ) : (
-                  <PlayIcon className="ml-0.5 h-6 w-6" />
-                )}
-              </button>
-
-              <button
-                type="button"
-                className="icon-button h-11 w-11"
-                aria-label="Skip forward 15 seconds"
-                onClick={() => player.skip(15)}
-              >
-                <Skip15Icon className="h-6 w-6" />
-              </button>
-            </div>
-
-            {/* The voice picker lives beside the scrubber above; this slot stays
-                empty so the transport remains centered at every width. */}
-            <div aria-hidden="true" />
+          <div ref={dockSpeedRef} className="relative shrink-0">
+            <button
+              type="button"
+              className="inline-flex h-9 items-center rounded-full border border-line bg-surface-low px-2.5 font-mono text-[11px] tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent"
+              aria-label={`Playback speed ${player.rate.toFixed(2)} times`}
+              aria-expanded={dockSpeedOpen}
+              onClick={() => setDockSpeedOpen((open) => !open)}
+            >
+              {player.rate.toFixed(2)}x
+            </button>
+            {dockSpeedOpen && (
+              <SpeedPopover
+                rate={player.rate}
+                onChange={player.setRate}
+                className="absolute bottom-full right-0 z-50 mb-3 w-64 max-w-[calc(100vw-1.5rem)]"
+              />
+            )}
           </div>
 
-          <div className="mt-3 flex flex-col gap-2 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
-            <div className="flex min-w-0 items-center gap-2">
-              <button
-                type="button"
-                onClick={() => void downloadChapter()}
-                disabled={downloading || offline}
-                className="inline-flex min-h-11 min-w-0 items-center gap-2 rounded-lg border border-line px-2.5 py-2 text-[11px] font-medium text-white/75 transition hover:border-accent/60 hover:text-accent disabled:opacity-60 sm:min-h-0"
-              >
-                {offline ? (
-                  <CheckIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
-                ) : (
-                  <DownloadIcon className="h-3.5 w-3.5 shrink-0" />
-                )}
-                <span className="truncate">
-                  {downloading ? "Saving…" : offline ? "Chapter saved offline" : "Download Chapter for Offline"}
-                </span>
-              </button>
-              <SleepTimerButton className="shrink-0" />
-            </div>
-
-            <div className="flex shrink-0 items-center justify-between gap-1 sm:justify-end">
-              <button
-                type="button"
-                className="icon-button h-9 w-9"
-                aria-label="Previous page"
-                disabled={displayPage <= 1}
-                onClick={() => goToPage(displayPage - 1, { browsing: true })}
-              >
-                <ChevronLeftIcon className="h-4 w-4" />
-              </button>
-              <span className="w-14 text-center text-[11px] text-white/50">
-                <OdometerNumber value={displayPage} /> / <OdometerNumber value={maxPage} />
-              </span>
-              <button
-                type="button"
-                className="icon-button h-9 w-9"
-                aria-label="Next page"
-                disabled={displayPage >= maxPage}
-                onClick={() => goToPage(displayPage + 1, { browsing: true })}
-              >
-                <ChevronRightIcon className="h-4 w-4" />
-              </button>
-            </div>
-          </div>
-
-          {player.label && (
-            <p className="mt-2 truncate text-center text-[10px] text-white/30">
-              {player.label}
-            </p>
-          )}
+          <button
+            type="button"
+            className="icon-button h-9 w-9 shrink-0"
+            aria-label="More"
+            aria-haspopup="dialog"
+            onClick={() => setMoreOpen(true)}
+          >
+            <MoreIcon className="h-4 w-4" />
+          </button>
         </div>
       </div>
 
@@ -2906,7 +2838,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         <div
           className="pointer-events-none fixed inset-x-0 z-50 flex justify-center px-4"
           style={{
-            bottom: "calc(10.75rem + env(safe-area-inset-bottom, 0px))",
+            bottom: "calc(5.25rem + env(safe-area-inset-bottom, 0px))",
           }}
         >
           <button
@@ -2914,16 +2846,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
             onClick={scrollToActiveReading}
             aria-label={`Return to live reading, page ${player.currentPage}`}
             title="Back to live reading"
-            className="live-reading-pill pointer-events-auto flex min-h-11 max-w-full items-center gap-2.5 rounded-full border border-accent/50 bg-black/90 px-3 py-2 text-left text-[11px] text-white shadow-2xl backdrop-blur transition hover:border-accent hover:bg-black active:scale-[0.98] sm:gap-3 sm:px-4 sm:text-xs"
+            className="live-reading-pill pointer-events-auto flex min-h-11 max-w-full items-center gap-2.5 rounded-full border border-accent/50 bg-black/95 px-3 py-2 text-left text-[11px] text-white shadow-2xl transition hover:border-accent hover:bg-black active:scale-[0.98] sm:gap-3 sm:px-4 sm:text-xs"
           >
-            <span
-              className="live-reading-pulse flex h-4 shrink-0 items-end gap-[2px]"
-              aria-hidden="true"
-            >
-              <span />
-              <span />
-              <span />
-            </span>
+            <span className="live-reading-dot" aria-hidden="true" />
             <span className="min-w-0 truncate">
               <span className="font-medium text-accent">Reading:</span>{" "}
               <LiveReadingPhrase
@@ -2947,7 +2872,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           className="pointer-events-none fixed inset-x-0 bottom-32 z-[70] flex justify-center px-4"
         >
           <div
-            className={`animate-fade-in rounded-full border px-4 py-2 text-xs shadow-2xl backdrop-blur ${
+            className={`animate-fade-in rounded-full border px-4 py-2 text-xs shadow-2xl ${
               toast.tone === "error"
                 ? "border-red-400/40 bg-red-950/90 text-red-100"
                 : "border-accent/40 bg-black/95 text-white"
@@ -2957,11 +2882,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </div>
         </div>
       )}
-
-      <AppearanceSettingsModal
-        open={appearanceOpen}
-        onClose={() => setAppearanceOpen(false)}
-      />
 
       {pendingSelection && (
         <SelectionToolbar
@@ -3000,6 +2920,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onOpenRecap={() => openStudy("recap")}
         onOpenVoice={() => setVoiceOpen(true)}
         onOpenCompanion={() => openStudy("companion")}
+        offline={offline}
+        downloading={downloading}
+        onDownloadChapter={() => void downloadChapter()}
       />
 
       <TocDrawer
@@ -3045,7 +2968,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <button
             type="button"
             aria-label="Close timeline"
-            className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+            className="absolute inset-0 bg-black/80"
             onClick={() => setTimelineOpen(false)}
           />
           <section className="absolute inset-y-0 left-0 flex w-[85%] max-w-[320px] flex-col border-r border-line bg-black px-4 pb-6 pt-4">

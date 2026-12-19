@@ -11,6 +11,7 @@ import {
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  DownloadIcon,
   HeadphonesIcon,
   HighlightIcon,
   ListIcon,
@@ -83,6 +84,10 @@ interface ReaderMoreDrawerProps {
   onOpenRecap?: () => void;
   onOpenVoice?: () => void;
   onOpenCompanion?: () => void;
+  /** Current page is already saved for offline playback. */
+  offline: boolean;
+  downloading: boolean;
+  onDownloadChapter: () => void;
 }
 
 function SectionHeading({
@@ -161,6 +166,9 @@ export function ReaderMoreDrawer({
   onOpenRecap,
   onOpenVoice,
   onOpenCompanion,
+  offline,
+  downloading,
+  onDownloadChapter,
 }: ReaderMoreDrawerProps) {
   const router = useRouter();
   const player = usePlayback();
@@ -269,7 +277,7 @@ export function ReaderMoreDrawer({
         type="button"
         aria-label="Close more menu"
         onClick={onClose}
-        className={`absolute inset-0 bg-black/70 backdrop-blur-sm transition-opacity ${
+        className={`absolute inset-0 bg-black/70 transition-opacity ${
           open ? "opacity-100" : "opacity-0"
         }`}
       />
@@ -435,6 +443,38 @@ export function ReaderMoreDrawer({
               </div>
             </section>
           )}
+
+          {/* Offline chapter download (moved out of the compact audio dock) */}
+          <section aria-label="Offline Chapter">
+            <SectionHeading
+              icon={<DownloadIcon className="h-3.5 w-3.5" />}
+              title="Offline Chapter"
+              count={`Page ${currentPage}`}
+            />
+            <div className="space-y-2.5 rounded-xl border border-line bg-white/[0.02] p-3">
+              <p className="text-[11px] leading-relaxed text-white/40">
+                Save this page&apos;s narration on the device so it keeps playing
+                without a network connection.
+              </p>
+              <button
+                type="button"
+                onClick={onDownloadChapter}
+                disabled={downloading || offline}
+                className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5 text-xs font-medium text-white/80 transition hover:border-accent/60 hover:text-accent disabled:opacity-60"
+              >
+                {offline ? (
+                  <CheckIcon className="h-4 w-4 shrink-0 text-accent" />
+                ) : (
+                  <DownloadIcon className="h-4 w-4 shrink-0" />
+                )}
+                {downloading
+                  ? "Saving…"
+                  : offline
+                    ? "Chapter saved offline"
+                    : "Download Chapter for Offline"}
+              </button>
+            </div>
+          </section>
 
           {/* Playback queue */}
           <section aria-label="Playback Queue">

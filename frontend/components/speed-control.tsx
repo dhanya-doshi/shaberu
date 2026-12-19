@@ -26,7 +26,7 @@ export function SpeedPopover({
     <div
       role="dialog"
       aria-label="Playback speed"
-      className={`max-w-[calc(100vw-1.5rem)] rounded-2xl border border-line bg-black/95 p-4 shadow-2xl backdrop-blur ${className}`}
+      className={`max-w-[calc(100vw-1.5rem)] rounded-2xl border border-line bg-black/95 p-4 shadow-2xl ${className}`}
     >
       <div className="flex items-center justify-between">
         <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
