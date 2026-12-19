@@ -1,6 +1,6 @@
 "use client";
 
-import { voiceAvatarDataUri } from "@/lib/voice-avatars-dicebear";
+import { voiceAvatarSvg } from "@/lib/voice-avatars";
 import type { VoicePreset } from "@/lib/types";
 
 interface VoiceAvatarProps {
@@ -9,20 +9,17 @@ interface VoiceAvatarProps {
 }
 
 /**
- * Circular DiceBear (CC0 "Open Peeps") voice portrait. The SVG data URI is
- * generated deterministically per voice — gender-matched hair, optional facial
- * hair, varied skin/outfit/glasses — and cached at module scope, so it paints
- * instantly with zero re-render cost and no SVG id collisions.
+ * Hard-locked 36px circular voice orb. The wrapper clamps every min/max size
+ * utility so flex layouts or long names can never stretch the avatar, and the
+ * inline SVG is forced to fill the circle edge-to-edge.
  */
 export function VoiceAvatar({ voice, className = "" }: VoiceAvatarProps) {
-  const src = voiceAvatarDataUri(voice);
+  const svg = voiceAvatarSvg(voice);
   return (
-    // eslint-disable-next-line @next/next/no-img-element
-    <img
-      src={src}
-      alt={`${voice.name} portrait`}
-      draggable={false}
-      className={`voice-avatar rounded-full object-cover ${className}`.trim()}
+    <span
+      className={`voice-avatar-frame inline-flex w-9 h-9 min-w-9 min-h-9 max-w-9 max-h-9 shrink-0 items-center justify-center overflow-hidden rounded-full ${className}`.trim()}
+      aria-hidden="true"
+      dangerouslySetInnerHTML={{ __html: svg }}
     />
   );
 }

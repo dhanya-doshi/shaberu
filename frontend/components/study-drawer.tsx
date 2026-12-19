@@ -134,7 +134,7 @@ export function StudyDrawer({
       <aside
         aria-label="Study Assistant: Recap and Companion Chat"
         data-study-panel={variant}
-        className="fixed bottom-0 right-0 top-0 z-40 hidden w-[340px] flex-col border-l border-line bg-black/95 backdrop-blur lg:flex"
+        className="fixed bottom-0 right-0 top-0 z-40 hidden w-[340px] flex-col border-l border-line bg-black/95 lg:flex"
       >
         <div className="flex items-center gap-2 px-4 pb-1 pt-4">
           <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
@@ -158,7 +158,7 @@ export function StudyDrawer({
       <button
         type="button"
         aria-label="Close study assistant"
-        className="absolute inset-0 bg-black/80 backdrop-blur-sm"
+        className="absolute inset-0 bg-black/80"
         onClick={onClose}
       />
       <section

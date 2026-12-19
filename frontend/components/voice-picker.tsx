@@ -5,13 +5,18 @@ import { createPortal } from "react-dom";
 
 import { CheckIcon, SparklesIcon, XIcon } from "@/components/icons";
 import { VoiceAvatar } from "@/components/voice-avatar";
+import {
+  getPreferDeviceEngine,
+  setPreferDeviceEngine,
+  terminateLocalTts,
+} from "@/lib/local-tts";
 import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
-import { isFemaleVoice } from "@/lib/voice-avatars-dicebear";
+import { isFemaleVoice } from "@/lib/voice-avatars";
 import { createWebSpeechUtterance, isWebSpeechSupported, pickWebSpeechLocale } from "@/lib/web-speech";
 import type { VoicePreset } from "@/lib/types";
 
 const MOBILE_BREAKPOINT = 640;
-const POPOVER_WIDTH = 360;
+const POPOVER_WIDTH = 328;
 const VIEWPORT_MARGIN = 8;
 
 type GenderFilter = "all" | "female" | "male";
@@ -64,6 +69,7 @@ function VoicePickerPopover({
 }: VoicePickerPopoverProps) {
   const [gender, setGender] = useState<GenderFilter>("all");
   const [category, setCategory] = useState<string>("all");
+  const [deviceEngine, setDeviceEngine] = useState(false);
   const [placement, setPlacement] = useState<{ left: number; bottom: number } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [mounted, setMounted] = useState(false);
@@ -71,7 +77,15 @@ function VoicePickerPopover({
 
   useLayoutEffect(() => {
     setMounted(true);
+    setDeviceEngine(getPreferDeviceEngine());
   }, []);
+
+  const toggleDeviceEngine = () => {
+    const next = !deviceEngine;
+    setDeviceEngine(next);
+    setPreferDeviceEngine(next);
+    if (next) terminateLocalTts();
+  };
 
   const categories = useMemo(() => {
     const seen: string[] = [];
@@ -164,16 +178,16 @@ function VoicePickerPopover({
 
   const content = (
     <div className="flex min-h-0 flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-line px-4 py-3">
+      <div className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
         <div className="flex items-center gap-2">
-          <span className="flex h-7 w-7 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
-            <SparklesIcon className="h-3.5 w-3.5" />
+          <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
+            <SparklesIcon className="h-3 w-3" />
           </span>
-          <h2 className="font-title text-title-md text-white">Choose a voice</h2>
+          <h2 className="font-title text-[13px] font-semibold text-white">Choose a voice</h2>
         </div>
         <button
           type="button"
-          className="icon-button h-8 w-8"
+          className="icon-button h-7 w-7"
           aria-label="Close voice picker"
           onClick={onClose}
         >
@@ -181,8 +195,36 @@ function VoicePickerPopover({
         </button>
       </div>
 
-      <div className="flex flex-col gap-2 px-4 py-3">
-        <div className="flex flex-wrap gap-1.5" role="group" aria-label="Filter by voice">
+      <div className="flex flex-col gap-2 px-3.5 py-2.5">
+        <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-low px-3 py-2">
+          <span className="min-w-0">
+            <span className="block text-[11px] font-semibold text-white/85">
+              Fast Native Voice
+            </span>
+            <span className="block truncate text-[10px] text-white/45">
+              Instant device speech, no model download
+            </span>
+          </span>
+          <button
+            type="button"
+            role="switch"
+            aria-checked={deviceEngine}
+            aria-label="Fast Native Voice"
+            onClick={toggleDeviceEngine}
+            className={`relative h-5 w-9 shrink-0 rounded-full border transition-colors ${
+              deviceEngine
+                ? "border-accent bg-accent"
+                : "border-line bg-white/10"
+            }`}
+          >
+            <span
+              className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
+                deviceEngine ? "translate-x-[1.05rem]" : "translate-x-0.5"
+              }`}
+            />
+          </button>
+        </div>
+        <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
             const active = gender === pill.id;
             return (
@@ -228,13 +270,13 @@ function VoicePickerPopover({
         </div>
       </div>
 
-      <div className="hide-scrollbar grid min-h-0 flex-1 grid-cols-2 gap-2 overflow-y-auto px-4 pb-4 sm:grid-cols-3">
+      <div className="hide-scrollbar grid min-h-0 flex-1 grid-cols-2 gap-1.5 overflow-y-auto px-3.5 pb-3.5 sm:grid-cols-3">
         {filtered.map((voice) => {
           const active = voice.id === selectedId;
           return (
             <div
               key={voice.id}
-              className={`relative flex items-center gap-2 rounded-xl border p-2 transition-colors duration-state-change ${
+              className={`relative flex items-center gap-1.5 rounded-xl border p-1.5 transition-colors duration-state-change ${
                 active
                   ? "border-accent bg-accent/10 ring-1 ring-accent"
                   : "border-line bg-surface-low hover:border-accent/50"
@@ -244,19 +286,20 @@ function VoicePickerPopover({
                 type="button"
                 onClick={() => onSelect(voice.id)}
                 aria-pressed={active}
-                className="flex min-w-0 flex-1 items-center gap-2 text-left"
+                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
               >
-                <VoiceAvatar voice={voice} className="h-9 w-9 shrink-0" />
+                <VoiceAvatar voice={voice} />
                 <span className="min-w-0">
-                  <span className="block truncate font-title text-[13px] font-semibold text-white">
+                  <span className="block truncate font-title text-[12px] font-semibold text-white">
                     {voice.name}
                   </span>
-                  <span className="block truncate font-label text-[10px] text-white/50">
+                  <span className="block truncate font-label text-[9px] text-white/45">
+                    {isFemaleVoice(voice) ? "Female" : "Male"} ·{" "}
                     {voice.category || voice.language}
                   </span>
                 </span>
                 {active && (
-                  <CheckIcon className="ml-auto h-4 w-4 shrink-0 text-accent" />
+                  <CheckIcon className="ml-auto h-3.5 w-3.5 shrink-0 text-accent" />
                 )}
               </button>
               <button
@@ -264,7 +307,7 @@ function VoicePickerPopover({
                 aria-label={`Preview ${voice.name}`}
                 title={`Preview ${voice.name}`}
                 onClick={() => previewVoice(voice)}
-                className="shrink-0 rounded-full border border-line px-1.5 py-1 text-[10px] text-white/55 transition hover:border-accent/60 hover:text-accent"
+                className="shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent"
               >
                 ▶
               </button>
@@ -272,7 +315,7 @@ function VoicePickerPopover({
           );
         })}
         {filtered.length === 0 && (
-          <p className="col-span-full py-6 text-center text-xs text-white/45">
+          <p className="col-span-full py-5 text-center text-xs text-white/45">
             No voices match these filters.
           </p>
         )}
@@ -291,7 +334,7 @@ function VoicePickerPopover({
         <button
           type="button"
           aria-label="Close voice picker"
-          className="absolute inset-0 bg-black/70 backdrop-blur-sm"
+          className="absolute inset-0 bg-black/70"
           onClick={onClose}
         />
         <div
@@ -311,7 +354,7 @@ function VoicePickerPopover({
       ref={panelRef}
       role="dialog"
       aria-label="Choose a voice"
-      className="fixed z-[80] hidden max-h-[22rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
+      className="fixed z-[80] hidden max-h-[24rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
       style={{
         width: POPOVER_WIDTH,
         left: placement?.left ?? VIEWPORT_MARGIN,
@@ -356,25 +399,24 @@ export function VoicePicker({
   };
 
   return (
-    <div className={`relative ${className}`.trim()}>
+    <div className={`relative inline-flex items-center gap-2 ${className}`.trim()}>
       <button
         ref={buttonRef}
         type="button"
         aria-label={`Voice: ${selected?.name ?? "choose voice"}`}
+        title={`Voice: ${selected?.name ?? "choose voice"}`}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
-        className="flex min-h-11 items-center gap-2 rounded-full border border-line bg-surface-low px-1.5 py-1 text-white/80 transition hover:border-accent/60 hover:text-accent"
+        className="flex h-9 w-9 min-w-9 min-h-9 max-w-9 max-h-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-surface-low p-0 text-white/80 transition hover:border-accent/60 hover:text-accent"
       >
-        {selected && (
-          <VoiceAvatar voice={selected} className="h-8 w-8 shrink-0" />
-        )}
-        {showName && selected && (
-          <span className="hidden max-w-24 truncate pr-1.5 font-label text-label-sm sm:inline">
-            {selected.name}
-          </span>
-        )}
+        {selected && <VoiceAvatar voice={selected} />}
       </button>
+      {showName && selected && (
+        <span className="hidden max-w-24 truncate font-label text-label-sm text-white/70 sm:inline">
+          {selected.name}
+        </span>
+      )}
       {open && (
         <VoicePickerPopover
           anchorRef={buttonRef}

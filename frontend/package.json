@@ -13,8 +13,6 @@
     "test": "vitest run"
   },
   "dependencies": {
-    "@dicebear/core": "^11.2.1",
-    "@dicebear/styles": "^11.2.0",
     "@supabase/supabase-js": "^2.120.0",
     "kokoro-js": "^1.2.1",
     "next": "^15.5.29",

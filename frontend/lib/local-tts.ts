@@ -430,16 +430,35 @@ export function deviceSpeechForPlayback(
  * never stalls.
  */
 export const ADAPTIVE_SPEED_THRESHOLD = 1.5;
+const PREFER_DEVICE_ENGINE_KEY = "shaberu.preferDeviceEngine";
 
 let preferDeviceEngine = false;
+let preferDeviceEngineLoaded = false;
 let warmupAttempted = false;
 
 export function getPreferDeviceEngine(): boolean {
+  if (!preferDeviceEngineLoaded && typeof window !== "undefined") {
+    preferDeviceEngineLoaded = true;
+    try {
+      preferDeviceEngine =
+        window.localStorage.getItem(PREFER_DEVICE_ENGINE_KEY) === "true";
+    } catch {
+      // Storage can be unavailable in private modes; keep the in-memory flag.
+    }
+  }
   return preferDeviceEngine;
 }
 
 export function setPreferDeviceEngine(value: boolean): void {
   preferDeviceEngine = value;
+  preferDeviceEngineLoaded = true;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(PREFER_DEVICE_ENGINE_KEY, String(value));
+    } catch {
+      // Persisting is best-effort.
+    }
+  }
 }
 
 /**
@@ -488,7 +507,7 @@ const WARMUP_PHRASE = "This is a short warm-up phrase.";
 export async function runAdaptiveWarmup(
   phrase: string = WARMUP_PHRASE,
 ): Promise<void> {
-  if (preferDeviceEngine || warmupAttempted) return;
+  if (getPreferDeviceEngine() || warmupAttempted) return;
   warmupAttempted = true;
   const loaded = await ensureLocalTts();
   if (loaded.state !== "ready") return; // No Kokoro; per-sentence device fallback covers it.

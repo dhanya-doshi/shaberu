@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { DocumentCover } from "@/components/document-cover";
+import { isPdfSource } from "@/lib/covers";
 import type { DocumentSummary } from "@/lib/types";
 
 const VISIBLE_FLANK = 5;
@@ -183,7 +184,11 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
               >
                 <DocumentCover
                   document={document}
-                  pdfUrl={`/api/documents/${document.id}/pdf`}
+                  pdfUrl={
+                    isPdfSource(document) && document.id
+                      ? `/api/documents/${document.id}/pdf`
+                      : null
+                  }
                   className="h-full w-full"
                 />
                 <span className="depth-carousel-caption">

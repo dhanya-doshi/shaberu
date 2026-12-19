@@ -1,7 +1,7 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { AddContentModal } from "@/components/add-content-modal";
 import { AppearanceSettingsPanel } from "@/components/appearance-settings";
@@ -13,25 +13,20 @@ import {
   BookIcon,
   ChartIcon,
   HeadphonesIcon,
-  LinkIcon,
   ListIcon,
-  MicIcon,
   PaletteIcon,
   PlusIcon,
-  UploadIcon,
 } from "@/components/icons";
 import { LibraryTabs } from "@/components/library-tabs";
 import { QueuePanel } from "@/components/queue-panel";
 import { usePlayback } from "@/components/playback-provider";
 import { ReportIssueButton } from "@/components/report-issue";
 import { OdometerNumber } from "@/components/odometer-number";
-import { VoiceStudioModal } from "@/components/voice-studio-modal";
 import {
   ApiError,
   deleteDocument,
   errorMessage,
   getUsageDashboard,
-  ingestUrl,
   listDocuments,
   renameDocument,
 } from "@/lib/api";
@@ -41,7 +36,6 @@ import {
   getUsageTimezoneOffsetMinutes,
   readLocalUsageSessions,
 } from "@/lib/usage-analytics";
-import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
 import {
   clearReadingMode,
   listReadingModes,
@@ -102,11 +96,6 @@ export default function LibraryPage() {
   const [modeFilter, setModeFilter] = useState<ModeFilter>("all");
   const [modes, setModes] = useState<ModeRegistry>({});
   const [progressById, setProgressById] = useState<Record<string, Progress | null>>({});
-  const [urlDraft, setUrlDraft] = useState("");
-  const [importing, setImporting] = useState(false);
-  const [importError, setImportError] = useState<string | null>(null);
-  const [voiceStudioOpen, setVoiceStudioOpen] = useState(false);
-  const [autoDetect, setAutoDetect] = useState(true);
   const [usageDashboard, setUsageDashboard] = useState<UsageDashboard | null>(
     null,
   );
@@ -165,8 +154,6 @@ export default function LibraryPage() {
   // are loaded after mount so server render and hydration always agree.
   useEffect(() => {
     setModes(listReadingModes());
-    const savedAutoDetect = window.localStorage.getItem("shaberu.autodetect");
-    if (savedAutoDetect !== null) setAutoDetect(savedAutoDetect === "true");
   }, []);
 
   useEffect(() => {
@@ -209,34 +196,6 @@ export default function LibraryPage() {
       void refresh();
     },
     [refresh],
-  );
-
-  const handleFetchArticle = useCallback(
-    async (event: FormEvent<HTMLFormElement>) => {
-      event.preventDefault();
-      const target = urlDraft.trim();
-      if (!target || importing) return;
-      setImporting(true);
-      setImportError(null);
-      try {
-        const article = await ingestUrl(target, "classic");
-        if (!article.persisted) {
-          setImportError(
-            "Article extracted, but persistent storage is not configured on the server.",
-          );
-          return;
-        }
-        setUrlDraft("");
-        setNotice(`Added “${article.title || "Article"}”.`);
-        setError(null);
-        await refresh();
-      } catch (cause) {
-        setImportError(errorMessage(cause));
-      } finally {
-        setImporting(false);
-      }
-    },
-    [importing, refresh, urlDraft],
   );
 
   const handleRename = useCallback(
@@ -377,20 +336,8 @@ export default function LibraryPage() {
           <p className="truncate font-headline text-base font-semibold tracking-tight">
             Shaberu
           </p>
-          <span className="hidden items-center rounded-full border border-line bg-surface-low px-2.5 py-1 font-mono text-[10px] text-white/55 sm:inline-flex">
-            Open Code · Free Forever
-          </span>
         </div>
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            className="hidden items-center gap-1.5 rounded-full border border-line bg-surface-low px-3 py-1.5 font-mono text-[10px] text-white/60 transition hover:border-accent/60 hover:text-accent md:inline-flex"
-            aria-label="Open Voice Studio"
-            onClick={() => setVoiceStudioOpen(true)}
-          >
-            <MicIcon className="h-3.5 w-3.5 text-ochre" />
-            Voice Studio · Edge &amp; Cloned
-          </button>
           <ReportIssueButton compact className="hidden sm:inline-flex" />
           <AuthButton />
           <button
@@ -447,69 +394,6 @@ export default function LibraryPage() {
 
       {tab === "library" && (
         <div key="library" className="tab-panel mt-6">
-          {/* Editorial welcome + unified multi-format import strip */}
-          <section aria-labelledby="library-heading" className="flex flex-col gap-5">
-            <div className="flex flex-col justify-between gap-3 md:flex-row md:items-end">
-              <div>
-                <h1
-                  id="library-heading"
-                  className="font-display text-2xl font-semibold tracking-tight text-balance md:text-3xl"
-                >
-                  Your reading timelines
-                </h1>
-                <p className="mt-1.5 max-w-prose text-sm leading-relaxed text-white/55 text-pretty">
-                  Upload PDF or TXT files, paste any article URL, and listen as a
-                  continuous timeline with grounded AI recaps and companion chat.
-                </p>
-              </div>
-              <button
-                type="button"
-                className="btn-primary shrink-0 rounded-full"
-                onClick={() => setAddOpen(true)}
-              >
-                <UploadIcon className="h-4 w-4" />
-                Upload PDF or TXT
-              </button>
-            </div>
-
-            <form
-              className="flex flex-col items-stretch gap-3 rounded-xl border border-line bg-surface-low p-4 md:flex-row md:items-end md:p-5"
-              onSubmit={handleFetchArticle}
-            >
-              <label className="flex flex-1 flex-col gap-1.5">
-                <span className="text-xs font-medium text-white/70">
-                  Paste an article URL or drop a document
-                </span>
-                <span className="relative flex items-center">
-                  <LinkIcon className="pointer-events-none absolute left-3 h-4 w-4 text-white/40" />
-                  <input
-                    type="url"
-                    inputMode="url"
-                    placeholder="https://aeon.co/essays/... or paste text directly"
-                    className="input rounded bg-black py-2.5 pl-10"
-                    value={urlDraft}
-                    disabled={importing}
-                    onChange={(event) => setUrlDraft(event.target.value)}
-                  />
-                </span>
-              </label>
-              <div className="flex items-center gap-2">
-                <button
-                  type="submit"
-                  className="btn-ghost rounded-full"
-                  disabled={importing || !urlDraft.trim()}
-                >
-                  {importing ? "Fetching…" : "Fetch article"}
-                </button>
-              </div>
-            </form>
-            {importError && (
-              <p className="rounded-xl border border-red-400/30 bg-red-400/10 px-4 py-3 text-xs text-red-200">
-                {importError}
-              </p>
-            )}
-          </section>
-
           {/* Featured currently-reading banner */}
           {featured && (
             <section aria-labelledby="continue-heading" className="mt-8">
@@ -760,22 +644,6 @@ export default function LibraryPage() {
       )}
 
       <AddContentModal open={addOpen} onClose={() => setAddOpen(false)} onAdded={handleAdded} />
-
-      <VoiceStudioModal
-        open={voiceStudioOpen}
-        voices={SHABERU_VOICE_CATALOG}
-        selectedId={player.voiceId}
-        autoDetect={autoDetect}
-        onToggleAutoDetect={(next) => {
-          setAutoDetect(next);
-          window.localStorage.setItem("shaberu.autodetect", String(next));
-        }}
-        onClose={() => setVoiceStudioOpen(false)}
-        onSelect={(id) => player.setVoiceId(id)}
-        // Cloned voices are preview-only for now: narration runs on the
-        // copyright-clean Kokoro catalog and on-device voices.
-        onCloned={() => undefined}
-      />
     </main>
   );
 }
