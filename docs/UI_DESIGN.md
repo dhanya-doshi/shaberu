@@ -186,8 +186,11 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    pause, voice selector, offline chapter download, sleep timer, page turns.
 
 The header carries: back, title + mono timeline meta, `Offline cached` pill,
-timeline toggle, appearance, bookmark, study assistant, TOC, voice studio,
-more.
+timeline toggle, bookmark, study assistant, TOC, voice studio, more. The
+header is sticky and includes a second pinned row with the **Document View /
+Clean Text View** segmented switch, **TOC**, and **Auto-scroll** so readers
+can change view or auto-scroll from any page deep in the book without
+scrolling back to the top.
 
 > **Deviation note:** the design checklist suggested emitting a
 > `{chapters → pages → sentences}` tree with `isBookmarked`/`hasHighlights`
