@@ -19,6 +19,7 @@ import {
 import {
   synthesizeForPlayback,
   deviceSpeechForPlayback,
+  reportPlaybackFallback,
   type LocalDeviceSpeech,
   cancelPendingSynthesis,
 } from "@/lib/local-tts";
@@ -1194,11 +1195,13 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
             if (token !== playbackTokenRef.current) return;
             // Mobile autoplay policies or a decode failure can reject play().
             // Rather than dying silently, narrate this sentence with the
-            // device engine so playback always produces audio; later
-            // sentences retry the Kokoro audio path.
-            console.warn(
-              "[shaberu] audio element play() rejected; narrating with the device engine",
-              error,
+            // device engine so playback always produces audio, and surface the
+            // fallback reason in the voice picker; later sentences retry the
+            // Kokoro audio path.
+            const playError =
+              error instanceof Error ? error.message : String(error);
+            reportPlaybackFallback(
+              `Audio playback failed; browser TTS narration: ${playError}`,
             );
             pendingResolveRef.current?.();
             cancelPendingSynthesis();

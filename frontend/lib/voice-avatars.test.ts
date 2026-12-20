@@ -53,4 +53,15 @@ describe("voice orb avatars", () => {
     expect(voiceInitials("Aria Stone")).toBe("AS");
     expect(voiceInitials("  ")).toBe("V");
   });
+
+  it("classifies gender strictly without substring matching", () => {
+    expect(isFemaleVoice({ gender: "Female" })).toBe(true);
+    expect(isFemaleVoice({ gender: "female" })).toBe(true);
+    expect(isFemaleVoice({ gender: "f" })).toBe(true);
+    expect(isFemaleVoice({ gender: "Male" })).toBe(false);
+    expect(isFemaleVoice({ gender: "male" })).toBe(false);
+    expect(isFemaleVoice({ gender: "m" })).toBe(false);
+    expect(isFemaleVoice({ gender: "unisex" })).toBe(false);
+    expect(isFemaleVoice({ gender: "" })).toBe(false);
+  });
 });

@@ -8,34 +8,38 @@ import type { VoicePreset } from "./types";
  * weights by `onnx-community`). No scraped or trademarked TTS voice names are
  * used anywhere in this catalog. Device presets cover locales Kokoro does not
  * ship (Cantonese, Indian English) through the browser's native Web Speech
- * engine, so playback works instantly on any device.
+ * engine.
  *
  * `kokoro_support` describes the in-browser Kokoro path:
  * - `"full"`: Kokoro-82M synthesizes this locale directly in the browser.
- * - `"device"`: the preset is mapped to a Kokoro voice for catalog fidelity,
- *   but the current in-browser G2P stack cannot phonemize the locale, so the
- *   Web Speech engine narrates it (the worker still attempts Kokoro first and
- *   falls back cleanly).
+ * - `"device"`: the preset intentionally uses the browser's Web Speech
+ *   engine (only the `engine: "web-speech"` extras for locales Kokoro does
+ *   not ship).
  */
 
 export const VOICE_LICENSE = "Apache-2.0";
 export const DEVICE_VOICE_LICENSE = "On-device";
 
-export const KOKORO_MODEL_ID = "onnx-community/Kokoro-82M-ONNX";
-/** Quantized weights: ~92 MB fp32-equivalent, cached in browser storage. */
+export const KOKORO_MODEL_ID = "onnx-community/Kokoro-82M-v1.0-ONNX";
+/** Quantized weights for WASM: ~92 MB, cached in browser storage. */
 export const KOKORO_DTYPE = "q8";
+/** WebGPU uses full precision; the quantized q8 graph is not WebGPU-safe. */
+export const KOKORO_WEBGPU_DTYPE = "fp32";
 
 /**
- * The voice ids the kokoro-js 1.2.x model exposes for direct `generate()`
- * calls (American/British English). Every catalog preset marked
- * `kokoro_support: "full"` MUST map to one of these; anything else is either
- * narrated by the device engine or carries explicit Web Speech locales.
+ * Every real voice id shipped by `onnx-community/Kokoro-82M-v1.0-ONNX`.
+ *
+ * Ids encode language + speaker gender in the first two characters:
+ * language letter (`a` American English, `b` British English, `e` Spanish,
+ * `f` French, `h` Hindi, `i` Italian, `j` Japanese, `p` Brazilian Portuguese,
+ * `z` Mandarin Chinese) followed by `f` (female) or `m` (male).
  */
 export const KOKORO_MODEL_VOICES: readonly string[] = [
-  "af_heart",
+  // American English
   "af_alloy",
   "af_aoede",
   "af_bella",
+  "af_heart",
   "af_jessica",
   "af_kore",
   "af_nicole",
@@ -52,6 +56,7 @@ export const KOKORO_MODEL_VOICES: readonly string[] = [
   "am_onyx",
   "am_puck",
   "am_santa",
+  // British English
   "bf_alice",
   "bf_emma",
   "bf_isabella",
@@ -60,6 +65,39 @@ export const KOKORO_MODEL_VOICES: readonly string[] = [
   "bm_fable",
   "bm_george",
   "bm_lewis",
+  // Spanish
+  "ef_dora",
+  "em_alex",
+  "em_santa",
+  // French
+  "ff_siwis",
+  // Hindi
+  "hf_alpha",
+  "hf_beta",
+  "hm_omega",
+  "hm_psi",
+  // Italian
+  "if_sara",
+  "im_nicola",
+  // Japanese
+  "jf_alpha",
+  "jf_gongitsune",
+  "jf_nezumi",
+  "jf_tebukuro",
+  "jm_kumo",
+  // Brazilian Portuguese
+  "pf_dora",
+  "pm_alex",
+  "pm_santa",
+  // Mandarin Chinese
+  "zf_xiaobei",
+  "zf_xiaoni",
+  "zf_xiaoxiao",
+  "zf_xiaoyi",
+  "zm_yunjian",
+  "zm_yunxi",
+  "zm_yunxia",
+  "zm_yunyang",
 ];
 
 const KOKORO_VOICE_SET = new Set(KOKORO_MODEL_VOICES);
@@ -68,6 +106,37 @@ const KOKORO_VOICE_SET = new Set(KOKORO_MODEL_VOICES);
 export function isValidKokoroVoice(voiceId: string): boolean {
   return KOKORO_VOICE_SET.has((voiceId ?? "").trim());
 }
+
+export type VoiceGender = "female" | "male";
+
+/** Strictly parse an explicit gender label (`Female`/`Male`, or f/m). */
+export function normalizeVoiceGender(
+  value: string | null | undefined,
+): VoiceGender | null {
+  const token = String(value ?? "").trim().toLowerCase();
+  if (token === "female" || token === "f" || token === "woman") {
+    return "female";
+  }
+  if (token === "male" || token === "m" || token === "man") {
+    return "male";
+  }
+  return null;
+}
+
+/**
+ * Strictly derive a Kokoro voice's gender from the second character of its
+ * model id (`f` = female, `m` = male). Never uses substring matching, so
+ * "female" can never be mistaken for "male".
+ */
+export function deriveKokoroGender(voiceId: string): VoiceGender {
+  const id = (voiceId ?? "").trim().toLowerCase();
+  if (!KOKORO_VOICE_SET.has(id)) {
+    throw new Error(`Unknown Kokoro-82M v1.0 voice id "${voiceId}".`);
+  }
+  return id.charAt(1) === "f" ? "female" : "male";
+}
+
+export const kokoroVoiceGender = deriveKokoroGender;
 
 export const VOICE_CATEGORIES = [
   "American English",
@@ -93,15 +162,29 @@ export const LANGUAGE_LABELS: Record<string, string> = {
 };
 
 function kokoroVoice(
-  preset: Omit<VoicePreset, "engine" | "license" | "kokoro_support"> & {
+  preset: Omit<VoicePreset, "engine" | "license" | "gender"> & {
+    gender?: string;
     kokoro_support?: "full" | "device";
   },
 ): VoicePreset {
+  // Gender is never guessed from names/indexes: derive it from the voice id's
+  // second character and reject conflicting metadata.
+  const gender = deriveKokoroGender(preset.voice_id);
+  if (
+    preset.gender !== undefined &&
+    normalizeVoiceGender(preset.gender) !== gender
+  ) {
+    throw new Error(
+      `Voice "${preset.id}" declares gender "${preset.gender}" but ${preset.voice_id} is ${gender}.`,
+    );
+  }
   return {
     ...preset,
+    gender: gender === "female" ? "Female" : "Male",
     engine: "kokoro",
     license: VOICE_LICENSE,
-    kokoro_support: preset.kokoro_support ?? "full",
+    // Every Kokoro-82M v1.0 catalog voice is G2P-covered in-browser by uccharan.
+    kokoro_support: "full",
   };
 }
 
@@ -202,7 +285,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Gentle Japanese narrator mapped to Kokoro's Hikari voice.",
     category: "Japanese",
     style: "Gentle",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["ja-JP", "ja"],
   }),
   kokoroVoice({
@@ -214,7 +297,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Calm male Japanese voice for novels and essays.",
     category: "Japanese",
     style: "Calm",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["ja-JP", "ja"],
   }),
   // -- Mandarin Chinese (Kokoro zf_/zm_ voices) -----------------------------
@@ -227,7 +310,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Melodic Mandarin narrator (Mainland China).",
     category: "Mandarin Chinese",
     style: "Melodic",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["zh-CN", "zh"],
   }),
   kokoroVoice({
@@ -239,7 +322,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Steady male Mandarin voice for study material.",
     category: "Mandarin Chinese",
     style: "Steady",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["zh-CN", "zh"],
   }),
   // -- Hindi (Kokoro hf_/hm_ voices) ----------------------------------------
@@ -248,11 +331,11 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     name: "Tara",
     language: "hi-IN",
     gender: "Female",
-    voice_id: "hf_beta",
+    voice_id: "hf_alpha",
     description: "Lyrical Hindi narrator for Devanagari text.",
     category: "Hindi",
     style: "Lyrical",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["hi-IN", "hi"],
   }),
   kokoroVoice({
@@ -260,11 +343,11 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     name: "Arjun",
     language: "hi-IN",
     gender: "Male",
-    voice_id: "hm_psi",
+    voice_id: "hm_omega",
     description: "Grounded Hindi male voice for nonfiction.",
     category: "Hindi",
     style: "Grounded",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["hi-IN", "hi"],
   }),
   // -- French (Kokoro ff_ voice) ---------------------------------------------
@@ -277,7 +360,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Elegant French narrator (France).",
     category: "French",
     style: "Elegant",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["fr-FR", "fr"],
   }),
   // -- Spanish (Kokoro ef_/em_ voices) ---------------------------------------
@@ -290,7 +373,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Vivid Spanish narrator for everyday reading.",
     category: "Spanish",
     style: "Vivid",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["es-ES", "es-419", "es-MX", "es"],
   }),
   kokoroVoice({
@@ -302,7 +385,7 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     description: "Natural Spanish male voice for articles and books.",
     category: "Spanish",
     style: "Natural",
-    kokoro_support: "device",
+    kokoro_support: "full",
     web_speech_locales: ["es-ES", "es-419", "es-MX", "es"],
   }),
   // -- On-device Web Speech extras (locales Kokoro does not ship) ------------

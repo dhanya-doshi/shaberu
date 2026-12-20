@@ -1,4 +1,5 @@
 import type { VoicePreset } from "./types";
+import { normalizeVoiceGender } from "./voices";
 
 /**
  * Deterministic duotone orb/monogram avatars for the voice catalog.
@@ -19,7 +20,7 @@ export function hashSeed(value: string): number {
 }
 
 export function isFemaleVoice(voice: Pick<VoicePreset, "gender">): boolean {
-  return /female/i.test(voice.gender ?? "");
+  return normalizeVoiceGender(voice.gender) === "female";
 }
 
 /** Small deterministic monogram badge used inside the orb. */

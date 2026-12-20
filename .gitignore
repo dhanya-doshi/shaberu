@@ -10,6 +10,11 @@ yarn-error.log*
 pnpm-debug.log*
 *.tsbuildinfo
 
+# Generated TTS runtime assets (copied from installed packages by
+# frontend/scripts/copy-tts-assets.mjs on install/dev/build).
+frontend/public/onnx/
+frontend/public/uccharan/
+
 # Python
 .venv/
 venv/

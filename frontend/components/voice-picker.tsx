@@ -1,23 +1,39 @@
 "use client";
 
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import { createPortal } from "react-dom";
 
 import { CheckIcon, SparklesIcon, XIcon } from "@/components/icons";
 import { VoiceAvatar } from "@/components/voice-avatar";
 import {
+  describeLocalTtsBadge,
+  getLocalTtsStatus,
   getPreferDeviceEngine,
   setPreferDeviceEngine,
-  terminateLocalTts,
+  subscribeLocalTts,
 } from "@/lib/local-tts";
-import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
+import { SHABERU_VOICE_CATALOG, normalizeVoiceGender } from "@/lib/voices";
 import { isFemaleVoice } from "@/lib/voice-avatars";
-import { createWebSpeechUtterance, isWebSpeechSupported, pickWebSpeechLocale } from "@/lib/web-speech";
+import {
+  createWebSpeechUtterance,
+  isWebSpeechSupported,
+  pickWebSpeechLocale,
+} from "@/lib/web-speech";
 import type { VoicePreset } from "@/lib/types";
 
 const MOBILE_BREAKPOINT = 640;
 const POPOVER_WIDTH = 328;
 const VIEWPORT_MARGIN = 8;
+const FOCUS_RING =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 type GenderFilter = "all" | "female" | "male";
 
@@ -28,8 +44,13 @@ function previewVoice(voice: VoicePreset): void {
   if (typeof window === "undefined" || !isWebSpeechSupported()) return;
   try {
     window.speechSynthesis.cancel();
+    const locales = voice.web_speech_locales?.length
+      ? voice.web_speech_locales
+      : [voice.language];
     const pick = pickWebSpeechLocale(
-      voice.web_speech_locales?.length ? voice.web_speech_locales : [voice.language],
+      locales,
+      undefined,
+      normalizeVoiceGender(voice.gender),
     );
     const utterance = createWebSpeechUtterance(
       `Hi, I'm ${voice.name}. This is how I sound.`,
@@ -46,12 +67,22 @@ function previewVoice(voice: VoicePreset): void {
   }
 }
 
+function useLocalTtsStatus() {
+  return useSyncExternalStore(
+    subscribeLocalTts,
+    getLocalTtsStatus,
+    getLocalTtsStatus,
+  );
+}
+
 interface VoicePickerPopoverProps {
   anchorRef: React.RefObject<HTMLElement | null>;
   selectedId: string;
   voices: VoicePreset[];
   onSelect: (voiceId: string) => void;
   onClose: () => void;
+  preferDeviceEngine: boolean;
+  onToggleDeviceEngine: () => void;
 }
 
 /**
@@ -66,26 +97,28 @@ function VoicePickerPopover({
   voices,
   onSelect,
   onClose,
+  preferDeviceEngine,
+  onToggleDeviceEngine,
 }: VoicePickerPopoverProps) {
   const [gender, setGender] = useState<GenderFilter>("all");
   const [category, setCategory] = useState<string>("all");
-  const [deviceEngine, setDeviceEngine] = useState(false);
   const [placement, setPlacement] = useState<{ left: number; bottom: number } | null>(null);
   const [isMobile, setIsMobile] = useState(false);
   const [mounted, setMounted] = useState(false);
+  const [showEngineDetail, setShowEngineDetail] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
+  const ttsStatus = useLocalTtsStatus();
 
   useLayoutEffect(() => {
     setMounted(true);
-    setDeviceEngine(getPreferDeviceEngine());
   }, []);
 
-  const toggleDeviceEngine = () => {
-    const next = !deviceEngine;
-    setDeviceEngine(next);
-    setPreferDeviceEngine(next);
-    if (next) terminateLocalTts();
-  };
+  const selectedVoice =
+    voices.find((voice) => voice.id === selectedId) ?? null;
+  const engineBadge = describeLocalTtsBadge(ttsStatus, {
+    preferDeviceEngine,
+    deviceVoice: selectedVoice?.engine === "web-speech",
+  });
 
   const categories = useMemo(() => {
     const seen: string[] = [];
@@ -176,24 +209,82 @@ function VoicePickerPopover({
     { id: "male", label: "Male" },
   ];
 
+  const engineDetailText =
+    engineBadge.kind === "loading" && engineBadge.loadingText
+      ? engineBadge.loadingText
+      : engineBadge.detail;
+  const showEngineDetailLine =
+    showEngineDetail ||
+    engineBadge.kind === "loading" ||
+    engineBadge.kind === "fallback";
+  const badgeToneClass =
+    engineBadge.kind === "active"
+      ? "border-accent/40 bg-accent/10 text-accent"
+      : engineBadge.kind === "loading"
+        ? "border-accent/30 bg-accent/5 text-white/75"
+        : engineBadge.kind === "fallback"
+          ? "border-ochre/40 bg-ochre/10 text-ochre"
+          : "border-line bg-surface-low text-white/65";
+  const badgeDotClass =
+    engineBadge.kind === "active"
+      ? "bg-accent"
+      : engineBadge.kind === "loading"
+        ? "bg-accent motion-safe:animate-pulse"
+        : engineBadge.kind === "fallback"
+          ? "bg-ochre"
+          : "bg-white/35";
+
   const content = (
     <div className="flex min-h-0 flex-col">
-      <div className="flex items-center justify-between gap-2 border-b border-line px-3.5 py-2.5">
-        <div className="flex items-center gap-2">
-          <span className="flex h-6 w-6 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
+      <div className="flex items-start justify-between gap-2 border-b border-line px-3.5 py-2.5">
+        <div className="flex min-w-0 items-start gap-2">
+          <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
             <SparklesIcon className="h-3 w-3" />
           </span>
-          <h2 className="font-title text-[13px] font-semibold text-white">Choose a voice</h2>
+          <div className="min-w-0">
+            <h2 className="font-title text-[13px] font-semibold text-white">
+              Choose a voice
+            </h2>
+            <button
+              type="button"
+              onClick={() => setShowEngineDetail((value) => !value)}
+              aria-expanded={showEngineDetail}
+              aria-label={`${engineBadge.label}${
+                engineBadge.reason ? `: ${engineBadge.reason}` : ""
+              }`}
+              title={engineBadge.detail}
+              data-engine-badge={engineBadge.kind}
+              className={`mt-0.5 inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[9px] leading-none transition-colors duration-state-change motion-reduce:transition-none ${badgeToneClass} ${FOCUS_RING}`}
+            >
+              <span
+                className={`h-1.5 w-1.5 shrink-0 rounded-full ${badgeDotClass}`}
+                aria-hidden="true"
+              />
+              <span className="truncate">{engineBadge.label}</span>
+            </button>
+          </div>
         </div>
         <button
           type="button"
-          className="icon-button h-7 w-7"
+          className="icon-button h-7 w-7 shrink-0"
           aria-label="Close voice picker"
           onClick={onClose}
         >
           <XIcon className="h-3.5 w-3.5" />
         </button>
       </div>
+
+      {showEngineDetailLine && (
+        <p
+          role={engineBadge.kind === "fallback" ? "alert" : "status"}
+          className={`border-b border-line px-3.5 py-1.5 font-mono text-[9px] leading-snug ${
+            engineBadge.kind === "fallback" ? "text-ochre" : "text-white/55"
+          }`}
+          title={engineDetailText}
+        >
+          {engineDetailText}
+        </p>
+      )}
 
       <div className="flex flex-col gap-2 px-3.5 py-2.5">
         <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-low px-3 py-2">
@@ -202,24 +293,24 @@ function VoicePickerPopover({
               Fast Native Voice
             </span>
             <span className="block truncate text-[10px] text-white/45">
-              Instant device speech, no model download
+              Explicit browser TTS opt-in — off by default
             </span>
           </span>
           <button
             type="button"
             role="switch"
-            aria-checked={deviceEngine}
+            aria-checked={preferDeviceEngine}
             aria-label="Fast Native Voice"
-            onClick={toggleDeviceEngine}
-            className={`relative h-5 w-9 shrink-0 rounded-full border transition-colors ${
-              deviceEngine
+            onClick={onToggleDeviceEngine}
+            className={`relative h-5 w-9 shrink-0 rounded-full border transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+              preferDeviceEngine
                 ? "border-accent bg-accent"
                 : "border-line bg-white/10"
             }`}
           >
             <span
-              className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform ${
-                deviceEngine ? "translate-x-[1.05rem]" : "translate-x-0.5"
+              className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform duration-state-change motion-reduce:transition-none ${
+                preferDeviceEngine ? "translate-x-[1.05rem]" : "translate-x-0.5"
               }`}
             />
           </button>
@@ -233,9 +324,9 @@ function VoicePickerPopover({
                 type="button"
                 aria-pressed={active}
                 onClick={() => setGender(pill.id)}
-                className={`rounded-full px-3 py-1 font-label text-label-sm transition-colors duration-state-change ${
+                className={`rounded-full px-3 py-1 font-label text-label-sm transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
                   active
-                    ? "bg-accent text-white"
+                    ? "bg-accent"
                     : "border border-line text-white/60 hover:text-white"
                 }`}
               >
@@ -257,9 +348,9 @@ function VoicePickerPopover({
                 type="button"
                 aria-pressed={active}
                 onClick={() => setCategory(value)}
-                className={`shrink-0 rounded-full px-3 py-1 font-label text-label-sm transition-colors duration-state-change ${
+                className={`shrink-0 rounded-full px-3 py-1 font-label text-label-sm transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
                   active
-                    ? "bg-accent text-white"
+                    ? "bg-accent"
                     : "border border-line text-white/60 hover:text-white"
                 }`}
               >
@@ -276,7 +367,7 @@ function VoicePickerPopover({
           return (
             <div
               key={voice.id}
-              className={`relative flex items-center gap-1.5 rounded-xl border p-1.5 transition-colors duration-state-change ${
+              className={`relative flex items-center gap-1.5 rounded-xl border p-1.5 transition-colors duration-state-change motion-reduce:transition-none ${
                 active
                   ? "border-accent bg-accent/10 ring-1 ring-accent"
                   : "border-line bg-surface-low hover:border-accent/50"
@@ -286,7 +377,7 @@ function VoicePickerPopover({
                 type="button"
                 onClick={() => onSelect(voice.id)}
                 aria-pressed={active}
-                className="flex min-w-0 flex-1 items-center gap-1.5 text-left"
+                className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-lg text-left ${FOCUS_RING}`}
               >
                 <VoiceAvatar voice={voice} />
                 <span className="min-w-0">
@@ -307,7 +398,7 @@ function VoicePickerPopover({
                 aria-label={`Preview ${voice.name}`}
                 title={`Preview ${voice.name}`}
                 onClick={() => previewVoice(voice)}
-                className="shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent"
+                className={`shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none ${FOCUS_RING}`}
               >
                 ▶
               </button>
@@ -354,7 +445,7 @@ function VoicePickerPopover({
       ref={panelRef}
       role="dialog"
       aria-label="Choose a voice"
-      className="fixed z-[80] hidden max-h-[24rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
+      className="fixed z-[80] hidden max-h-[26rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
       style={{
         width: POPOVER_WIDTH,
         left: placement?.left ?? VIEWPORT_MARGIN,
@@ -389,32 +480,84 @@ export function VoicePicker({
   voices = SHABERU_VOICE_CATALOG,
 }: VoicePickerProps) {
   const [open, setOpen] = useState(false);
+  const [preferDeviceEngine, setPreferDeviceEngineState] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
+  const ttsStatus = useLocalTtsStatus();
   const selected =
     voices.find((voice) => voice.id === selectedId) ?? voices[0];
+
+  useLayoutEffect(() => {
+    setPreferDeviceEngineState(getPreferDeviceEngine());
+  }, []);
+
+  const toggleDeviceEngine = () => {
+    const next = !preferDeviceEngine;
+    setPreferDeviceEngineState(next);
+    setPreferDeviceEngine(next);
+  };
 
   const choose = (voiceId: string) => {
     onSelect(voiceId);
     setOpen(false);
   };
 
+  const engineBadge = describeLocalTtsBadge(ttsStatus, {
+    preferDeviceEngine,
+    deviceVoice: selected?.engine === "web-speech",
+  });
+  const triggerStatusText =
+    engineBadge.kind === "loading" && engineBadge.loadingText
+      ? engineBadge.loadingText
+      : engineBadge.kind === "fallback" && engineBadge.reason
+        ? `${engineBadge.label}: ${engineBadge.reason}`
+        : engineBadge.label;
+  const triggerLabel = `Voice: ${selected?.name ?? "choose voice"} — ${triggerStatusText}`;
+
   return (
     <div className={`relative inline-flex items-center gap-2 ${className}`.trim()}>
       <button
         ref={buttonRef}
         type="button"
-        aria-label={`Voice: ${selected?.name ?? "choose voice"}`}
-        title={`Voice: ${selected?.name ?? "choose voice"}`}
+        aria-label={triggerLabel}
+        title={triggerLabel}
         aria-haspopup="dialog"
         aria-expanded={open}
         onClick={() => setOpen((value) => !value)}
-        className="flex h-9 w-9 min-w-9 min-h-9 max-w-9 max-h-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-surface-low p-0 text-white/80 transition hover:border-accent/60 hover:text-accent"
+        className={`relative flex h-9 w-9 min-w-9 min-h-9 max-w-9 max-h-9 shrink-0 items-center justify-center overflow-hidden rounded-full border border-line bg-surface-low p-0 text-white/80 transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none ${FOCUS_RING}`}
       >
         {selected && <VoiceAvatar voice={selected} />}
+        {engineBadge.kind === "loading" && (
+          <span
+            className="pointer-events-none absolute inset-x-1 bottom-0.5 h-0.5 overflow-hidden rounded-full bg-white/15"
+            aria-hidden="true"
+          >
+            <span
+              className="block h-full rounded-full bg-accent transition-[width] duration-300 motion-reduce:transition-none"
+              style={{ width: `${engineBadge.percent ?? 0}%` }}
+            />
+          </span>
+        )}
+        {(engineBadge.kind === "loading" || engineBadge.kind === "fallback") && (
+          <span
+            className={`pointer-events-none absolute right-0.5 top-0.5 h-2 w-2 rounded-full border border-black ${
+              engineBadge.kind === "fallback"
+                ? "bg-ochre"
+                : "bg-accent motion-safe:animate-pulse"
+            }`}
+            aria-hidden="true"
+          />
+        )}
       </button>
       {showName && selected && (
-        <span className="hidden max-w-24 truncate font-label text-label-sm text-white/70 sm:inline">
-          {selected.name}
+        <span
+          className="hidden max-w-28 truncate font-label text-label-sm text-white/70 sm:inline"
+          title={triggerLabel}
+        >
+          {engineBadge.kind === "loading" && engineBadge.loadingText
+            ? engineBadge.loadingText
+            : engineBadge.kind === "fallback"
+              ? engineBadge.label
+              : selected.name}
         </span>
       )}
       {open && (
@@ -424,6 +567,8 @@ export function VoicePicker({
           voices={voices}
           onSelect={choose}
           onClose={() => setOpen(false)}
+          preferDeviceEngine={preferDeviceEngine}
+          onToggleDeviceEngine={toggleDeviceEngine}
         />
       )}
     </div>
