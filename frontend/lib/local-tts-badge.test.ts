@@ -5,6 +5,8 @@ import {
   ENGINE_LABEL_FALLBACK,
   ENGINE_LABEL_LOADING,
   ENGINE_LABEL_READY,
+  ENGINE_LABEL_WARMING,
+  WARMING_TEXT,
   describeLocalTtsBadge,
   formatLoadingProgress,
   progressPercent,
@@ -56,20 +58,33 @@ describe("describeLocalTtsBadge", () => {
     expect(ready.label).toBe(ENGINE_LABEL_READY);
   });
 
-  it("shows Loading Neural Model… with live progress while loading", () => {
+  it("shows Loading neural model... with live progress while loading", () => {
     const loading = describeLocalTtsBadge(
       status({ state: "loading", progress: 0.45 }),
     );
     expect(loading.kind).toBe("loading");
-    expect(loading.label).toBe("Loading Neural Model… 45%");
+    expect(loading.label).toBe("Loading neural model... 45%");
     expect(loading.label.startsWith(ENGINE_LABEL_LOADING)).toBe(true);
+    expect(loading.label).toBe(`${ENGINE_LABEL_LOADING} 45%`);
     expect(loading.loadingText).toBe("Loading neural voice 45%...");
     expect(loading.percent).toBe(45);
 
     const idle = describeLocalTtsBadge(status({ state: "idle" }));
     expect(idle.kind).toBe("loading");
-    expect(idle.label).toBe("Loading Neural Model…");
+    expect(idle.label).toBe("Loading neural model...");
     expect(idle.loadingText).toBe("Loading neural voice...");
+  });
+
+  it("shows the Warming up... badge while the post-load warm-up runs", () => {
+    const warming = describeLocalTtsBadge(
+      status({ state: "warming", progress: 1 }),
+    );
+    expect(warming.kind).toBe("loading");
+    expect(warming.label).toBe("Warming up...");
+    expect(warming.label).toBe(ENGINE_LABEL_WARMING);
+    expect(warming.loadingText).toBe(WARMING_TEXT);
+    expect(warming.loadingText).toBe("Warming up neural voice...");
+    expect(warming.reason).toBeNull();
   });
 
   it("surfaces Fallback: Browser TTS with the exact short error reason", () => {

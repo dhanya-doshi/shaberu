@@ -240,3 +240,83 @@ on conflict (id) do update set public = true;
 insert into storage.buckets (id, name, public)
 values ('documents', 'documents', true)
 on conflict (id) do update set public = true;
+
+-- ---------------------------------------------------------------------------
+-- Explicit grants + row level security (see migrations/011_rls_grants.sql).
+--
+-- The backend uses the service_role key, which bypasses RLS, and the web
+-- client never queries these tables directly, so these policies are pure
+-- defense in depth: they key access on auth.uid() = user_id so a leaked
+-- anon/authenticated key cannot touch another user's library. Idempotent.
+-- ---------------------------------------------------------------------------
+grant select, insert, update, delete on public.documents to anon, authenticated, service_role;
+grant select, insert, update, delete on public.document_pages to anon, authenticated, service_role;
+grant select, insert, update, delete on public.reading_progress to anon, authenticated, service_role;
+grant select, insert, update, delete on public.document_bookmarks to anon, authenticated, service_role;
+grant select, insert, update, delete on public.document_highlights to anon, authenticated, service_role;
+grant select, insert, update, delete on public.usage_sessions to anon, authenticated, service_role;
+grant select, insert, update, delete on public.chat_messages to anon, authenticated, service_role;
+
+alter table public.documents enable row level security;
+alter table public.document_pages enable row level security;
+alter table public.reading_progress enable row level security;
+alter table public.document_bookmarks enable row level security;
+alter table public.document_highlights enable row level security;
+alter table public.usage_sessions enable row level security;
+alter table public.chat_messages enable row level security;
+
+drop policy if exists documents_select_own on public.documents;
+create policy documents_select_own on public.documents
+    for select to authenticated using (auth.uid() = user_id);
+drop policy if exists documents_insert_own on public.documents;
+create policy documents_insert_own on public.documents
+    for insert to authenticated with check (auth.uid() = user_id);
+drop policy if exists documents_update_own on public.documents;
+create policy documents_update_own on public.documents
+    for update to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists documents_delete_own on public.documents;
+create policy documents_delete_own on public.documents
+    for delete to authenticated using (auth.uid() = user_id);
+
+drop policy if exists usage_sessions_select_own on public.usage_sessions;
+create policy usage_sessions_select_own on public.usage_sessions
+    for select to authenticated using (auth.uid() = user_id);
+drop policy if exists usage_sessions_insert_own on public.usage_sessions;
+create policy usage_sessions_insert_own on public.usage_sessions
+    for insert to authenticated with check (auth.uid() = user_id);
+drop policy if exists usage_sessions_update_own on public.usage_sessions;
+create policy usage_sessions_update_own on public.usage_sessions
+    for update to authenticated using (auth.uid() = user_id) with check (auth.uid() = user_id);
+drop policy if exists usage_sessions_delete_own on public.usage_sessions;
+create policy usage_sessions_delete_own on public.usage_sessions
+    for delete to authenticated using (auth.uid() = user_id);
+
+drop policy if exists document_pages_own on public.document_pages;
+create policy document_pages_own on public.document_pages
+    for all to authenticated
+    using (exists (select 1 from public.documents d where d.id = document_pages.document_id and d.user_id = auth.uid()))
+    with check (exists (select 1 from public.documents d where d.id = document_pages.document_id and d.user_id = auth.uid()));
+
+drop policy if exists reading_progress_own on public.reading_progress;
+create policy reading_progress_own on public.reading_progress
+    for all to authenticated
+    using (exists (select 1 from public.documents d where d.id = reading_progress.document_id and d.user_id = auth.uid()))
+    with check (exists (select 1 from public.documents d where d.id = reading_progress.document_id and d.user_id = auth.uid()));
+
+drop policy if exists document_bookmarks_own on public.document_bookmarks;
+create policy document_bookmarks_own on public.document_bookmarks
+    for all to authenticated
+    using (exists (select 1 from public.documents d where d.id = document_bookmarks.document_id and d.user_id = auth.uid()))
+    with check (exists (select 1 from public.documents d where d.id = document_bookmarks.document_id and d.user_id = auth.uid()));
+
+drop policy if exists document_highlights_own on public.document_highlights;
+create policy document_highlights_own on public.document_highlights
+    for all to authenticated
+    using (exists (select 1 from public.documents d where d.id = document_highlights.document_id and d.user_id = auth.uid()))
+    with check (exists (select 1 from public.documents d where d.id = document_highlights.document_id and d.user_id = auth.uid()));
+
+drop policy if exists chat_messages_own on public.chat_messages;
+create policy chat_messages_own on public.chat_messages
+    for all to authenticated
+    using (exists (select 1 from public.documents d where d.id = chat_messages.document_id and d.user_id = auth.uid()))
+    with check (exists (select 1 from public.documents d where d.id = chat_messages.document_id and d.user_id = auth.uid()));

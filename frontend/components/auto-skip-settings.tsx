@@ -1,5 +1,6 @@
 "use client";
 
+import { Toggle } from "@/components/toggle";
 import {
   AUTO_SKIP_BLOCK_CATEGORIES,
   AUTO_SKIP_INLINE_CATEGORIES,
@@ -40,26 +41,18 @@ function ToggleRow({
   disabled?: boolean;
   onChange: (checked: boolean) => void;
 }) {
+  // Every Auto-Skip switch renders through the shared <Toggle /> so the
+  // track/thumb geometry and focus ring match Fast Native Voice and the rest
+  // of the app.
   return (
-    <label
-      className={`flex items-start justify-between gap-3 text-xs text-white/75 ${
-        disabled ? "opacity-45" : ""
-      }`}
-    >
-      <span>
-        {label}
-        <span className="mt-0.5 block text-[10px] leading-snug text-white/35">
-          {hint}
-        </span>
-      </span>
-      <input
-        type="checkbox"
-        className="mt-0.5 accent-accent"
-        checked={checked}
-        disabled={disabled}
-        onChange={(event) => onChange(event.target.checked)}
-      />
-    </label>
+    <Toggle
+      checked={checked}
+      onChange={onChange}
+      aria-label={label}
+      label={label}
+      hint={hint}
+      disabled={disabled}
+    />
   );
 }
 

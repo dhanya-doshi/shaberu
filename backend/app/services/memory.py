@@ -41,6 +41,12 @@ DEFAULT_CHUNK_OVERLAP = 200
 # embedding providers materialise every vector in a batch before returning.
 EMBED_BATCH_SIZE = 10
 WRITE_BATCH_SIZE = 200
+# Page rows carry JSON-serialized structured extraction (clean_html, markdown,
+# per-block text), so one fat INSERT of hundreds of rich rows can spike past
+# Render's 512 MB statement budget on a 500+ page PDF and fail the whole batch,
+# silently dropping every page after it. Page rows go in much smaller batches
+# so a 533-page upload round-trips completely instead of truncating.
+PAGE_INSERT_BATCH_SIZE = 50
 
 # Browsers cannot hand these URLs to another process; persisting them turns a
 # temporary client-side handle into a permanently broken document.
@@ -460,10 +466,16 @@ class MemoryService:
         except Exception as exc:
             raise MemoryError(f"Supabase {action} failed.") from exc
 
-    def _insert(self, table: str, rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _insert(
+        self,
+        table: str,
+        rows: Sequence[dict[str, Any]],
+        batch_size: int = WRITE_BATCH_SIZE,
+    ) -> list[dict[str, Any]]:
         inserted: list[dict[str, Any]] = []
-        for start in range(0, len(rows), WRITE_BATCH_SIZE):
-            batch = list(rows[start : start + WRITE_BATCH_SIZE])
+        size = batch_size if batch_size > 0 else WRITE_BATCH_SIZE
+        for start in range(0, len(rows), size):
+            batch = list(rows[start : start + size])
             response = self._run(self.client.table(table).insert(batch), f"insert into {table}")
             inserted.extend(response.data or [])
         return inserted
@@ -958,7 +970,11 @@ class MemoryService:
         ]
         while True:
             try:
-                return self._insert("document_pages", prepared)
+                return self._insert(
+                    "document_pages",
+                    prepared,
+                    batch_size=PAGE_INSERT_BATCH_SIZE,
+                )
             except MemoryError as exc:
                 missing = _missing_column_name(exc)
                 target = None

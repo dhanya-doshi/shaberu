@@ -15,6 +15,15 @@ describe("buildTimelineChapters", () => {
     ]);
   });
 
+  it("spans 350+ pages in one Full document chapter with no 200-page cap", () => {
+    // A 533-page PDF with no outline must list every page, not stop at 200.
+    expect(buildTimelineChapters([], 533)).toEqual([
+      { id: "chapter-1", title: "Full document", startPage: 1, endPage: 533 },
+    ]);
+    expect(buildTimelineChapters([], 350)[0].endPage).toBe(350);
+    expect(buildTimelineChapters([], 1000)[0].endPage).toBe(1000);
+  });
+
   it("splits outline entries into page-range chapters", () => {
     const chapters = buildTimelineChapters(
       [

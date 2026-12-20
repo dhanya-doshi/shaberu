@@ -182,17 +182,26 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    (`CompanionChatPanel` from `companion-drawer.tsx`, grounded Q&A). Sidebar
    on desktop, bottom sheet on mobile.
 4. **Thumb-zone audio dock:** progress scrubber with mono estimated
-   elapsed/total clocks, speed pill (0.05 steps popover), ±15s skip, play /
-   pause, voice selector, offline chapter download, sleep timer, page turns.
-   The `VoicePicker` trigger shows a slim progress bar while the Kokoro model
-   loads; its popover header carries the live engine badge:
-   `Kokoro Neural · Active` once the worker has produced audio,
-   `Loading Neural Model… N%` with compact `Loading neural voice N%...`
-   progress while downloading (never killed by a timeout), or
-   `Fallback: Browser TTS` with the exact short error reason on hover/click
-   after a genuine crash. A Kokoro voice name never masks an active fallback.
-   **Fast Native Voice** is an explicit opt-in toggle (default off) and
-   device-only catalog voices are the only other browser-TTS paths.
+   elapsed/total clocks, speed pill, play / pause, voice selector, page turns,
+   and More (offline download + sleep timer live in the More drawer). The dock
+   is a **two-tier full-width dock on mobile** (<640px): the timeline scrubber
+   spans the top edge-to-edge, with the transport row (avatar · prev/play/next ·
+   speed · more) evenly spaced beneath it on 44px touch targets and
+   `pb-[max(0.5rem,env(safe-area-inset-bottom))]`. On desktop it collapses to a
+   **single row** — avatar | transport | flex-1 scrubber + page | speed | more —
+   via `display: contents` on the controls wrapper, so the same nodes
+   interleave around the scrubber without duplication. Reader content clears
+   the dock with `pb-28 sm:pb-24`. The `VoicePicker` trigger shows a slim
+   progress bar while the Kokoro model loads; its popover header carries the
+   live engine badge: `Kokoro Neural · Active` once the worker has produced
+   audio, `Loading neural model... N%` with compact `Loading neural voice N%...`
+   progress while downloading, `Warming up...` (`Warming up neural voice...`)
+   during the post-load warm-up synthesis, or `Fallback: Browser TTS` with the
+   exact short error reason after a genuine crash/timeout. A Kokoro voice name
+   never masks an active fallback. **Fast Native Voice** is an explicit opt-in
+   `Toggle` (default off); device-only catalog voices (Cantonese `zh-HK`, Indian
+   English `en-IN`) are badged **Browser TTS** in the picker grid and are the
+   only other browser-TTS paths.
 
 The header carries: back, title + mono timeline meta, `Offline cached` pill,
 timeline toggle, bookmark, study assistant, TOC, voice studio, more. The
@@ -223,8 +232,10 @@ scrolling back to the top.
 | `StudyDrawer` | `components/study-drawer.tsx` | Tabbed Recap + Companion assistant |
 | `RecapBody` / `RecapPanel` | `components/recap-panel.tsx` | Grounded recap body / legacy modal |
 | `CompanionChatPanel` / `CompanionDrawer` | `components/companion-drawer.tsx` | Grounded chat body / legacy drawer |
-| `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio |
-| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover: gender/language filters, gender-matched preview, live engine badge (`Kokoro Neural · Active`, `Loading Neural Model… N%`, `Fallback: Browser TTS` + short reason), compact loading progress, explicit opt-in Fast Native Voice switch (off by default) |
+| `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio: category pills in a `HorizontalScrollStrip`, Auto-Detect Language `Toggle`, honest cloning-status badge (from `GET /api/voices/clone/status`), WAV/MP3/M4A reference clip with local audition, and a cloned-voice list with delete |
+| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices, gender-matched preview, live engine badge (`Kokoro Neural · Active`, `Loading neural model... N%`, `Warming up...`, `Fallback: Browser TTS` + reason), explicit opt-in Fast Native Voice `Toggle` (off by default) |
+| `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
+| `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |
 

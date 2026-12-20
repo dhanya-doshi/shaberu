@@ -1,15 +1,45 @@
 "use client";
 
-import { useMemo, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
-import { CheckIcon, MicIcon, PlayIcon, UploadIcon, XIcon } from "@/components/icons";
+import {
+  CheckIcon,
+  MicIcon,
+  PlayIcon,
+  TrashIcon,
+  UploadIcon,
+  XIcon,
+} from "@/components/icons";
+import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
 import { usePlayer } from "@/components/player-provider";
-import { cloneVoice, errorMessage } from "@/lib/api";
-import type { VoicePreset, VoiceProfile } from "@/lib/types";
+import { Toggle } from "@/components/toggle";
+import {
+  cloneVoice,
+  deleteClonedVoice,
+  errorMessage,
+  getCloneStatus,
+  listClonedVoices,
+} from "@/lib/api";
+import type {
+  ClonedVoice,
+  VoiceCloneStatus,
+  VoicePreset,
+  VoiceProfile,
+} from "@/lib/types";
 
 import { LANGUAGE_LABELS, VOICE_CATEGORIES, voiceLanguageLabel } from "@/lib/voices";
 
 const CATEGORY_ORDER: string[] = [...VOICE_CATEGORIES];
+
+const FOCUS_RING =
+  "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 function categoryOf(voice: VoicePreset): string {
   return voice.category ?? LANGUAGE_LABELS[voice.language] ?? voice.language;
@@ -42,6 +72,15 @@ export function VoiceStudioModal({
   const [error, setError] = useState<string | null>(null);
   const [cloned, setCloned] = useState<VoiceProfile | null>(null);
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
+  const [cloneStatus, setCloneStatus] = useState<VoiceCloneStatus | null>(null);
+  const [clonedList, setClonedList] = useState<ClonedVoice[]>([]);
+  const [sampleUrl, setSampleUrl] = useState<string | null>(null);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  const sampleUrlRef = useRef<string | null>(null);
+
+  // Track whether the backend cloning Space is configured. `null` means "still
+  // loading / unknown"; we never assume it works.
+  const cloneConfigured = cloneStatus?.configured === true;
 
   const groups = useMemo(() => {
     const buckets = new Map<string, VoicePreset[]>();
@@ -68,11 +107,68 @@ export function VoiceStudioModal({
   const visibleVoices =
     groups.find((group) => group.category === selectedCategory)?.voices ?? [];
 
+  // Selecting a file also creates a local object URL so the user can audition
+  // their reference clip even when the cloning Space is not configured. The
+  // previous URL is always revoked to avoid leaking blobs.
+  const selectSampleFile = useCallback((next: File | null) => {
+    setFile(next);
+    if (sampleUrlRef.current) {
+      URL.revokeObjectURL(sampleUrlRef.current);
+      sampleUrlRef.current = null;
+    }
+    if (next) {
+      const url = URL.createObjectURL(next);
+      sampleUrlRef.current = url;
+      setSampleUrl(url);
+    } else {
+      setSampleUrl(null);
+    }
+  }, []);
+
+  const refreshClonedList = useCallback(() => {
+    listClonedVoices()
+      .then(setClonedList)
+      .catch(() => setClonedList([]));
+  }, []);
+
+  // Load the honest cloning status + any stored voices whenever the studio
+  // opens. Both are best-effort: a failure leaves the Create button disabled
+  // (never faking a working Space).
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    getCloneStatus()
+      .then((status) => {
+        if (!cancelled) setCloneStatus(status);
+      })
+      .catch(() => {
+        if (!cancelled) setCloneStatus(null);
+      });
+    listClonedVoices()
+      .then((rows) => {
+        if (!cancelled) setClonedList(rows);
+      })
+      .catch(() => {
+        if (!cancelled) setClonedList([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [open]);
+
+  // Revoke the local sample URL when the studio unmounts.
+  useEffect(
+    () => () => {
+      if (sampleUrlRef.current) URL.revokeObjectURL(sampleUrlRef.current);
+    },
+    [],
+  );
+
   if (!open) return null;
 
   const handleClone = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!file || !name.trim()) return;
+    if (!file || !name.trim() || !cloneConfigured) return;
     setBusy(true);
     setError(null);
     setCloned(null);
@@ -80,12 +176,26 @@ export function VoiceStudioModal({
       const profile = await cloneVoice(name.trim(), file, language);
       setCloned(profile);
       onCloned(profile);
-      setFile(null);
+      selectSampleFile(null);
       setName("");
+      refreshClonedList();
     } catch (cause) {
       setError(errorMessage(cause));
     } finally {
       setBusy(false);
+    }
+  };
+
+  const handleDeleteCloned = async (voice: ClonedVoice) => {
+    setDeletingId(voice.id);
+    setError(null);
+    try {
+      await deleteClonedVoice(voice.id);
+      setClonedList((current) => current.filter((row) => row.id !== voice.id));
+    } catch (cause) {
+      setError(errorMessage(cause));
+    } finally {
+      setDeletingId(null);
     }
   };
 
@@ -117,29 +227,14 @@ export function VoiceStudioModal({
         </header>
 
         <div className="hide-scrollbar flex-1 space-y-6 overflow-y-auto px-5 py-5">
-          <div className="flex items-center justify-between gap-4 rounded-2xl border border-line px-4 py-3">
-            <div className="min-w-0">
-              <p className="text-xs font-semibold">Auto-Detect Language</p>
-              <p className="mt-0.5 text-[11px] text-white/45">
-                Switch to a Japanese, Hindi, or Mandarin voice when the script changes.
-              </p>
-            </div>
-            <button
-              type="button"
-              role="switch"
-              aria-checked={autoDetect}
+          <div className="rounded-2xl border border-line px-4 py-3">
+            <Toggle
+              checked={autoDetect}
+              onChange={onToggleAutoDetect}
               aria-label="Auto-detect language"
-              onClick={() => onToggleAutoDetect(!autoDetect)}
-              className={`relative h-6 w-11 shrink-0 rounded-full border transition ${
-                autoDetect ? "border-accent bg-accent" : "border-line bg-white/10"
-              }`}
-            >
-              <span
-                className={`absolute top-0.5 h-[18px] w-[18px] rounded-full bg-white transition-transform ${
-                  autoDetect ? "translate-x-[22px]" : "translate-x-0.5"
-                }`}
-              />
-            </button>
+              label="Auto-Detect Language"
+              hint="Switch to a Japanese, Hindi, or Mandarin voice when the script changes."
+            />
           </div>
 
           {groups.length === 0 && (
@@ -150,7 +245,7 @@ export function VoiceStudioModal({
 
           {groups.length > 0 && (
             <div>
-              <div className="hide-scrollbar flex gap-2 overflow-x-auto pb-1">
+              <HorizontalScrollStrip ariaLabel="Voice categories" className="pb-1">
                 {groups.map((group) => {
                   const active = group.category === selectedCategory;
                   return (
@@ -168,7 +263,7 @@ export function VoiceStudioModal({
                     </button>
                   );
                 })}
-              </div>
+              </HorizontalScrollStrip>
 
               <div className="mt-3 grid gap-2 sm:grid-cols-2">
                 {visibleVoices.map((voice) => {
@@ -226,10 +321,43 @@ export function VoiceStudioModal({
               <MicIcon className="h-4 w-4 text-accent" />
               <h3 className="text-sm font-semibold">Clone a character voice</h3>
             </div>
-            <p className="mt-1 text-xs text-white/40">
-              Upload a 10–30 second WAV or MP3 sample. A narrator, a mentor,
-              anyone — previewed through your configured cloning Space.
+
+            {/* Honest readiness badge — never claims the Space works until the
+                backend confirms HF_VOICE_SPACE is configured. */}
+            <div className="mt-2">
+              {cloneStatus === null ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-line bg-surface-low px-2.5 py-1 font-mono text-[10px] text-white/55">
+                  <span className="h-1.5 w-1.5 rounded-full bg-white/40 motion-safe:animate-pulse" />
+                  Checking cloning availability…
+                </span>
+              ) : cloneConfigured ? (
+                <span className="inline-flex items-center gap-1.5 rounded-full border border-emerald-400/40 bg-emerald-400/10 px-2.5 py-1 font-mono text-[10px] text-emerald-300/90">
+                  <span className="h-1.5 w-1.5 rounded-full bg-emerald-400" />
+                  Cloning Space configured
+                </span>
+              ) : (
+                <span
+                  role="status"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-ochre/40 bg-ochre/10 px-2.5 py-1 font-mono text-[10px] text-ochre"
+                >
+                  <span className="h-1.5 w-1.5 rounded-full bg-ochre" />
+                  Cloning Space not configured on backend
+                </span>
+              )}
+            </div>
+
+            <p className="mt-2 text-xs text-white/40">
+              Upload a 10–30 second WAV, MP3, or M4A sample. A narrator, a
+              mentor, anyone — cloned through your configured Space.
+              {cloneStatus && !cloneConfigured
+                ? " The backend has no cloning Space set, so creation is disabled; you can still audition your clip below."
+                : ""}
             </p>
+            {cloneStatus && !cloneConfigured && (
+              <p className="mt-1 font-mono text-[10px] leading-relaxed text-white/35">
+                {cloneStatus.message}
+              </p>
+            )}
 
             <form onSubmit={handleClone} className="mt-4 space-y-3">
               <input
@@ -257,15 +385,39 @@ export function VoiceStudioModal({
               <label className="flex cursor-pointer items-center gap-3 rounded-xl border border-dashed border-line px-4 py-3 text-xs text-white/60 transition hover:border-accent/60">
                 <input
                   type="file"
-                  accept=".wav,.mp3,audio/wav,audio/mpeg"
+                  accept=".wav,.mp3,.m4a,audio/wav,audio/mpeg,audio/mp4,audio/x-m4a,audio/m4a"
                   className="sr-only"
                   disabled={busy}
-                  onChange={(event) => setFile(event.target.files?.[0] ?? null)}
+                  onChange={(event) =>
+                    selectSampleFile(event.target.files?.[0] ?? null)
+                  }
                 />
                 <UploadIcon className="h-4 w-4 text-accent" />
-                <span className="truncate">{file ? file.name : "Select reference clip"}</span>
+                <span className="truncate">
+                  {file ? file.name : "Select reference clip"}
+                </span>
               </label>
-              <button type="submit" className="btn-primary w-full py-2.5" disabled={busy || !file || !name.trim()}>
+
+              {sampleUrl && (
+                <div className="rounded-xl border border-line bg-surface-low p-3">
+                  <p className="mb-2 text-[10px] uppercase tracking-wide text-white/45">
+                    Audition your reference clip
+                  </p>
+                  {/* Local playback only — no backend, no Space required. */}
+                  <audio controls src={sampleUrl} className="w-full" preload="metadata" />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="btn-primary w-full py-2.5"
+                disabled={busy || !file || !name.trim() || !cloneConfigured}
+                title={
+                  cloneConfigured
+                    ? undefined
+                    : "Cloning Space not configured on backend"
+                }
+              >
                 {busy ? "Cloning…" : "Create custom voice"}
               </button>
             </form>
@@ -293,6 +445,56 @@ export function VoiceStudioModal({
                   <PlayIcon className="h-3.5 w-3.5" />
                   Play preview
                 </button>
+              </div>
+            )}
+
+            {clonedList.length > 0 && (
+              <div className="mt-4">
+                <p className="mb-2 text-[10px] uppercase tracking-wide text-white/45">
+                  Your cloned voices
+                </p>
+                <ul className="space-y-2">
+                  {clonedList.map((voice) => (
+                    <li
+                      key={voice.id}
+                      className="flex items-center gap-2 rounded-xl border border-line bg-surface-low px-3 py-2"
+                    >
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-xs font-semibold text-white/85">
+                          {voice.name}
+                        </span>
+                        <span className="block truncate font-mono text-[10px] text-white/40">
+                          {voice.language} · {voice.engine}
+                        </span>
+                      </span>
+                      {voice.sample_url && (
+                        <button
+                          type="button"
+                          className={`icon-button h-8 w-8 shrink-0 ${FOCUS_RING}`}
+                          aria-label={`Play ${voice.name} reference clip`}
+                          title="Play reference clip"
+                          onClick={() =>
+                            void player.playFromUrl(String(voice.sample_url), {
+                              meta: { title: `${voice.name} sample` },
+                            })
+                          }
+                        >
+                          <PlayIcon className="h-3.5 w-3.5" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        className={`icon-button h-8 w-8 shrink-0 text-red-300/80 hover:border-red-400/60 hover:text-red-300 ${FOCUS_RING}`}
+                        aria-label={`Delete ${voice.name}`}
+                        title="Delete cloned voice"
+                        disabled={deletingId === voice.id}
+                        onClick={() => void handleDeleteCloned(voice)}
+                      >
+                        <TrashIcon className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
               </div>
             )}
           </div>

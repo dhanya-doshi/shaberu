@@ -14,6 +14,7 @@ import {
 } from "@/components/icons";
 import { useOnboarding } from "@/components/onboarding";
 import { ReportIssueButton } from "@/components/report-issue";
+import { Toggle } from "@/components/toggle";
 import {
   DEFAULT_AUTO_SKIP_OVERRIDES,
   readGlobalAutoSkipOverrides,
@@ -115,27 +116,16 @@ export function AppearanceSettingsPanel({
       </section>
 
       {/* PDF theming */}
-      <section aria-label="Apply theme to PDF">
-        <label className="flex cursor-pointer items-center justify-between gap-3 rounded-xl border border-line bg-white/[0.02] px-3 py-2.5">
-          <span>
-            <span className="block text-xs font-semibold text-white">
-              Apply theme to PDF
-            </span>
-            <span className="mt-0.5 block text-[10px] leading-relaxed text-white/45">
-              Tint rendered PDF pages to match the active theme while keeping
-              text crisp.
-            </span>
-          </span>
-          <input
-            type="checkbox"
-            data-pdf-theme-toggle="true"
+      <section aria-label="Apply theme to PDF" data-pdf-theme-toggle="true">
+        <div className="rounded-xl border border-line bg-white/[0.02] px-3 py-2.5">
+          <Toggle
             checked={settings.applyThemeToPdf}
-            onChange={(event) =>
-              updateSettings({ applyThemeToPdf: event.target.checked })
-            }
-            className="h-4 w-4 shrink-0 accent-accent"
+            onChange={(next) => updateSettings({ applyThemeToPdf: next })}
+            aria-label="Apply theme to PDF"
+            label="Apply theme to PDF"
+            hint="Tint rendered PDF pages to match the active theme while keeping text crisp."
           />
-        </label>
+        </div>
       </section>
 
       {/* Reader typography */}

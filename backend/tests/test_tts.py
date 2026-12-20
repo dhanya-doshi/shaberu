@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from app.config import get_settings
 from app.main import app
 from app.services import tts
 from app.services.tts import TTSError, VoiceCloneService
@@ -39,12 +40,16 @@ def make_wav(seconds: float, framerate: int = 8000) -> bytes:
 class FakeBucket:
     def __init__(self) -> None:
         self.uploads: dict[str, bytes] = {}
+        self.removed: list[str] = []
 
     def upload(self, path: str, data: bytes, file_options: dict[str, str] | None = None) -> None:
         self.uploads[path] = data
 
     def get_public_url(self, path: str) -> str:
         return f"https://storage.test/voice-samples/{path}"
+
+    def remove(self, paths: list[str]) -> None:
+        self.removed.extend(paths)
 
 
 class FakeStorage:
@@ -63,15 +68,46 @@ class FakeStorage:
 
 
 class FakeTable:
+    """Minimal chainable stand-in for the supabase-py query builder.
+
+    Supports the insert/select/delete + ``eq`` chains the clone service uses,
+    so list/delete can be exercised without a database.
+    """
+
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
         self.pending: dict[str, Any] | None = None
+        self._operation: str | None = None
+        self._filters: list[tuple[str, Any]] = []
 
     def insert(self, row: dict[str, Any]) -> FakeTable:
         self.pending = dict(row)
+        self._operation = "insert"
         return self
 
+    def select(self, _columns: str | None = None) -> FakeTable:
+        self._operation = "select"
+        return self
+
+    def delete(self) -> FakeTable:
+        self._operation = "delete"
+        return self
+
+    def eq(self, column: str, value: Any) -> FakeTable:
+        self._filters.append((column, value))
+        return self
+
+    def _matches(self, row: dict[str, Any]) -> bool:
+        return all(row.get(column) == value for column, value in self._filters)
+
     def execute(self) -> SimpleNamespace:
+        if self._operation == "select":
+            return SimpleNamespace(
+                data=[dict(row) for row in self.rows if self._matches(row)]
+            )
+        if self._operation == "delete":
+            self.rows[:] = [row for row in self.rows if not self._matches(row)]
+            return SimpleNamespace(data=[])
         assert self.pending is not None
         self.pending.setdefault("id", str(uuid.uuid4()))
         stored = dict(self.pending)
@@ -445,8 +481,15 @@ class TestVoiceCloning:
             service.create_voice(name="Short", audio=make_wav(seconds), filename="clip.wav")
 
     def test_rejects_unsupported_extension(self, service: VoiceCloneService) -> None:
-        with pytest.raises(TTSError, match=".wav or .mp3"):
+        with pytest.raises(TTSError, match=r"\.wav, \.mp3, or \.m4a"):
             service.create_voice(name="Sage", audio=b"data", filename="clip.ogg")
+
+    def test_accepts_m4a_reference(self) -> None:
+        # M4A/AAC is the default phone recording format. mutagen sniffs the
+        # container from the bytes, so a valid clip named .m4a passes both the
+        # suffix gate and the duration check.
+        assert ".m4a" in tts.CLIP_SUFFIXES
+        tts.validate_reference(make_wav(15), "reference.m4a")
 
     def test_rejects_empty_or_corrupt_audio(self, service: VoiceCloneService) -> None:
         with pytest.raises(TTSError):
@@ -480,3 +523,92 @@ class TestVoiceCloning:
 
         assert response.status_code == 422
         assert "between" in response.json()["detail"]
+
+
+class TestCloneStatus:
+    """`GET /api/voices/clone/status` must be honest — never fake a Space."""
+
+    def test_reports_unconfigured_when_space_env_missing(self, monkeypatch) -> None:
+        monkeypatch.delenv("HF_VOICE_SPACE", raising=False)
+        get_settings.cache_clear()
+        try:
+            with TestClient(app) as client:
+                response = client.get("/api/voices/clone/status")
+        finally:
+            get_settings.cache_clear()
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["configured"] is False
+        assert body["space"] is None
+        # The message must name the exact env var so the UI can explain itself.
+        assert "HF_VOICE_SPACE" in body["message"]
+        assert "not configured" in body["message"].lower()
+
+    def test_reports_configured_when_space_env_set(self, monkeypatch) -> None:
+        monkeypatch.setenv("HF_VOICE_SPACE", "owner/my-voice-space")
+        get_settings.cache_clear()
+        try:
+            with TestClient(app) as client:
+                response = client.get("/api/voices/clone/status")
+        finally:
+            get_settings.cache_clear()
+
+        assert response.status_code == 200
+        body = response.json()
+        assert body["configured"] is True
+        assert body["space"] == "owner/my-voice-space"
+
+
+class TestClonedVoiceManagement:
+    """Stored clones can be listed, auditioned (sample_url), and deleted."""
+
+    def test_lists_stored_clones(self, service: VoiceCloneService) -> None:
+        service.create_voice(
+            name="Sage", audio=make_wav(15), filename="sage.wav", language="en"
+        )
+        rows = service.list_cloned_voices()
+        assert len(rows) == 1
+        assert rows[0]["name"] == "Sage"
+        assert rows[0]["language"] == "en"
+        assert rows[0]["sample_url"]
+
+    def test_deletes_stored_clone(self, service: VoiceCloneService, db) -> None:
+        service.create_voice(
+            name="Sage", audio=make_wav(15), filename="sage.wav", language="en"
+        )
+        voice_id = db.profiles[0]["id"]
+        service.delete_cloned_voice(voice_id)
+        assert db.profiles == []
+
+    def test_delete_missing_clone_raises(self, service: VoiceCloneService) -> None:
+        with pytest.raises(TTSError, match="does not exist"):
+            service.delete_cloned_voice("missing-id")
+
+    def test_list_endpoint(
+        self, client: TestClient, service: VoiceCloneService
+    ) -> None:
+        service.create_voice(
+            name="Sage", audio=make_wav(15), filename="sage.wav", language="en"
+        )
+        response = client.get("/api/voices/clone")
+        assert response.status_code == 200
+        body = response.json()
+        assert len(body) == 1
+        assert body[0]["name"] == "Sage"
+
+    def test_delete_endpoint(
+        self, client: TestClient, service: VoiceCloneService, db
+    ) -> None:
+        service.create_voice(
+            name="Sage", audio=make_wav(15), filename="sage.wav", language="en"
+        )
+        voice_id = db.profiles[0]["id"]
+        response = client.delete(f"/api/voices/clone/{voice_id}")
+        assert response.status_code == 200
+        assert response.json() == {"deleted": True, "id": voice_id}
+        assert db.profiles == []
+
+    def test_delete_missing_clone_endpoint_returns_404(self, client: TestClient) -> None:
+        response = client.delete("/api/voices/clone/does-not-exist")
+        assert response.status_code == 404

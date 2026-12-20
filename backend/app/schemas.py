@@ -324,6 +324,38 @@ class VoiceCloneResponse(BaseModel):
     preview_url: str
 
 
+class VoiceCloneStatus(BaseModel):
+    """Honest report of whether the cloning Space is configured on the backend.
+
+    ``configured`` is true only when ``HF_VOICE_SPACE`` is set. ``message``
+    names the exact env vars so the UI never shows a fake "ready" state.
+    """
+
+    configured: bool
+    space: str | None = None
+    api_name: str = "/generate"
+    storage_bucket: str = "voice-samples"
+    message: str
+
+
+class ClonedVoiceOut(BaseModel):
+    """A stored clone profile returned by the list endpoint."""
+
+    id: str
+    name: str
+    engine: str
+    voice_id: str
+    language: str
+    sample_url: str | None = None
+
+
+class VoiceCloneDeleteResponse(BaseModel):
+    """Result of deleting a cloned voice."""
+
+    deleted: bool
+    id: str
+
+
 class RecapResponse(BaseModel):
     """Structured recap with markdown and a TTS-ready narration script."""
 
