@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { detectKokoroDevice } from "./tts-device";
+import { detectKokoroDevice, resolveKokoroModelOptions } from "./tts-device";
 
 /**
  * WebGPU probing must never hang or break model init: a missing, rejecting,
@@ -38,5 +38,40 @@ describe("detectKokoroDevice", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("resolveKokoroModelOptions", () => {
+  it("defaults WASM to quantized q8 weights", () => {
+    expect(resolveKokoroModelOptions("wasm")).toEqual({
+      device: "wasm",
+      dtype: "q8",
+    });
+    expect(resolveKokoroModelOptions("wasm", "q8")).toEqual({
+      device: "wasm",
+      dtype: "q8",
+    });
+  });
+
+  it("allows explicit fp32 on WASM", () => {
+    expect(resolveKokoroModelOptions("wasm", "fp32")).toEqual({
+      device: "wasm",
+      dtype: "fp32",
+    });
+  });
+
+  it("always pairs WebGPU with fp32, never q8", () => {
+    expect(resolveKokoroModelOptions("webgpu")).toEqual({
+      device: "webgpu",
+      dtype: "fp32",
+    });
+    expect(resolveKokoroModelOptions("webgpu", "q8")).toEqual({
+      device: "webgpu",
+      dtype: "fp32",
+    });
+    expect(resolveKokoroModelOptions("webgpu", "fp32")).toEqual({
+      device: "webgpu",
+      dtype: "fp32",
+    });
   });
 });

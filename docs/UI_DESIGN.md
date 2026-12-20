@@ -137,8 +137,8 @@ Type scale (defined in `tailwind.config.ts`): `display-lg` 40/48 −0.5px,
 
 ### Library & Import Hub — `frontend/app/page.tsx`
 
-- **Header:** 喋 logo + "Shaberu" + `Open Code · Free Forever` mono badge +
-  `Voice Studio · Edge & Cloned` pill (opens `VoiceStudioModal`).
+- **Header:** 喋 logo + "Shaberu", with compact report-issue, account auth,
+  and add-content actions.
 - **Hero:** "Your reading timelines" display heading + unified multi-format
   import strip (URL input → `ingestUrl` "Fetch article", plus "Upload PDF or
   TXT" → `AddContentModal`).
@@ -184,6 +184,15 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
 4. **Thumb-zone audio dock:** progress scrubber with mono estimated
    elapsed/total clocks, speed pill (0.05 steps popover), ±15s skip, play /
    pause, voice selector, offline chapter download, sleep timer, page turns.
+   The `VoicePicker` trigger shows a slim progress bar while the Kokoro model
+   loads; its popover header carries the live engine badge:
+   `Kokoro Neural · Active` once the worker has produced audio,
+   `Loading Neural Model… N%` with compact `Loading neural voice N%...`
+   progress while downloading (never killed by a timeout), or
+   `Fallback: Browser TTS` with the exact short error reason on hover/click
+   after a genuine crash. A Kokoro voice name never masks an active fallback.
+   **Fast Native Voice** is an explicit opt-in toggle (default off) and
+   device-only catalog voices are the only other browser-TTS paths.
 
 The header carries: back, title + mono timeline meta, `Offline cached` pill,
 timeline toggle, appearance, bookmark, study assistant, TOC, voice studio,
@@ -212,6 +221,7 @@ more.
 | `RecapBody` / `RecapPanel` | `components/recap-panel.tsx` | Grounded recap body / legacy modal |
 | `CompanionChatPanel` / `CompanionDrawer` | `components/companion-drawer.tsx` | Grounded chat body / legacy drawer |
 | `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio |
+| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover: gender/language filters, gender-matched preview, live engine badge (`Kokoro Neural · Active`, `Loading Neural Model… N%`, `Fallback: Browser TTS` + short reason), compact loading progress, explicit opt-in Fast Native Voice switch (off by default) |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |
 

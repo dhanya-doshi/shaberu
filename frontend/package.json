@@ -6,7 +6,10 @@
     "node": ">=22.13.0"
   },
   "scripts": {
+    "postinstall": "node scripts/copy-tts-assets.mjs",
+    "predev": "node scripts/copy-tts-assets.mjs",
     "dev": "next dev",
+    "prebuild": "node scripts/copy-tts-assets.mjs",
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
@@ -19,7 +22,8 @@
     "pdfjs-dist": "^6.5.438",
     "react": "19.1.0",
     "react-dom": "19.1.0",
-    "react-pdf": "^11.1.0"
+    "react-pdf": "^11.1.0",
+    "uccharan": "1.2.2"
   },
   "devDependencies": {
     "@eslint/eslintrc": "^3.3.1",

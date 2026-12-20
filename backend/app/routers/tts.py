@@ -1,9 +1,11 @@
 """Voice endpoints: the copyright-clean catalog and zero-shot cloning.
 
 Neural synthesis itself runs client-side in the browser on the Apache-2.0
-Kokoro-82M model (with the native Web Speech API as an instant fallback), so
-this router only serves the curated voice catalog and the optional cloning
-Space. See ``docs/THIRD_PARTY_NOTICES.md`` for model attribution.
+Kokoro-82M v1.0 model (with the native Web Speech API for locales Kokoro does
+not ship, as an explicit opt-in, and as a visibly reported last-resort
+fallback), so this router only serves the curated voice catalog and the
+optional cloning Space. See ``docs/THIRD_PARTY_NOTICES.md`` for model
+attribution.
 """
 
 from __future__ import annotations
