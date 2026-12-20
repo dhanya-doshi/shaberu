@@ -2468,6 +2468,66 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <NotesIcon className="h-4 w-4" />
           </button>
         </div>
+
+        {/* Sticky view toolbar: keep mode switching, TOC, and auto-scroll
+            reachable from any page deep in the book. */}
+        <div className="border-t border-line/60">
+          <div className="mx-auto max-w-3xl px-4">
+            <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 sm:gap-3 sm:py-3">
+              <div
+                data-tour="reader-view-mode"
+                className="inline-flex max-w-full rounded-xl border border-line p-1"
+              >
+                {pdfSource && (
+                  <button
+                    type="button"
+                    onClick={() => setMode("page")}
+                    className={`min-h-10 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:py-1.5 ${
+                      mode === "page" ? "bg-accent text-white" : "text-white/60 hover:text-white"
+                    }`}
+                  >
+                    Document View
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setMode("clean")}
+                  className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:gap-2 sm:py-1.5 ${
+                    mode === "clean" ? "bg-accent text-white" : "text-white/60 hover:text-white"
+                  }`}
+                >
+                  <BookIcon className="h-3.5 w-3.5 shrink-0" />
+                  <span className="whitespace-nowrap">Clean Text View</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {toc.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => setTocOpen(true)}
+                    className="chip hidden sm:inline-flex"
+                    aria-label="Open table of contents"
+                  >
+                    <ListIcon className="h-3.5 w-3.5" />
+                    TOC
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={toggleAutoScroll}
+                  aria-pressed={autoScroll}
+                  className={`chip min-h-11 sm:min-h-0 ${
+                    autoScroll ? "border-accent/60 text-accent" : "text-white/60"
+                  }`}
+                >
+                  <ArrowDownIcon className="h-3.5 w-3.5" />
+                  Auto-scroll
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       </header>
 
       <main
@@ -2497,60 +2557,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </button>
           </section>
         )}
-
-        <div className="flex flex-wrap items-center justify-between gap-2 py-4 sm:gap-3 sm:py-5">
-          <div
-            data-tour="reader-view-mode"
-            className="inline-flex max-w-full rounded-xl border border-line p-1"
-          >
-            {pdfSource && (
-              <button
-                type="button"
-                onClick={() => setMode("page")}
-                className={`min-h-10 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:py-1.5 ${
-                  mode === "page" ? "bg-accent text-white" : "text-white/60 hover:text-white"
-                }`}
-              >
-                Document View
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={() => setMode("clean")}
-              className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:gap-2 sm:py-1.5 ${
-                mode === "clean" ? "bg-accent text-white" : "text-white/60 hover:text-white"
-              }`}
-            >
-              <BookIcon className="h-3.5 w-3.5 shrink-0" />
-              <span className="whitespace-nowrap">Clean Text View</span>
-            </button>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {toc.length > 0 && (
-              <button
-                type="button"
-                onClick={() => setTocOpen(true)}
-                className="chip hidden sm:inline-flex"
-                aria-label="Open table of contents"
-              >
-                <ListIcon className="h-3.5 w-3.5" />
-                TOC
-              </button>
-            )}
-            <button
-              type="button"
-              onClick={toggleAutoScroll}
-              aria-pressed={autoScroll}
-              className={`chip min-h-11 sm:min-h-0 ${
-                autoScroll ? "border-accent/60 text-accent" : "text-white/60"
-              }`}
-            >
-              <ArrowDownIcon className="h-3.5 w-3.5" />
-              Auto-scroll
-            </button>
-          </div>
-        </div>
 
         {searchQuery.trim() && (
           <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/5 px-3 py-2 text-xs text-white/70">
@@ -2611,6 +2617,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   key={entry.page}
                   id={`page-${entry.page}`}
                   data-page-container={entry.page}
+                  className="scroll-mt-36"
                 >
                   <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/30">
                     Page {entry.page} · Timeline{" "}
