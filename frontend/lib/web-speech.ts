@@ -1,11 +1,11 @@
 /**
  * Native Web Speech API adapter.
  *
- * The browser's built-in `speechSynthesis` engine is the instant, zero-download
- * fallback while the Apache-2.0 Kokoro-82M model initializes in the Web Worker,
- * and the primary engine for locales Kokoro does not ship (Cantonese `zh-HK`,
- * Indian English `en-IN`, ...). It is also the graceful fallback whenever
- * Kokoro synthesis fails for a sentence.
+ * The browser's built-in `speechSynthesis` engine is the primary path for
+ * locales Kokoro does not ship (Cantonese `zh-HK`, Indian English `en-IN`),
+ * the explicit Fast Native Voice opt-in (off by default), and the visibly
+ * reported last-resort fallback if in-browser Kokoro synthesis genuinely
+ * crashes. It is never used to silently replace Kokoro while the model loads.
  */
 
 export interface WebSpeechLocalePick {
@@ -13,6 +13,56 @@ export interface WebSpeechLocalePick {
   lang: string;
   /** The matching device voice, when the browser exposes one. */
   voice: SpeechSynthesisVoice | null;
+}
+
+export type WebSpeechGender = "female" | "male";
+
+/**
+ * Explicit gender tokens found in device voice names/URIs. Matching is done
+ * token-by-token (never substring matching), so `"female"` can never satisfy
+ * a `"male"` check even though it contains the letters "male".
+ */
+const FEMALE_GENDER_TOKENS = new Set([
+  "female",
+  "woman",
+  "girl",
+  "lady",
+  "madam",
+  "ms",
+  "mrs",
+  "miss",
+  "f",
+  "fem",
+]);
+const MALE_GENDER_TOKENS = new Set([
+  "male",
+  "man",
+  "boy",
+  "gentleman",
+  "sir",
+  "mr",
+  "m",
+  "masc",
+]);
+
+/**
+ * Classify a device voice by its explicit gender tokens, or return null when
+ * the voice has no unambiguous marker. Never guesses from substring matches.
+ */
+export function webSpeechVoiceGender(
+  voice: Pick<SpeechSynthesisVoice, "name"> & { voiceURI?: string },
+): WebSpeechGender | null {
+  const raw = `${voice.name ?? ""} ${voice.voiceURI ?? ""}`.toLowerCase();
+  if (!raw.trim()) return null;
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  let female = false;
+  let male = false;
+  for (const token of tokens) {
+    if (FEMALE_GENDER_TOKENS.has(token)) female = true;
+    if (MALE_GENDER_TOKENS.has(token)) male = true;
+  }
+  if (female === male) return null; // both or neither: unknown, never guessed
+  return female ? "female" : "male";
 }
 
 export function isWebSpeechSupported(): boolean {
@@ -34,32 +84,77 @@ export function listDeviceVoices(): SpeechSynthesisVoice[] {
 }
 
 /**
- * Pick the best device voice for a list of preferred locales.
+ * Pick the best device voice for a list of preferred locales and, optionally,
+ * an explicit gender.
  *
- * Locales are tried in order (e.g. `["zh-HK", "zh"]`); the first locale with a
- * matching device voice wins, otherwise the first locale becomes the utterance
- * language and lets the OS choose the voice.
+ * Locales are tried in order (e.g. `["zh-HK", "zh"]`). When a gender is given,
+ * voices with a matching explicit gender token win; voices with no explicit
+ * marker may be used only when no same-gender voice exists, and a voice
+ * explicitly marked as the opposite gender is never selected. If no suitable
+ * voice is exposed, the first locale becomes the utterance language and lets
+ * the OS choose.
  */
 export function pickWebSpeechLocale(
   preferredLocales: string[],
   voices: SpeechSynthesisVoice[] = listDeviceVoices(),
+  gender: WebSpeechGender | null = null,
 ): WebSpeechLocalePick {
   const fallbackLang = preferredLocales[0] ?? "";
   if (voices.length === 0) {
     return { lang: fallbackLang, voice: null };
   }
+
+  const exactMatch = (voice: SpeechSynthesisVoice, locale: string) =>
+    voice.lang.toLowerCase() === locale.toLowerCase();
+  const primaryMatch = (voice: SpeechSynthesisVoice, locale: string) => {
+    const primary = locale.split("-")[0]?.toLowerCase();
+    return Boolean(primary) &&
+      voice.lang.toLowerCase().split("-")[0] === primary;
+  };
+
+  if (gender) {
+    const explicitSameGender = (voice: SpeechSynthesisVoice) =>
+      webSpeechVoiceGender(voice) === gender;
+    const unknownGender = (voice: SpeechSynthesisVoice) =>
+      webSpeechVoiceGender(voice) === null;
+
+    // 1. Exact locale + explicit matching gender.
+    for (const locale of preferredLocales) {
+      const match = voices.find(
+        (voice) => exactMatch(voice, locale) && explicitSameGender(voice),
+      );
+      if (match) return { lang: match.lang, voice: match };
+    }
+    // 2. Same primary language + explicit matching gender.
+    for (const locale of preferredLocales) {
+      const match = voices.find(
+        (voice) => primaryMatch(voice, locale) && explicitSameGender(voice),
+      );
+      if (match) return { lang: match.lang, voice: match };
+    }
+    // 3. Exact locale without a gender marker (never knowingly opposite).
+    for (const locale of preferredLocales) {
+      const match = voices.find(
+        (voice) => exactMatch(voice, locale) && unknownGender(voice),
+      );
+      if (match) return { lang: match.lang, voice: match };
+    }
+    // 4. Same primary language without a gender marker.
+    for (const locale of preferredLocales) {
+      const match = voices.find(
+        (voice) => primaryMatch(voice, locale) && unknownGender(voice),
+      );
+      if (match) return { lang: match.lang, voice: match };
+    }
+    return { lang: fallbackLang, voice: null };
+  }
+
   for (const locale of preferredLocales) {
-    const exact = voices.find(
-      (voice) => voice.lang.toLowerCase() === locale.toLowerCase(),
-    );
+    const exact = voices.find((voice) => exactMatch(voice, locale));
     if (exact) return { lang: exact.lang, voice: exact };
   }
   for (const locale of preferredLocales) {
-    const primary = locale.split("-")[0]?.toLowerCase();
-    if (!primary) continue;
-    const partial = voices.find(
-      (voice) => voice.lang.toLowerCase().split("-")[0] === primary,
-    );
+    const partial = voices.find((voice) => primaryMatch(voice, locale));
     if (partial) return { lang: partial.lang, voice: partial };
   }
   return { lang: fallbackLang, voice: null };

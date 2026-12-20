@@ -11,6 +11,7 @@ from __future__ import annotations
 import uuid
 import wave
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -141,25 +142,77 @@ FORBIDDEN_VOICE_NAMES = (
     "neural",
 )
 
-# Kokoro-82M voice ids shipped by the Apache-2.0 model (hexgrad/Kokoro-82M).
+# Every real voice id shipped by `onnx-community/Kokoro-82M-v1.0-ONNX`
+# (hexgrad/Kokoro-82M, Apache-2.0). Keep in sync with
+# `frontend/lib/voices.ts` (`KOKORO_MODEL_VOICES`).
 KNOWN_KOKORO_VOICES = {
-    "af_heart",
+    # American English
+    "af_alloy",
+    "af_aoede",
     "af_bella",
-    "am_michael",
+    "af_heart",
+    "af_jessica",
+    "af_kore",
+    "af_nicole",
+    "af_nova",
+    "af_river",
+    "af_sarah",
+    "af_sky",
+    "am_adam",
+    "am_echo",
+    "am_eric",
     "am_fenrir",
+    "am_liam",
+    "am_michael",
+    "am_onyx",
+    "am_puck",
+    "am_santa",
+    # British English
+    "bf_alice",
     "bf_emma",
     "bf_isabella",
+    "bf_lily",
+    "bm_daniel",
+    "bm_fable",
     "bm_george",
-    "jf_alpha",
-    "jm_kumo",
-    "zf_xiaoxiao",
-    "zm_yunxi",
-    "hf_beta",
-    "hm_psi",
-    "ff_siwis",
+    "bm_lewis",
+    # Spanish
     "ef_dora",
     "em_alex",
+    "em_santa",
+    # French
+    "ff_siwis",
+    # Hindi
+    "hf_alpha",
+    "hf_beta",
+    "hm_omega",
+    "hm_psi",
+    # Italian
+    "if_sara",
+    "im_nicola",
+    # Japanese
+    "jf_alpha",
+    "jf_gongitsune",
+    "jf_nezumi",
+    "jf_tebukuro",
+    "jm_kumo",
+    # Brazilian Portuguese
+    "pf_dora",
+    "pm_alex",
+    "pm_santa",
+    # Mandarin Chinese
+    "zf_xiaobei",
+    "zf_xiaoni",
+    "zf_xiaoxiao",
+    "zf_xiaoyi",
+    "zm_yunjian",
+    "zm_yunxi",
+    "zm_yunxia",
+    "zm_yunyang",
 }
+
+BACKEND_ROOT = Path(__file__).resolve().parents[1]
+APP_ROOT = BACKEND_ROOT / "app"
 
 
 class TestVoicePresets:
@@ -177,11 +230,50 @@ class TestVoicePresets:
             assert category in categories
 
     def test_kokoro_presets_reference_real_apache_voices(self) -> None:
+        assert tts.KOKORO_MODEL_VOICES == frozenset(KNOWN_KOKORO_VOICES)
         kokoro = [p for p in tts.list_presets() if p.engine == "kokoro"]
         assert kokoro, "expected in-browser Kokoro presets"
         for preset in kokoro:
             assert preset.voice in KNOWN_KOKORO_VOICES
             assert preset.license == "Apache-2.0"
+            assert preset.kokoro_support == "full"
+
+    def test_kokoro_presets_map_one_to_one_with_matching_gender(self) -> None:
+        kokoro = [p for p in tts.list_presets() if p.engine == "kokoro"]
+        voices = [preset.voice for preset in kokoro]
+        assert len(voices) == len(set(voices)), "duplicate Kokoro voice mapping"
+
+        for preset in kokoro:
+            derived = "Female" if preset.voice[1] == "f" else "Male"
+            assert preset.gender == derived, (
+                f"{preset.id} declares {preset.gender} but {preset.voice} is {derived}"
+            )
+            assert tts.kokoro_voice_gender(preset.voice) == derived
+            assert preset.gender in {"Female", "Male"}
+
+        by_id = {preset.id: preset for preset in kokoro}
+        assert by_id["in-tara"].voice == "hf_alpha"
+        assert by_id["in-arjun"].voice == "hm_omega"
+        assert by_id["jp-hikari"].voice == "jf_alpha"
+        assert by_id["jp-kumo"].voice == "jm_kumo"
+        assert by_id["cn-ling"].voice == "zf_xiaoxiao"
+        assert by_id["cn-wei"].voice == "zm_yunxi"
+        assert by_id["fr-celeste"].voice == "ff_siwis"
+        assert by_id["es-luna"].voice == "ef_dora"
+        assert by_id["es-mateo"].voice == "em_alex"
+
+    def test_kokoro_gender_helper_is_strict(self) -> None:
+        assert tts.kokoro_voice_gender("af_heart") == "Female"
+        assert tts.kokoro_voice_gender("am_michael") == "Male"
+        assert tts.kokoro_voice_gender("hf_alpha") == "Female"
+        assert tts.kokoro_voice_gender("hm_omega") == "Male"
+        assert tts.kokoro_voice_gender("ef_dora") == "Female"
+        assert tts.kokoro_voice_gender("em_alex") == "Male"
+        # Unknown ids never fall back to a default gender.
+        with pytest.raises(TTSError):
+            tts.kokoro_voice_gender("female")
+        with pytest.raises(TTSError):
+            tts.kokoro_voice_gender("zz_unknown")
 
     def test_device_presets_are_locale_based(self) -> None:
         device = [p for p in tts.list_presets() if p.engine == "web-speech"]
@@ -191,7 +283,19 @@ class TestVoicePresets:
         assert {"en-IN", "zh-HK"} <= locales
         for preset in device:
             assert preset.license == "On-device"
+            assert preset.kokoro_support == "device"
             assert preset.web_speech_locales
+
+    def test_removed_edge_tts_dependency_and_endpoints_stay_gone(self) -> None:
+        requirements = (BACKEND_ROOT / "requirements.txt").read_text(encoding="utf-8").lower()
+        assert "edge-tts" not in requirements
+        assert "edge_tts" not in requirements
+
+        for source_path in APP_ROOT.rglob("*.py"):
+            source = source_path.read_text(encoding="utf-8").lower()
+            assert "edge_tts" not in source
+            assert "edge-tts" not in source
+            assert "/api/tts/speak" not in source
 
     def test_no_trademarked_voice_names_survive(self) -> None:
         # User-facing preset names/descriptions must be original Shaberu
@@ -238,6 +342,21 @@ class TestVoicesEndpoint:
         assert ava["voice_id"] == "af_heart"
         assert ava["engine"] == "kokoro"
         assert ava["license"] == "Apache-2.0"
+        assert ava["kokoro_support"] == "full"
+
+        tara = next(voice for voice in body if voice["id"] == "in-tara")
+        assert tara["voice_id"] == "hf_alpha"
+        assert tara["kokoro_support"] == "full"
+        arjun = next(voice for voice in body if voice["id"] == "in-arjun")
+        assert arjun["voice_id"] == "hm_omega"
+        assert arjun["kokoro_support"] == "full"
+
+        for voice in body:
+            if voice["engine"] == "kokoro":
+                assert voice["kokoro_support"] == "full"
+                assert voice["license"] == "Apache-2.0"
+            else:
+                assert voice["kokoro_support"] == "device"
 
     def test_scraped_tts_endpoints_are_gone(self) -> None:
         with TestClient(app) as client:

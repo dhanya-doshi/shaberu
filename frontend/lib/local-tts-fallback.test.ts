@@ -3,10 +3,13 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 /**
  * Playback-fallback guarantees.
  *
- * Whenever the Kokoro worker errors, crashes, or hangs, `synthesizeForPlayback`
- * must hand back a device-engine (Web Speech) narration so playback always
- * produces audio instead of stalling in silence. Each test gets a fresh module
- * registry (fresh worker/status state) via `vi.resetModules()`.
+ * Whenever the Kokoro worker errors, crashes, or hangs during synthesis,
+ * `synthesizeForPlayback` must hand back a device-engine (Web Speech)
+ * narration so playback always produces audio instead of stalling in silence —
+ * and must surface the exact short reason for the voice picker badge. A slow
+ * first model load, on the other hand, is never abandoned or timed out.
+ * Each test gets a fresh module registry (fresh worker/status state) via
+ * `vi.resetModules()`.
  */
 
 interface PostedMessage {
@@ -53,18 +56,30 @@ function readyResponder(): Responder {
   return (message, worker) => {
     if (message.type === "init") {
       worker.emit({ ...READY, device: "wasm", progress: 1 });
+    } else if (message.type === "synthesize") {
+      worker.emit({
+        type: "result",
+        requestId: message.requestId,
+        audio: new Float32Array(2400),
+        sampleRate: 24000,
+        durationMs: 100,
+      });
     }
   };
 }
+
+let errorSpy: ReturnType<typeof vi.spyOn>;
 
 beforeEach(() => {
   vi.resetModules();
   FakeWorker.last = null;
   responder = () => {};
   vi.stubGlobal("Worker", FakeWorker);
+  errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 });
 
 afterEach(() => {
+  errorSpy.mockRestore();
   vi.unstubAllGlobals();
   vi.useRealTimers();
 });
@@ -83,11 +98,21 @@ describe("local-tts playback fallbacks", () => {
         });
       }
     };
-    const { ensureLocalTts, synthesizeForPlayback } = await import("./local-tts");
+    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
+      await import("./local-tts");
 
     await expect(ensureLocalTts()).resolves.toMatchObject({ state: "ready" });
     const speech = await synthesizeForPlayback("Hello there.", "us-ava", 1);
     expect(speech.kind).toBe("device");
+
+    const status = getLocalTtsStatus();
+    expect(status.fallbackReason).toContain("model exploded");
+    expect(status.producedAudio).toBe(false);
+    const badge = describeLocalTtsBadge(status);
+    expect(badge.kind).toBe("fallback");
+    expect(badge.label).toBe("Fallback: Browser TTS");
+    expect(badge.reason).toContain("model exploded");
+    expect(errorSpy).toHaveBeenCalled();
   });
 
   it("falls back to the device engine when synthesis hangs past the timeout", async () => {
@@ -98,18 +123,22 @@ describe("local-tts playback fallbacks", () => {
       }
       // synthesize: deliberately never responds (a hung worker).
     };
-    const { ensureLocalTts, synthesizeForPlayback } = await import("./local-tts");
+    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
+      await import("./local-tts");
 
     await ensureLocalTts();
     const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
     await vi.advanceTimersByTimeAsync(60_000);
     const speech = await playback;
     expect(speech.kind).toBe("device");
+    const status = getLocalTtsStatus();
+    expect(status.fallbackReason).toContain("timed out");
+    expect(describeLocalTtsBadge(status).label).toBe("Fallback: Browser TTS");
   });
 
   it("falls back to the device engine after a worker crash", async () => {
     responder = readyResponder();
-    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus } =
+    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
       await import("./local-tts");
 
     await ensureLocalTts();
@@ -118,22 +147,98 @@ describe("local-tts playback fallbacks", () => {
 
     const speech = await synthesizeForPlayback("Hello there.", "us-ava", 1);
     expect(speech.kind).toBe("device");
+    const badge = describeLocalTtsBadge(getLocalTtsStatus());
+    expect(badge.label).toBe("Fallback: Browser TTS");
+    expect(badge.reason).toBe("worker crashed");
+    expect(errorSpy).toHaveBeenCalled();
   });
 
-  it("surfaces an init timeout but keeps narrating with the device engine", async () => {
-    vi.useFakeTimers();
-    responder = () => {
-      // init: deliberately never responds (a stalled model download).
+  it("surfaces an init error and narrates with the device engine", async () => {
+    responder = (message, worker) => {
+      if (message.type === "init") {
+        worker.emit({
+          type: "status",
+          state: "error",
+          device: null,
+          progress: null,
+          error: "blocked cdn.jsdelivr.net/ort-wasm.mjs",
+        });
+      }
     };
-    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus } =
+    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
       await import("./local-tts");
 
-    const ready = ensureLocalTts();
-    await vi.advanceTimersByTimeAsync(180_000);
-    await expect(ready).resolves.toMatchObject({ state: "error" });
-    expect(getLocalTtsStatus().state).toBe("error");
-
+    await expect(ensureLocalTts()).resolves.toMatchObject({
+      state: "error",
+      error: "blocked cdn.jsdelivr.net/ort-wasm.mjs",
+    });
     const speech = await synthesizeForPlayback("Hello there.", "us-ava", 1);
     expect(speech.kind).toBe("device");
+    const badge = describeLocalTtsBadge(getLocalTtsStatus());
+    expect(badge.kind).toBe("fallback");
+    expect(badge.label).toBe("Fallback: Browser TTS");
+    expect(badge.reason).toBe("blocked cdn.jsdelivr.net/ort-wasm.mjs");
+    expect(errorSpy).toHaveBeenCalled();
+  });
+
+  it("never kills a slow first load and reports live progress", async () => {
+    vi.useFakeTimers();
+    responder = (message, worker) => {
+      if (message.type === "init") {
+        // A slow model download: report 45% and wait.
+        worker.emit({
+          type: "status",
+          state: "loading",
+          device: "wasm",
+          progress: 0.45,
+        });
+      } else if (message.type === "synthesize") {
+        worker.emit({
+          type: "result",
+          requestId: message.requestId,
+          audio: new Float32Array(2400),
+          sampleRate: 24000,
+          durationMs: 100,
+        });
+      }
+    };
+    const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
+      await import("./local-tts");
+
+    let settled = false;
+    const ready = ensureLocalTts().then((value) => {
+      settled = true;
+      return value;
+    });
+
+    const loadingStatus = getLocalTtsStatus();
+    expect(loadingStatus.state).toBe("loading");
+    expect(loadingStatus.progress).toBeCloseTo(0.45);
+    const loadingBadge = describeLocalTtsBadge(loadingStatus);
+    expect(loadingBadge.kind).toBe("loading");
+    expect(loadingBadge.label).toBe("Loading Neural Model… 45%");
+    expect(loadingBadge.loadingText).toBe("Loading neural voice 45%...");
+    expect(loadingBadge.percent).toBe(45);
+
+    // Advance far past the old 180s permanent timeout: the worker must live on.
+    await vi.advanceTimersByTimeAsync(600_000);
+    expect(settled).toBe(false);
+    expect(getLocalTtsStatus().state).toBe("loading");
+
+    // The load finishes and Kokoro produces neural audio.
+    FakeWorker.last?.emit({
+      type: "status",
+      state: "ready",
+      device: "wasm",
+      progress: 1,
+    });
+    await expect(ready).resolves.toMatchObject({ state: "ready" });
+    expect(settled).toBe(true);
+
+    const speech = await synthesizeForPlayback("Hello there.", "us-ava", 1);
+    expect(speech.kind).toBe("kokoro");
+    const activeBadge = describeLocalTtsBadge(getLocalTtsStatus());
+    expect(activeBadge.kind).toBe("active");
+    expect(activeBadge.label).toBe("Kokoro Neural · Active");
   });
 });

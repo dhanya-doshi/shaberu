@@ -1,7 +1,26 @@
+import path from "node:path";
+import { createRequire } from "node:module";
 import type { NextConfig } from "next";
+
+const require = createRequire(path.join(process.cwd(), "package.json"));
+const uccharanWasmGlue = path.join(
+  path.dirname(require.resolve("uccharan")),
+  "dist",
+  "uccharan_wasm.js",
+);
 
 const nextConfig: NextConfig = {
   reactStrictMode: true,
+  webpack(config) {
+    config.resolve = config.resolve ?? {};
+    config.resolve.alias = {
+      ...(config.resolve.alias ?? {}),
+      // The uccharan package's `exports` map doesn't expose its wasm-bindgen
+      // glue; the TTS worker imports it via this alias so webpack can bundle it.
+      "uccharan-wasm": uccharanWasmGlue,
+    };
+    return config;
+  },
   async headers() {
     return [
       {

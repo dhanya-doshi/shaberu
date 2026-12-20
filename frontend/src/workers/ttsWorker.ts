@@ -1,29 +1,33 @@
 /**
  * Shaberu text-to-speech Web Worker.
  *
- * Runs the Apache-2.0 licensed Kokoro-82M model (ONNX weights:
- * `onnx-community/Kokoro-82M-ONNX`, quantized `q8`) fully in the browser:
+ * Runs the Apache-2.0 licensed Kokoro-82M v1.0 model
+ * (`onnx-community/Kokoro-82M-v1.0-ONNX`) fully in the browser:
  *
- * - **Device selection** — probes WebGPU (`navigator.gpu.requestAdapter`) and
- *   falls back to WebAssembly automatically; if a WebGPU load fails on a
- *   particular driver, the model is retried on WASM.
- * - **Weight caching** — Transformers.js caches the downloaded model weights
- *   in the browser's Cache Storage, and kokoro-js caches each voice style
- *   vector in a dedicated `kokoro-voices` Cache Storage bucket, so repeat
- *   visits synthesize without re-downloading.
+ * - **Device selection** — probes WebGPU (`navigator.gpu.requestAdapter`);
+ *   only a successful adapter probe selects WebGPU, and WebGPU always loads
+ *   the full-precision `fp32` weights. The default is WebAssembly with
+ *   quantized `q8` weights; if a WebGPU load fails on a particular driver,
+ *   the model is retried on WASM + `q8`.
+ * - **Local ONNX Runtime assets** — `wasmPaths` points at our same-origin
+ *   `/onnx/` directory (copied from the installed `onnxruntime-web` by
+ *   `scripts/copy-tts-assets.mjs`), so Transformers.js never loads the
+ *   blocked jsDelivr ESM `.mjs` shim.
+ * - **Grapheme-to-phoneme** — every Kokoro-82M v1.0 language (English,
+ *   Japanese, Mandarin, Hindi, French, Spanish, Italian, Portuguese) is
+ *   phonemized by uccharan WASM assets served from `/uccharan/`.
+ * - **Weight caching** — Transformers.js caches model weights in Cache
+ *   Storage and kokoro-js caches voice style vectors in `kokoro-voices`.
  * - **Pre-buffering** — `prepare` messages synthesize the next sentence into
- *   an in-worker cache while the current sentence is still playing, so
- *   sentence transitions are gapless. Requests keep the caller's playback
- *   speed, which the client re-applies to the audio element for the whole
- *   queue.
+ *   an in-worker cache while the current sentence is still playing.
  *
- * The native Web Speech API (see `lib/web-speech.ts`) covers the download
- * window on a first visit and locales Kokoro does not ship.
+ * The native Web Speech API (see `lib/web-speech.ts`) is only used for the
+ * explicit device-only catalog extras or as a visibly reported last resort
+ * when Kokoro genuinely crashes.
  */
 
 import { KokoroTTS, type GenerateOptions } from "kokoro-js";
 import { env } from "@huggingface/transformers";
-import { phonemize } from "phonemizer";
 
 import {
   KOKORO_DTYPE,
@@ -31,12 +35,18 @@ import {
   findVoice,
   isValidKokoroVoice,
 } from "../../lib/voices";
+import { phonemizeKokoro } from "../../lib/kokoro-g2p";
 import { stripMarkdownForSpeech } from "../../lib/formatting";
 import {
   detectKokoroDevice,
+  resolveKokoroModelOptions,
   type GpuLike,
   type KokoroDevice,
 } from "../../lib/tts-device";
+import {
+  createKokoroProgressTracker,
+  type TransformersProgressInfo,
+} from "../../lib/tts-progress";
 import type { VoicePreset } from "../../lib/types";
 
 // The project tsconfig ships the DOM lib, not the webworker lib, so type the
@@ -84,9 +94,24 @@ const prepared = new Map<string, PreparedAudio>();
 /** Request ids cancelled by the client (skip/seek/new track). */
 const cancelledRequests = new Set<number>();
 
+const ONNX_WASM_PATHS = "/onnx/";
+
 let tts: KokoroTTS | null = null;
 let initPromise: Promise<void> | null = null;
 let activeDevice: KokoroDevice | null = null;
+const progressTracker = createKokoroProgressTracker();
+
+interface OnnxRuntimeEnvironment {
+  wasmPaths?: string;
+  backends?: {
+    onnx?: {
+      wasm?: {
+        wasmPaths?: string;
+        numThreads?: number;
+      };
+    };
+  };
+}
 
 /**
  * Keep WASM thread usage conservative on mobile and low-memory (<= 8 GB)
@@ -115,27 +140,33 @@ function configureWasmThreads(): void {
     const threads = lowMemory
       ? 1
       : Math.min(Math.max(cores - 1, 1), 4);
-    const wasm = (
-      env as unknown as {
-        backends?: { onnx?: { wasm?: { numThreads?: number } } };
-      }
-    )?.backends?.onnx?.wasm;
+    const runtime = env as unknown as OnnxRuntimeEnvironment;
+    const wasm = runtime.backends?.onnx?.wasm;
     if (wasm) wasm.numThreads = threads;
   } catch {
     // Thread tuning is an optimization; defaults remain safe.
   }
 }
 
-/** espeak-ng languages for Kokoro voices that ship an espeak fallback. */
-const ESPEAK_LANG_BY_LETTER: Record<string, string> = {
-  e: "es", // Spanish
-  f: "fr-fr", // French
-  h: "hi", // Hindi
-  i: "it", // Italian
-  p: "pt-br", // Brazilian Portuguese
-};
-
-class UnsupportedLanguageError extends Error {}
+/**
+ * Point ONNX Runtime Web at the same-origin assets copied from the exact
+ * installed `onnxruntime-web` package. Both the legacy top-level `wasmPaths`
+ * and the ONNX backend `wasmPaths` must be set so neither Next.js nor a proxy
+ * setup can fall back to the blocked `cdn.jsdelivr.net` `.mjs` URL.
+ */
+function configureOnnxRuntime(): void {
+  try {
+    const runtime = env as unknown as OnnxRuntimeEnvironment;
+    runtime.wasmPaths = ONNX_WASM_PATHS;
+    if (!runtime.backends) runtime.backends = {};
+    if (!runtime.backends.onnx) runtime.backends.onnx = {};
+    if (!runtime.backends.onnx.wasm) runtime.backends.onnx.wasm = {};
+    runtime.backends.onnx.wasm.wasmPaths = ONNX_WASM_PATHS;
+  } catch (cause) {
+    console.error("[shaberu] Could not configure ONNX Runtime wasmPaths", cause);
+  }
+  configureWasmThreads();
+}
 
 function preparedKey(text: string, voice: string, speed: number): string {
   return `${voice}\u0000${text}\u0000${speed}`;
@@ -156,21 +187,8 @@ function cachePrepared(key: string, result: PreparedAudio): void {
   }
 }
 
-function progressCallback(item: {
-  status?: string;
-  progress?: number;
-  loaded?: number;
-  total?: number;
-}): void {
-  if (item.status === "ready" || item.status === "done") return;
-  const progress =
-    typeof item.progress === "number" && Number.isFinite(item.progress)
-      ? Math.min(Math.max(item.progress, 0), 1)
-      : typeof item.loaded === "number" &&
-          typeof item.total === "number" &&
-          item.total > 0
-        ? Math.min(item.loaded / item.total, 1)
-        : null;
+function progressCallback(item: TransformersProgressInfo): void {
+  const progress = progressTracker.update(item);
   if (progress === null) return;
   scope.postMessage({
     type: "status",
@@ -180,31 +198,40 @@ function progressCallback(item: {
   });
 }
 
-async function loadModel(modelId: string, dtype: "q8" | "fp32"): Promise<void> {
-  configureWasmThreads();
+async function loadModel(
+  modelId: string,
+  requestedDtype: "q8" | "fp32",
+): Promise<void> {
+  configureOnnxRuntime();
   // A rejecting or hanging WebGPU adapter probe must never stall model init:
   // detectKokoroDevice catches the rejection and times out to WASM.
   const nav = self as unknown as { gpu?: GpuLike };
   activeDevice = await detectKokoroDevice(nav.gpu);
+  const options = resolveKokoroModelOptions(activeDevice, requestedDtype);
+  progressTracker.reset();
   try {
     tts = await KokoroTTS.from_pretrained(modelId, {
-      dtype,
-      device: activeDevice,
+      ...options,
       progress_callback: progressCallback,
     });
   } catch (webgpuFailure) {
     if (activeDevice !== "webgpu") throw webgpuFailure;
-    // Some drivers advertise WebGPU but fail during model init; retry on WASM.
+    // Some drivers advertise WebGPU but fail during model init; retry on WASM
+    // with quantized q8 weights (never q8 on WebGPU).
+    console.warn(
+      "[shaberu] Kokoro-82M WebGPU load failed; retrying on WASM q8",
+      webgpuFailure,
+    );
     activeDevice = "wasm";
+    progressTracker.reset();
     scope.postMessage({
       type: "status",
       state: "loading",
       device: "wasm",
-      progress: null,
+      progress: 0,
     });
     tts = await KokoroTTS.from_pretrained(modelId, {
-      dtype,
-      device: "wasm",
+      ...resolveKokoroModelOptions("wasm", requestedDtype),
       progress_callback: progressCallback,
     });
   }
@@ -214,47 +241,25 @@ function resolveKokoroVoice(
   voiceId: string,
   preset: VoicePreset | null,
 ): string | null {
-  if (preset && preset.engine === "kokoro" && preset.voice_id) {
-    return preset.voice_id;
+  if (preset) {
+    if (preset.engine !== "kokoro") return null;
+    const id = (preset.voice_id ?? "").trim().toLowerCase();
+    return isValidKokoroVoice(id) ? id : null;
   }
-  // Accept raw Kokoro voice ids (e.g. "af_heart") for advanced callers,
-  // validated against the model's own voice list. The remaining multilingual
-  // prefixes route through the espeak phonemizer path (and intentionally
-  // surface UnsupportedLanguageError for locales it cannot G2P in-browser).
-  if (isValidKokoroVoice(voiceId)) return voiceId;
-  if (/^[jzefhip][a-z]?_[a-z0-9]+$/.test(voiceId)) return voiceId;
-  return null;
+  // Accept raw Kokoro v1.0 voice ids (e.g. "af_heart", "jf_alpha") for
+  // advanced callers, validated against the model's own voice list.
+  const raw = (voiceId ?? "").trim().toLowerCase();
+  return isValidKokoroVoice(raw) ? raw : null;
 }
 
-/**
- * Phonemize non-English text and run it through the model's tokenizer.
- *
- * English voices take the library's own `generate()` path (text normalization
- * + espeak `en-us`/`en-gb`). Japanese and Mandarin need the misaki G2P
- * library, which is Python-only today, so they surface
- * `UnsupportedLanguageError` and the client narrates them with the native Web
- * Speech engine instead.
- */
-async function synthesizeMultilingual(
-  text: string,
-  kokoroVoice: string,
-  speed: number,
-): Promise<PreparedAudio> {
-  if (!tts) throw new Error("engine-not-ready");
-  const letter = kokoroVoice.charAt(0);
-  const lang = ESPEAK_LANG_BY_LETTER[letter];
-  if (!lang) {
-    throw new UnsupportedLanguageError(
-      `Kokoro voice "${kokoroVoice}" needs a G2P path unavailable in-browser.`,
-    );
+class VoiceSelectionError extends Error {
+  code: "unknown-voice" | "voice-not-kokoro";
+
+  constructor(code: "unknown-voice" | "voice-not-kokoro", message: string) {
+    super(message);
+    this.name = "VoiceSelectionError";
+    this.code = code;
   }
-  const phones = (await phonemize(text, lang)).join(" ");
-  const { input_ids } = tts.tokenizer(phones, { truncation: true });
-  const audio = await tts.generate_from_ids(input_ids, {
-    voice: kokoroVoice as GenerateOptions["voice"],
-    speed,
-  });
-  return toPrepared(audio);
 }
 
 interface RawAudioLike {
@@ -266,6 +271,12 @@ interface RawAudioLike {
 function toPrepared(audio: RawAudioLike): PreparedAudio {
   const samples = audio.audio;
   const sampleRate = audio.sampling_rate;
+  if (!samples || samples.length === 0) {
+    throw new Error("Kokoro-82M returned empty audio.");
+  }
+  if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
+    throw new Error(`Kokoro-82M returned an invalid sample rate: ${sampleRate}.`);
+  }
   return {
     audio: samples,
     sampleRate,
@@ -273,30 +284,52 @@ function toPrepared(audio: RawAudioLike): PreparedAudio {
   };
 }
 
+/**
+ * Phonemize text with uccharan (covers every Kokoro-82M v1.0 language) and
+ * feed the phonemes straight into the Kokoro tokenizer + model.
+ */
 async function synthesize(
   text: string,
   voiceId: string,
   speed: number,
 ): Promise<PreparedAudio> {
-  if (!tts) throw new Error("engine-not-ready");
+  if (!tts) throw new Error("The Kokoro engine is still initializing.");
   const preset = findVoice(voiceId);
   const kokoroVoice = resolveKokoroVoice(voiceId, preset);
   if (!kokoroVoice) {
-    throw new UnsupportedLanguageError(`Unknown Shaberu voice "${voiceId}".`);
+    if (preset && preset.engine === "kokoro") {
+      throw new VoiceSelectionError(
+        "voice-not-kokoro",
+        `Voice "${preset.name}" is not mapped to a valid Kokoro-82M v1.0 voice id.`,
+      );
+    }
+    throw new VoiceSelectionError(
+      "unknown-voice",
+      `Unknown Kokoro voice "${voiceId}".`,
+    );
   }
   const effectiveSpeed = Number.isFinite(speed)
     ? Math.min(Math.max(speed, 0.5), 2)
     : 1;
 
-  if (kokoroVoice.startsWith("a") || kokoroVoice.startsWith("b")) {
-    // American/British English: kokoro-js handles normalization + phonemes.
-    const audio = await tts.generate(text, {
-      voice: kokoroVoice as GenerateOptions["voice"],
-      speed: effectiveSpeed,
-    });
-    return toPrepared(audio);
+  const phones = (await phonemizeKokoro(text, kokoroVoice)).trim();
+  if (!phones) {
+    throw new Error(`No phonemes were produced for Kokoro voice "${kokoroVoice}".`);
   }
-  return synthesizeMultilingual(text, kokoroVoice, effectiveSpeed);
+  const encoded = tts.tokenizer(phones, { truncation: true });
+  const inputIds = encoded?.input_ids;
+  const dims = inputIds?.dims;
+  if (!inputIds || !Array.isArray(dims) || dims.length === 0) {
+    throw new Error("The Kokoro tokenizer returned no input ids.");
+  }
+  if (dims[dims.length - 1] < 3) {
+    throw new Error("The Kokoro tokenizer input is too short.");
+  }
+  const audio = await tts.generate_from_ids(inputIds, {
+    voice: kokoroVoice as GenerateOptions["voice"],
+    speed: effectiveSpeed,
+  });
+  return toPrepared(audio);
 }
 
 async function handleInit(message: InitMessage): Promise<void> {
@@ -311,7 +344,7 @@ async function handleInit(message: InitMessage): Promise<void> {
   }
   if (!initPromise) {
     const modelId = message.modelId || KOKORO_MODEL_ID;
-    const dtype = message.dtype || KOKORO_DTYPE;
+    const dtype = message.dtype === "fp32" ? "fp32" : KOKORO_DTYPE;
     scope.postMessage({
       type: "status",
       state: "loading",
@@ -380,15 +413,16 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
   const cached = prepared.get(key);
   if (cached) {
     if (cancelledRequests.delete(message.requestId)) return;
+    const copy = cached.audio.slice();
     scope.postMessage(
       {
         type: "result",
         requestId: message.requestId,
-        audio: cached.audio.slice(),
+        audio: copy,
         sampleRate: cached.sampleRate,
         durationMs: cached.durationMs,
       },
-      [cached.audio.slice().buffer],
+      [copy.buffer],
     );
     return;
   }
@@ -409,16 +443,20 @@ async function handleSynthesis(message: SynthesisMessage): Promise<void> {
     );
   } catch (cause) {
     cancelledRequests.delete(message.requestId);
-    if (cause instanceof UnsupportedLanguageError) {
+    if (cause instanceof VoiceSelectionError) {
       scope.postMessage({
         type: "error",
         requestId: message.requestId,
-        code: "unsupported-language",
+        code: cause.code,
         message: cause.message,
       });
       return;
     }
     const detail = cause instanceof Error ? cause.message : String(cause);
+    console.error(
+      `[shaberu] Kokoro-82M synthesis failed for voice "${message.voice}":`,
+      cause,
+    );
     scope.postMessage({
       type: "error",
       requestId: message.requestId,
@@ -454,17 +492,20 @@ scope.addEventListener("message", (event) => {
     } catch (cause) {
       const detail = cause instanceof Error ? cause.message : String(cause);
       if (message.type === "init") {
+        console.error("[shaberu] Kokoro-82M failed to load:", cause);
         scope.postMessage({
           type: "status",
           state: "error",
           device: activeDevice,
+          progress: null,
           error: detail,
         });
         return;
       }
+      const requestId = (message as SynthesisMessage).requestId ?? 0;
       scope.postMessage({
         type: "error",
-        requestId: (message as SynthesisMessage).requestId ?? 0,
+        requestId,
         code: "synthesis-failed",
         message: detail,
       });

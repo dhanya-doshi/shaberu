@@ -3,10 +3,9 @@ import {
   KOKORO_DTYPE,
   KOKORO_MODEL_ID,
   findVoice,
+  normalizeVoiceGender,
 } from "./voices";
-import {
-  pickWebSpeechLocale,
-} from "./web-speech";
+import { pickWebSpeechLocale } from "./web-speech";
 import { stripMarkdownForSpeech } from "./formatting";
 import {
   estimateSentenceDurationMs,
@@ -17,14 +16,15 @@ import type { VoicePreset, WordBoundary } from "./types";
 /**
  * Client-side speech engine manager.
  *
- * Primary engine: the Apache-2.0 Kokoro-82M model running in a dedicated Web
- * Worker (`src/workers/ttsWorker.ts`) with WebGPU detection and WASM fallback;
- * model weights are cached in browser storage after the first load.
+ * Primary engine: the Apache-2.0 Kokoro-82M v1.0 model running in a dedicated
+ * Web Worker (`src/workers/ttsWorker.ts`) on WASM+q8 by default (WebGPU+fp32
+ * only when an adapter probe succeeds). Model weights are cached in browser
+ * storage after the first load, and a slow first load is never abandoned or
+ * killed — the UI shows live download progress instead.
  *
- * Instant fallback: the native Web Speech API narrates immediately while the
- * model downloads on a first visit, handles locales Kokoro does not ship
- * (Cantonese `zh-HK`, Indian English `en-IN`, ...), and catches any Kokoro
- * synthesis failure so playback never stops.
+ * Browser Web Speech: primary for the explicit device-only catalog extras
+ * (Cantonese `zh-HK`, Indian English `en-IN`), explicit Fast Native Voice
+ * opt-in, or as a visibly surfaced fallback when Kokoro genuinely crashes.
  */
 
 export type LocalTtsState = "idle" | "loading" | "ready" | "error";
@@ -35,9 +35,137 @@ export interface LocalTtsStatus {
   /** 0..1 download progress while loading, null when unknown. */
   progress: number | null;
   error: string | null;
+  /** True once the worker actually returned synthesized Kokoro audio. */
+  producedAudio: boolean;
+  /**
+   * Short reason shown in the UI whenever playback is using browser TTS
+   * instead of Kokoro (e.g. after a genuine load/synthesis crash).
+   */
+  fallbackReason: string | null;
 }
 
 export type LocalSpeechEngine = "kokoro" | "device";
+
+export const ENGINE_LABEL_ACTIVE = "Kokoro Neural · Active";
+export const ENGINE_LABEL_LOADING = "Loading Neural Model…";
+export const ENGINE_LABEL_READY = "Kokoro Neural · Ready";
+export const ENGINE_LABEL_FALLBACK = "Fallback: Browser TTS";
+
+export type LocalTtsBadgeKind = "active" | "loading" | "ready" | "fallback";
+
+export interface LocalTtsEngineBadge {
+  kind: LocalTtsBadgeKind;
+  /** Badge label shown in the voice picker header. */
+  label: string;
+  /** Compact detail/reason shown on hover or click. */
+  detail: string;
+  /** Short fallback reason when `kind === "fallback"`. */
+  reason: string | null;
+  /** 0..100 download percentage while loading, otherwise null. */
+  percent: number | null;
+  /** Compact loading copy, e.g. `Loading neural voice 45%...`. */
+  loadingText: string | null;
+}
+
+/** 0..100 percentage derived from a 0..1 progress value, or null. */
+export function progressPercent(progress: number | null): number | null {
+  if (progress === null || !Number.isFinite(progress)) return null;
+  return Math.round(Math.min(Math.max(progress, 0), 1) * 100);
+}
+
+/** Compact loading progress copy shown inside the trigger/popover. */
+export function formatLoadingProgress(progress: number | null): string {
+  const percent = progressPercent(progress);
+  return percent === null
+    ? "Loading neural voice..."
+    : `Loading neural voice ${percent}%...`;
+}
+
+/**
+ * Pure helper describing the live engine indicator for the voice picker.
+ * Never lets a Kokoro voice name mask an active browser-TTS fallback.
+ */
+export function describeLocalTtsBadge(
+  status: LocalTtsStatus = getLocalTtsStatus(),
+  options: { preferDeviceEngine?: boolean; deviceVoice?: boolean } = {},
+): LocalTtsEngineBadge {
+  if (options.preferDeviceEngine) {
+    const reason = "Fast Native Voice is enabled.";
+    return {
+      kind: "fallback",
+      label: ENGINE_LABEL_FALLBACK,
+      detail: reason,
+      reason,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  if (options.deviceVoice) {
+    const reason = "Device voice uses browser TTS.";
+    return {
+      kind: "fallback",
+      label: ENGINE_LABEL_FALLBACK,
+      detail: reason,
+      reason,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  if (status.fallbackReason) {
+    return {
+      kind: "fallback",
+      label: ENGINE_LABEL_FALLBACK,
+      detail: status.fallbackReason,
+      reason: status.fallbackReason,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  if (status.state === "error") {
+    const reason = status.error || "Kokoro failed to load.";
+    return {
+      kind: "fallback",
+      label: ENGINE_LABEL_FALLBACK,
+      detail: reason,
+      reason,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  if (status.state === "loading" || status.state === "idle") {
+    const percent = progressPercent(status.progress);
+    const loadingText = formatLoadingProgress(status.progress);
+    return {
+      kind: "loading",
+      label:
+        percent === null
+          ? ENGINE_LABEL_LOADING
+          : `${ENGINE_LABEL_LOADING} ${percent}%`,
+      detail: loadingText,
+      reason: null,
+      percent,
+      loadingText,
+    };
+  }
+  if (status.producedAudio) {
+    return {
+      kind: "active",
+      label: ENGINE_LABEL_ACTIVE,
+      detail: "Kokoro-82M is synthesizing speech locally in your browser.",
+      reason: null,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  return {
+    kind: "ready",
+    label: ENGINE_LABEL_READY,
+    detail: "Kokoro-82M is loaded and ready to narrate.",
+    reason: null,
+    percent: null,
+    loadingText: null,
+  };
+}
 
 export interface LocalKokoroSpeech {
   kind: "kokoro";
@@ -99,12 +227,6 @@ interface PendingRequest {
  * synthesis is a few seconds even on slow WASM, so this only trips on a hang.
  */
 const SYNTHESIS_TIMEOUT_MS = 60_000;
-/**
- * Model-download budget before callers stop waiting. The worker keeps loading
- * in the background; a late "ready" status message still upgrades the engine,
- * so this only changes who waits and for how long.
- */
-const INIT_TIMEOUT_MS = 180_000;
 
 let worker: Worker | null = null;
 let status: LocalTtsStatus = {
@@ -112,24 +234,21 @@ let status: LocalTtsStatus = {
   device: null,
   progress: null,
   error: null,
+  producedAudio: false,
+  fallbackReason: null,
 };
 const listeners = new Set<() => void>();
 const pending = new Map<number, PendingRequest>();
 let nextRequestId = 1;
 let readyPromise: Promise<LocalTtsStatus> | null = null;
 let readyResolve: ((value: LocalTtsStatus) => void) | null = null;
-let readyTimer: ReturnType<typeof setTimeout> | null = null;
 
 function emit(): void {
   for (const listener of listeners) listener();
 }
 
-/** Resolve (once) the pending ``ensureLocalTts`` promise and clear its timer. */
+/** Resolve (once) the pending ``ensureLocalTts`` promise. */
 function settleReady(): void {
-  if (readyTimer !== null) {
-    clearTimeout(readyTimer);
-    readyTimer = null;
-  }
   if (!readyResolve) return;
   const resolve = readyResolve;
   readyResolve = null;
@@ -140,6 +259,29 @@ function settleReady(): void {
 function setStatus(patch: Partial<LocalTtsStatus>): void {
   status = { ...status, ...patch };
   emit();
+}
+
+function shortReason(reason: string, fallback = "Kokoro failed."): string {
+  const cleaned = String(reason ?? "").trim();
+  if (!cleaned) return fallback;
+  const singleLine = cleaned.replace(/\s+/g, " ");
+  return singleLine.length > 160
+    ? `${singleLine.slice(0, 157)}...`
+    : singleLine;
+}
+
+function noteFallback(reason: string): void {
+  const short = shortReason(reason);
+  if (status.fallbackReason !== short) {
+    console.error(
+      `[shaberu] Kokoro-82M unavailable; using browser TTS fallback: ${short}`,
+    );
+  }
+  setStatus({ fallbackReason: short });
+}
+
+function noteKokoroSuccess(): void {
+  setStatus({ producedAudio: true, fallbackReason: null, error: null });
 }
 
 /** Snapshot of the Kokoro engine state (idle/loading/ready/error). */
@@ -166,7 +308,8 @@ function ensureWorker(): Worker {
   worker = new Worker(
     new URL("../src/workers/ttsWorker.ts", import.meta.url),
   );
-  worker.onmessage = (event: MessageEvent) => {
+  const instance = worker;
+  instance.onmessage = (event: MessageEvent) => {
     const data = event.data as {
       type?: string;
       state?: LocalTtsState;
@@ -184,11 +327,31 @@ function ensureWorker(): Worker {
 
     if (data.type === "status") {
       const nextState = data.state ?? "idle";
+      const nextProgress =
+        data.progress !== undefined
+          ? data.progress
+          : nextState === "ready"
+            ? 1
+            : nextState === "error"
+              ? null
+              : status.progress;
+      const nextError =
+        nextState === "error" ? data.error ?? "Unknown error" : null;
+      if (nextState === "error") {
+        console.error(`[shaberu] Kokoro-82M failed to load: ${nextError}`);
+      }
       setStatus({
         state: nextState,
         device: data.device ?? status.device,
-        progress: data.progress ?? status.progress,
-        error: nextState === "error" ? data.error ?? "Unknown error" : null,
+        progress: nextProgress,
+        error: nextError,
+        producedAudio: nextState === "loading" ? false : status.producedAudio,
+        fallbackReason:
+          nextState === "error"
+            ? shortReason(nextError ?? "Kokoro failed to load.")
+            : nextState === "loading" || nextState === "ready"
+              ? null
+              : status.fallbackReason,
       });
       if (nextState === "ready" || nextState === "error") {
         settleReady();
@@ -202,6 +365,7 @@ function ensureWorker(): Worker {
     pending.delete(requestId);
 
     if (data.type === "result") {
+      noteKokoroSuccess();
       request.resolve({
         audio: data.audio ?? new Float32Array(0),
         sampleRate: data.sampleRate ?? 24000,
@@ -222,19 +386,33 @@ function ensureWorker(): Worker {
       );
     }
   };
-  worker.onerror = (event: ErrorEvent) => {
-    setStatus({ state: "error", error: event.message || "Speech worker crashed." });
-    rejectAllPending(
-      new LocalTtsError("worker-error", event.message || "Speech worker crashed."),
-    );
+  instance.onerror = (event: ErrorEvent) => {
+    const message = event.message || "Speech worker crashed.";
+    console.error("[shaberu] Kokoro-82M speech worker crashed:", message);
+    const failed = worker;
+    worker = null;
+    try {
+      failed?.terminate();
+    } catch {
+      // Ignore teardown races.
+    }
+    setStatus({
+      state: "error",
+      progress: null,
+      error: message,
+      producedAudio: false,
+      fallbackReason: shortReason(message, "Speech worker crashed."),
+    });
+    rejectAllPending(new LocalTtsError("worker-error", message));
     settleReady();
   };
-  return worker;
+  return instance;
 }
 
 /**
  * Start (or join) the Kokoro model load. Resolves once the engine reaches
- * `ready` or `error` so callers can await a definite state.
+ * `ready` or `error` so callers can await a definite state. A slow first
+ * download is never timed out or killed; the UI shows live progress.
  */
 export function ensureLocalTts(): Promise<LocalTtsStatus> {
   if (status.state === "ready") return Promise.resolve(status);
@@ -246,32 +424,62 @@ export function ensureLocalTts(): Promise<LocalTtsStatus> {
     // No Worker support (SSR, very old browsers): stay degraded and let the
     // Web Speech engine narrate instead of crashing playback.
     const message = cause instanceof Error ? cause.message : String(cause);
-    setStatus({ state: "error", error: message });
+    console.error("[shaberu] Kokoro-82M worker could not start:", cause);
+    setStatus({
+      state: "error",
+      progress: null,
+      error: message,
+      producedAudio: false,
+      fallbackReason: shortReason(message, "Kokoro worker could not start."),
+    });
     return Promise.resolve(status);
   }
-  setStatus({ state: "loading", progress: 0, error: null });
-  const pending = new Promise<LocalTtsStatus>((resolve) => {
+  setStatus({
+    state: "loading",
+    progress: 0,
+    error: null,
+    producedAudio: false,
+    fallbackReason: null,
+  });
+  const pendingLoad = new Promise<LocalTtsStatus>((resolve) => {
     readyResolve = resolve;
   });
-  readyPromise = pending;
-  // The first-visit model download can be slow; stop making callers wait after
-  // INIT_TIMEOUT_MS and surface a real error. The worker keeps loading, and a
-  // late "ready" status message still upgrades the engine when it lands.
-  readyTimer = setTimeout(() => {
-    readyTimer = null;
-    if (status.state !== "ready") {
-      setStatus({
-        state: "error",
-        error:
-          "The Kokoro engine did not finish loading in time; using the device voice.",
-      });
-    }
+  readyPromise = pendingLoad;
+  try {
+    instance.postMessage({
+      type: "init",
+      modelId: KOKORO_MODEL_ID,
+      dtype: KOKORO_DTYPE,
+    });
+  } catch (cause) {
+    const message = cause instanceof Error ? cause.message : String(cause);
+    console.error("[shaberu] Could not start Kokoro-82M initialization:", cause);
+    setStatus({
+      state: "error",
+      progress: null,
+      error: message,
+      producedAudio: false,
+      fallbackReason: shortReason(message, "Could not start Kokoro."),
+    });
     settleReady();
-  }, INIT_TIMEOUT_MS);
-  instance.postMessage({ type: "init", modelId: KOKORO_MODEL_ID, dtype: KOKORO_DTYPE });
+  }
   // Return the captured promise: a worker that answers during postMessage can
   // settle (and null ``readyPromise``) before this line runs.
-  return pending;
+  return pendingLoad;
+}
+
+/**
+ * Warm the singleton Kokoro worker when a document opens. Simple preload only:
+ * it never times out, never measures speed, and never disables or terminates
+ * the worker after a slow first load.
+ */
+export function preloadLocalTts(): void {
+  if (getPreferDeviceEngine()) return;
+  if (status.state === "idle") {
+    void ensureLocalTts().catch((cause) => {
+      console.error("[shaberu] Kokoro-82M preload failed:", cause);
+    });
+  }
 }
 
 function speechText(text: string): string {
@@ -322,15 +530,26 @@ function requestSynthesis(
         reject(error);
       },
     });
-    instance.postMessage({
-      type: "synthesize",
-      requestId,
-      text: speechText(text),
-      voice: voiceId,
-      // Playback speed is applied to the audio element (pitch-preserving and
-      // live-adjustable); Kokoro synthesizes at its native 1.0x.
-      speed: 1,
-    });
+    try {
+      instance.postMessage({
+        type: "synthesize",
+        requestId,
+        text: speechText(text),
+        voice: voiceId,
+        // Playback speed is applied to the audio element (pitch-preserving and
+        // live-adjustable); Kokoro synthesizes at its native 1.0x.
+        speed: 1,
+      });
+    } catch (cause) {
+      clearTimer();
+      pending.delete(requestId);
+      reject(
+        new LocalTtsError(
+          "worker-error",
+          cause instanceof Error ? cause.message : String(cause),
+        ),
+      );
+    }
   });
 }
 
@@ -354,13 +573,12 @@ export function cancelPendingSynthesis(): void {
   }
 }
 
-/** Which engine should narrate a catalog voice right now. */
+/** Which engine should narrate a catalog voice. */
 export function resolveSentenceEngine(
   preset: VoicePreset | null,
 ): LocalSpeechEngine {
-  if (!preset || preset.engine === "web-speech") return "device";
-  if (preset.kokoro_support === "full") return "kokoro";
-  return "device";
+  if (!preset) return "device";
+  return preset.engine === "kokoro" ? "kokoro" : "device";
 }
 
 function deviceSpeech(
@@ -373,7 +591,8 @@ function deviceSpeech(
     preset.web_speech_locales && preset.web_speech_locales.length > 0
       ? preset.web_speech_locales
       : [preset.language];
-  const pick = pickWebSpeechLocale(locales);
+  const gender = normalizeVoiceGender(preset.gender);
+  const pick = pickWebSpeechLocale(locales, undefined, gender);
   const safeSpeed = Number.isFinite(speed) ? Math.min(Math.max(speed, 0.5), 3) : 1;
   const durationMs = Math.max(
     Math.round(estimateSentenceDurationMs(spoken) / safeSpeed),
@@ -404,10 +623,9 @@ function kokoroSpeech(
 
 /**
  * Build a device-engine (Web Speech) narration for one sentence without
- * touching the Kokoro engine. Used as the instant fallback while the model
- * downloads, whenever Kokoro synthesis fails or times out, and when a
- * synthesized audio element rejects ``play()`` — so playback always produces
- * audio on desktop and mobile. Returns ``null`` only for an unknown voice.
+ * touching the Kokoro engine. Used for explicit device-only catalog voices,
+ * Fast Native Voice opt-in, and the visibly surfaced fallback when Kokoro
+ * genuinely crashes. Returns ``null`` only for an unknown voice.
  */
 export function deviceSpeechForPlayback(
   text: string,
@@ -420,21 +638,14 @@ export function deviceSpeechForPlayback(
 }
 
 /**
- * Adaptive engine selection.
- *
- * On slower phones/CPUs the in-browser Kokoro model can synthesize more
- * slowly than real time, which would stall gapless playback. A one-phrase
- * warm-up measures the compute speed; when Kokoro cannot beat the
- * ~1.5x-real-time bar, playback permanently prefers the instant native Web
- * Speech engine (and the worker is terminated to free memory) so listening
- * never stalls.
+ * Explicit Fast Native Voice opt-in. Defaults to `false` so Kokoro-82M is the
+ * primary narrator; only the user's toggle (or a persisted explicit choice)
+ * switches playback to browser TTS.
  */
-export const ADAPTIVE_SPEED_THRESHOLD = 1.5;
 const PREFER_DEVICE_ENGINE_KEY = "shaberu.preferDeviceEngine";
 
 let preferDeviceEngine = false;
 let preferDeviceEngineLoaded = false;
-let warmupAttempted = false;
 
 export function getPreferDeviceEngine(): boolean {
   if (!preferDeviceEngineLoaded && typeof window !== "undefined") {
@@ -459,24 +670,19 @@ export function setPreferDeviceEngine(value: boolean): void {
       // Persisting is best-effort.
     }
   }
+  emit();
 }
 
 /**
- * True when synthesizing one phrase took longer than `threshold` times the
- * phrase's own real-time duration — i.e. the model cannot keep up with
- * playback on this device, so Web Speech is the safer narrator.
+ * Record a visibly surfaced browser-TTS fallback that happened outside the
+ * worker synthesis path (for example when `HTMLAudioElement.play()` rejects
+ * and the sentence must be narrated by Web Speech instead).
  */
-export function shouldPreferDeviceEngine(
-  synthesisMs: number,
-  phraseDurationMs: number,
-  threshold: number = ADAPTIVE_SPEED_THRESHOLD,
-): boolean {
-  if (!Number.isFinite(phraseDurationMs) || phraseDurationMs <= 0) return false;
-  if (!Number.isFinite(synthesisMs) || synthesisMs <= 0) return false;
-  return synthesisMs > phraseDurationMs * threshold;
+export function reportPlaybackFallback(reason: string): void {
+  noteFallback(reason || "Browser audio playback failed.");
 }
 
-/** Stop the worker and reset engine state (used when preferring Web Speech). */
+/** Stop the worker and reset engine state (explicit teardown only). */
 export function terminateLocalTts(): void {
   if (worker) {
     try {
@@ -486,50 +692,27 @@ export function terminateLocalTts(): void {
     }
     worker = null;
   }
-  if (readyTimer !== null) {
-    clearTimeout(readyTimer);
-    readyTimer = null;
-  }
   rejectAllPending(new LocalTtsError("worker-error", "Speech worker terminated."));
   readyPromise = null;
   readyResolve = null;
-  setStatus({ state: "idle", device: null, progress: null, error: null });
-}
-
-const WARMUP_PHRASE = "This is a short warm-up phrase.";
-
-/**
- * Warm the singleton Kokoro worker as soon as a document opens (not only after
- * pressing Play), then time one phrase to decide whether this device is fast
- * enough for neural speech. When it is not, the device engine is preferred and
- * the worker is released. Runs at most once per session.
- */
-export async function runAdaptiveWarmup(
-  phrase: string = WARMUP_PHRASE,
-): Promise<void> {
-  if (getPreferDeviceEngine() || warmupAttempted) return;
-  warmupAttempted = true;
-  const loaded = await ensureLocalTts();
-  if (loaded.state !== "ready") return; // No Kokoro; per-sentence device fallback covers it.
-  const phraseDurationMs = estimateSentenceDurationMs(phrase);
-  const startedAt = Date.now();
-  try {
-    await requestSynthesis(phrase, DEFAULT_SHABERU_VOICE_ID);
-  } catch {
-    return; // Warm-up synthesis failed; leave the call to per-sentence fallback.
-  }
-  const synthesisMs = Date.now() - startedAt;
-  if (shouldPreferDeviceEngine(synthesisMs, phraseDurationMs)) {
-    setPreferDeviceEngine(true);
-    terminateLocalTts();
-  }
+  setStatus({
+    state: "idle",
+    device: null,
+    progress: null,
+    error: null,
+    producedAudio: false,
+    fallbackReason: null,
+  });
 }
 
 /**
- * Synthesize one sentence with the best available engine.
+ * Synthesize one sentence with the local Kokoro-82M engine.
  *
- * Falls back to the instant Web Speech engine while Kokoro downloads and for
- * locales/voices Kokoro cannot cover, so playback always starts immediately.
+ * Kokoro is always the primary engine. While the model loads, callers await
+ * `ensureLocalTts()` (the UI shows progress) instead of abandoning the worker;
+ * only an explicit Fast Native opt-in, a device-only catalog voice, or a
+ * genuine Kokoro crash falls back to browser TTS, and crashes are logged with
+ * `console.error` and recorded in `status.fallbackReason` for the UI badge.
  */
 export async function synthesizeForPlayback(
   text: string,
@@ -541,33 +724,38 @@ export async function synthesizeForPlayback(
     throw new LocalTtsError("unknown-voice", `Unknown voice "${voiceId}".`);
   }
   if (getPreferDeviceEngine()) {
-    // Adaptive fallback: warm-up proved Kokoro synthesizes too slowly to keep
-    // up on this device, so the instant Web Speech engine narrates instead.
+    // Explicit opt-in only: never triggered automatically.
     return deviceSpeech(text, preset, speed);
   }
   if (resolveSentenceEngine(preset) !== "kokoro") {
     return deviceSpeech(text, preset, speed);
   }
 
-  // Kick the model download in the background on first use.
-  if (status.state === "idle") void ensureLocalTts().catch(() => undefined);
+  if (status.state === "idle" || status.state === "loading") {
+    await ensureLocalTts();
+  }
   if (status.state !== "ready") {
-    // First visit: narrate instantly with the device engine while Kokoro
-    // initializes; later sentences pick up the neural voice automatically.
+    noteFallback(status.error || status.fallbackReason || "Kokoro failed to load.");
     return deviceSpeech(text, preset, speed);
   }
 
   try {
     const result = await requestSynthesis(text, preset.id);
+    noteKokoroSuccess();
     return kokoroSpeech(text, result);
   } catch (cause) {
-    if (cause instanceof LocalTtsError) {
-      console.warn(
-        `[shaberu] Kokoro synthesis unavailable (${cause.code}); using device voice: ${cause.message}`,
-      );
-    } else {
-      console.warn("[shaberu] Kokoro synthesis failed; using device voice", cause);
+    // A skipped/seeked request is not an engine failure: let the stale caller
+    // discard the result without flagging a browser-TTS fallback.
+    if (cause instanceof LocalTtsError && cause.code === "cancelled") {
+      return deviceSpeech(text, preset, speed);
     }
+    const reason =
+      cause instanceof LocalTtsError
+        ? `${cause.code}: ${cause.message}`
+        : cause instanceof Error
+          ? cause.message
+          : String(cause);
+    noteFallback(reason || "Kokoro synthesis failed.");
     return deviceSpeech(text, preset, speed);
   }
 }
@@ -597,6 +785,7 @@ export async function synthesizeKokoro(
     );
   }
   const result = await requestSynthesis(text, preset.id);
+  noteKokoroSuccess();
   return kokoroSpeech(text, result);
 }
 
@@ -673,7 +862,7 @@ export async function synthesizeChapter(
   if (!preset || resolveSentenceEngine(preset) !== "kokoro") {
     throw new LocalTtsError(
       "voice-not-kokoro",
-      "Offline chapters need an in-browser Kokoro voice (American or British English).",
+      "Offline chapters need an in-browser Kokoro voice.",
     );
   }
   if (status.state !== "ready") {

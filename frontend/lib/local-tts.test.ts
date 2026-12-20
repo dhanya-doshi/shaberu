@@ -9,7 +9,7 @@ import {
   synthesizeForPlayback,
   synthesizeKokoro,
 } from "./local-tts";
-import { findVoice } from "./voices";
+import { SHABERU_VOICE_CATALOG, findVoice } from "./voices";
 import type { VoicePreset } from "./types";
 
 function preset(id: string): VoicePreset {
@@ -25,15 +25,26 @@ describe("resolveSentenceEngine", () => {
     expect(resolveSentenceEngine(preset("hk-wan"))).toBe("device");
   });
 
-  it("uses Kokoro for full-support English voices", () => {
-    expect(resolveSentenceEngine(preset("us-ava"))).toBe("kokoro");
-    expect(resolveSentenceEngine(preset("uk-isla"))).toBe("kokoro");
+  it("uses Kokoro for every Kokoro catalog voice", () => {
+    const kokoro = SHABERU_VOICE_CATALOG.filter(
+      (voice) => voice.engine === "kokoro",
+    );
+    expect(kokoro.length).toBeGreaterThan(0);
+    for (const voice of kokoro) {
+      expect(resolveSentenceEngine(voice)).toBe("kokoro");
+    }
   });
 
-  it("uses the device engine for locales Kokoro cannot phonemize in-browser", () => {
-    expect(resolveSentenceEngine(preset("jp-hikari"))).toBe("device");
-    expect(resolveSentenceEngine(preset("cn-ling"))).toBe("device");
-    expect(resolveSentenceEngine(preset("fr-celeste"))).toBe("device");
+  it("uses Kokoro for multilingual v1.0 voices", () => {
+    expect(resolveSentenceEngine(preset("jp-hikari"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("jp-kumo"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("cn-ling"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("cn-wei"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("in-tara"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("in-arjun"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("fr-celeste"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("es-luna"))).toBe("kokoro");
+    expect(resolveSentenceEngine(preset("es-mateo"))).toBe("kokoro");
   });
 });
 
@@ -134,10 +145,18 @@ describe("synthesizeKokoro", () => {
 describe("synthesizeChapter", () => {
   it("requires the in-browser Kokoro engine", async () => {
     await expect(
-      synthesizeChapter(["A sentence."], "jp-hikari"),
+      synthesizeChapter(["A sentence."], "hk-wan"),
     ).rejects.toMatchObject({ code: "voice-not-kokoro" });
     await expect(
       synthesizeChapter(["A sentence."], "us-ava"),
+    ).rejects.toMatchObject({ code: "engine-not-ready" });
+  });
+
+  it("accepts multilingual Kokoro voices once the engine is ready", async () => {
+    // Device voices are rejected synchronously; Kokoro voices only fail on
+    // readiness here (the worker is unavailable in the Node test runtime).
+    await expect(
+      synthesizeChapter(["こんにちは。"], "jp-hikari"),
     ).rejects.toMatchObject({ code: "engine-not-ready" });
   });
 });

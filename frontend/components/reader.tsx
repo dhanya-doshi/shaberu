@@ -50,7 +50,7 @@ import {
   recordUsageSession,
 } from "@/lib/api";
 import {
-  runAdaptiveWarmup,
+  preloadLocalTts,
   synthesizeChapter,
 } from "@/lib/local-tts";
 import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
@@ -1602,10 +1602,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
   }, [refreshOffline]);
 
   // Warm the singleton Kokoro worker the moment a document opens (not only
-  // after pressing Play), and time one phrase to decide whether this device is
-  // fast enough for neural speech or should prefer instant Web Speech.
+  // after pressing Play). A slow first load is never killed or timed out; the
+  // voice picker shows live download progress while it completes.
   useEffect(() => {
-    void runAdaptiveWarmup();
+    preloadLocalTts();
   }, []);
 
   useEffect(() => {

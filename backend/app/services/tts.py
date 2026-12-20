@@ -1,11 +1,12 @@
 """Voice catalog and zero-shot voice cloning.
 
 Shaberu's neural narration runs **client-side** in the browser on the
-Apache-2.0 licensed `Kokoro-82M` model (see ``docs/THIRD_PARTY_NOTICES.md``),
-with the native Web Speech API as an instant zero-download fallback. The
-backend no longer proxies any scraped or trademarked TTS service; it serves
-the curated, copyright-clean voice catalog below and, optionally, zero-shot
-cloning through a configurable Hugging Face Space.
+Apache-2.0 licensed `Kokoro-82M` v1.0 model (see
+``docs/THIRD_PARTY_NOTICES.md``), with the native Web Speech API for locales
+Kokoro does not ship, as an explicit opt-in, and as a visibly reported
+last-resort fallback. The backend no longer proxies any scraped or trademarked
+TTS service; it serves the curated, copyright-clean voice catalog below and,
+optionally, zero-shot cloning through a configurable Hugging Face Space.
 """
 
 from __future__ import annotations
@@ -43,6 +44,93 @@ DEFAULT_PREVIEW_TEXT = (
 
 APACHE_2_0 = "Apache-2.0"
 ON_DEVICE_LICENSE = "On-device"
+
+# Every real voice id shipped by `onnx-community/Kokoro-82M-v1.0-ONNX`.
+# Ids encode language + speaker gender in the first two characters: language
+# letter (a American English, b British English, e Spanish, f French, h Hindi,
+# i Italian, j Japanese, p Brazilian Portuguese, z Mandarin Chinese) followed
+# by `f` (female) or `m` (male). Keep in sync with
+# `frontend/lib/voices.ts` (`KOKORO_MODEL_VOICES`).
+KOKORO_MODEL_VOICES = frozenset(
+    {
+        # American English
+        "af_alloy",
+        "af_aoede",
+        "af_bella",
+        "af_heart",
+        "af_jessica",
+        "af_kore",
+        "af_nicole",
+        "af_nova",
+        "af_river",
+        "af_sarah",
+        "af_sky",
+        "am_adam",
+        "am_echo",
+        "am_eric",
+        "am_fenrir",
+        "am_liam",
+        "am_michael",
+        "am_onyx",
+        "am_puck",
+        "am_santa",
+        # British English
+        "bf_alice",
+        "bf_emma",
+        "bf_isabella",
+        "bf_lily",
+        "bm_daniel",
+        "bm_fable",
+        "bm_george",
+        "bm_lewis",
+        # Spanish
+        "ef_dora",
+        "em_alex",
+        "em_santa",
+        # French
+        "ff_siwis",
+        # Hindi
+        "hf_alpha",
+        "hf_beta",
+        "hm_omega",
+        "hm_psi",
+        # Italian
+        "if_sara",
+        "im_nicola",
+        # Japanese
+        "jf_alpha",
+        "jf_gongitsune",
+        "jf_nezumi",
+        "jf_tebukuro",
+        "jm_kumo",
+        # Brazilian Portuguese
+        "pf_dora",
+        "pm_alex",
+        "pm_santa",
+        # Mandarin Chinese
+        "zf_xiaobei",
+        "zf_xiaoni",
+        "zf_xiaoxiao",
+        "zf_xiaoyi",
+        "zm_yunjian",
+        "zm_yunxi",
+        "zm_yunxia",
+        "zm_yunyang",
+    }
+)
+
+
+def kokoro_voice_gender(voice: str) -> str:
+    """Derive a Kokoro-82M v1.0 voice's gender strictly from its model id.
+
+    ``voice_id[1] == "f"`` is female; ``"m"`` is male. Substring matching is
+    never used, so ``"female"`` can never be mistaken for ``"male"``. Unknown
+    ids raise instead of falling back to a default gender.
+    """
+    normalized = (voice or "").strip().lower()
+    if normalized not in KOKORO_MODEL_VOICES:
+        raise TTSError(f"Unknown Kokoro-82M v1.0 voice id: {voice!r}.")
+    return "Female" if normalized[1] == "f" else "Male"
 
 
 class TTSError(ValueError):
@@ -173,7 +261,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Gentle Japanese narrator mapped to Kokoro's Hikari voice.",
         category="Japanese",
         style="Gentle",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("ja-JP", "ja"),
     ),
     VoicePreset(
@@ -185,7 +273,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Calm male Japanese voice for novels and essays.",
         category="Japanese",
         style="Calm",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("ja-JP", "ja"),
     ),
     # -- Mandarin Chinese (Kokoro zf_/zm_ voices) ----------------------------
@@ -198,7 +286,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Melodic Mandarin narrator (Mainland China).",
         category="Mandarin Chinese",
         style="Melodic",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("zh-CN", "zh"),
     ),
     VoicePreset(
@@ -210,7 +298,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Steady male Mandarin voice for study material.",
         category="Mandarin Chinese",
         style="Steady",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("zh-CN", "zh"),
     ),
     # -- Hindi (Kokoro hf_/hm_ voices) ---------------------------------------
@@ -219,11 +307,11 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         name="Tara",
         language="hi-IN",
         gender="Female",
-        voice="hf_beta",
+        voice="hf_alpha",
         description="Lyrical Hindi narrator for Devanagari text.",
         category="Hindi",
         style="Lyrical",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("hi-IN", "hi"),
     ),
     VoicePreset(
@@ -231,11 +319,11 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         name="Arjun",
         language="hi-IN",
         gender="Male",
-        voice="hm_psi",
+        voice="hm_omega",
         description="Grounded Hindi male voice for nonfiction.",
         category="Hindi",
         style="Grounded",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("hi-IN", "hi"),
     ),
     # -- French (Kokoro ff_ voice) -------------------------------------------
@@ -248,7 +336,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Elegant French narrator (France).",
         category="French",
         style="Elegant",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("fr-FR", "fr"),
     ),
     # -- Spanish (Kokoro ef_/em_ voices) -------------------------------------
@@ -261,7 +349,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Vivid Spanish narrator for everyday reading.",
         category="Spanish",
         style="Vivid",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("es-ES", "es-419", "es-MX", "es"),
     ),
     VoicePreset(
@@ -273,7 +361,7 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         description="Natural Spanish male voice for articles and books.",
         category="Spanish",
         style="Natural",
-        kokoro_support="device",
+        kokoro_support="full",
         web_speech_locales=("es-ES", "es-419", "es-MX", "es"),
     ),
     # -- On-device Web Speech extras (locales Kokoro does not ship) ----------
@@ -306,6 +394,25 @@ VOICE_PRESETS: tuple[VoicePreset, ...] = (
         web_speech_locales=("zh-HK", "zh"),
     ),
 )
+
+def _validate_catalog(presets: tuple[VoicePreset, ...]) -> None:
+    """Guard catalog parity: real Kokoro v1.0 ids, full support, strict gender."""
+    for preset in presets:
+        if preset.engine != "kokoro":
+            continue
+        expected_gender = kokoro_voice_gender(preset.voice)
+        if preset.gender != expected_gender:
+            raise ValueError(
+                f"Voice {preset.id!r} declares gender {preset.gender!r} but "
+                f"Kokoro voice {preset.voice!r} is {expected_gender}."
+            )
+        if preset.kokoro_support != "full":
+            raise ValueError(
+                f"Kokoro voice {preset.id!r} must have kokoro_support='full'."
+            )
+
+
+_validate_catalog(VOICE_PRESETS)
 
 PRESETS_BY_ID = {preset.id: preset for preset in VOICE_PRESETS}
 
