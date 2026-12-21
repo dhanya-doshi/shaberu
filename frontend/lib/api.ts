@@ -4,6 +4,8 @@ import type {
   BookUsageStats,
   ChatMessage,
   ChatReply,
+  CloudTtsRequest,
+  CloudTtsStatus,
   DocumentDetail,
   DocumentSummary,
   Highlight,
@@ -1013,6 +1015,155 @@ export async function deleteClonedVoice(id: string): Promise<void> {
   await request<void>(`/api/voices/clone/${encodeURIComponent(id)}`, {
     method: "DELETE",
   });
+}
+
+// ---------------------------------------------------------------------------
+// Cloud Neural TTS proxy (optional TTS_API_URL on the backend)
+// ---------------------------------------------------------------------------
+
+/** Client budget for the honest status probe; keeps mobile fallback instant. */
+export const CLOUD_TTS_STATUS_TIMEOUT_MS = 3_200;
+/** Client budget for one sentence of cloud audio (backend read timeout: 12s). */
+export const CLOUD_TTS_SYNTH_TIMEOUT_MS = 15_000;
+
+function cloudHeaders(extra?: Record<string, string>): Headers {
+  const headers = new Headers(extra);
+  for (const [name, value] of Object.entries(getRequestHeaders())) {
+    headers.set(name, value);
+  }
+  return headers;
+}
+
+/**
+ * Fetch ``GET /api/tts/status`` with a hard ~3s client timeout.
+ *
+ * A sleeping backend/cloud endpoint must never hold playback hostage: callers
+ * treat any failure or timeout as "cloud unavailable" and use browser TTS.
+ */
+export async function getCloudTtsStatus(options: {
+  timeoutMs?: number;
+} = {}): Promise<CloudTtsStatus> {
+  const timeoutMs = options.timeoutMs ?? CLOUD_TTS_STATUS_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let response: Response;
+    try {
+      response = await fetch(`${API_URL}/api/tts/status`, {
+        method: "GET",
+        headers: cloudHeaders(),
+        cache: "no-store",
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      throw new ApiError(
+        `GET /api/tts/status network error: ${describeFetchError(cause)}`,
+        0,
+      );
+    }
+    if (!response.ok) {
+      const detail = await readError(response);
+      throw new ApiError(
+        `GET /api/tts/status → HTTP ${response.status}: ${detail}`,
+        response.status,
+      );
+    }
+    let data: Partial<CloudTtsStatus> | null = null;
+    try {
+      data = (await response.json()) as Partial<CloudTtsStatus>;
+    } catch {
+      data = null;
+    }
+    const configured = data?.configured === true;
+    const reachable = configured && data?.reachable === true;
+    const provider =
+      configured && data?.provider !== "none" ? "cloud_kokoro" : "none";
+    const voices = Array.isArray(data?.voices)
+      ? data.voices.filter((voice): voice is string => typeof voice === "string")
+      : [];
+    return {
+      configured,
+      reachable,
+      provider: configured ? provider : "none",
+      voices: configured ? voices : [],
+    };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+/**
+ * Fetch one sentence of cloud audio from ``POST /api/tts``.
+ *
+ * Returns the audio ``Blob`` with an audio MIME type. Non-2xx responses
+ * (including a clean 503 when the cloud endpoint is unconfigured/sleeping)
+ * throw an ``ApiError`` carrying the HTTP status so callers can immediately
+ * mark cloud unavailable and fall back to ``window.speechSynthesis``.
+ */
+export async function synthesizeCloudTts(
+  body: CloudTtsRequest,
+  options: { timeoutMs?: number } = {},
+): Promise<Blob> {
+  const timeoutMs = options.timeoutMs ?? CLOUD_TTS_SYNTH_TIMEOUT_MS;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    let response: Response;
+    try {
+      response = await fetch(`${API_URL}/api/tts`, {
+        method: "POST",
+        headers: cloudHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+    } catch (cause) {
+      throw new ApiError(
+        `POST /api/tts network error: ${describeFetchError(cause)}`,
+        0,
+      );
+    }
+    if (!response.ok) {
+      const detail = await readError(response);
+      throw new ApiError(
+        `POST /api/tts → HTTP ${response.status}: ${detail}`,
+        response.status,
+      );
+    }
+    let blob: Blob;
+    try {
+      blob = await response.blob();
+    } catch (cause) {
+      throw new ApiError(
+        `POST /api/tts could not read audio: ${describeFetchError(cause)}`,
+        response.status,
+      );
+    }
+    if (!blob || blob.size === 0) {
+      throw new ApiError("POST /api/tts returned empty audio.", 503);
+    }
+    const headerType = (response.headers.get("content-type") || "")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    const blobType = blob.type.split(";")[0].trim().toLowerCase();
+    const type = headerType.startsWith("audio/")
+      ? headerType
+      : blobType.startsWith("audio/")
+        ? blobType
+        : "";
+    if (!type && headerType && headerType !== "application/octet-stream") {
+      throw new ApiError(
+        `POST /api/tts returned ${headerType} instead of audio.`,
+        503,
+      );
+    }
+    const resolvedType = type || "audio/mpeg";
+    return blob.type === resolvedType
+      ? blob
+      : blob.slice(0, blob.size, resolvedType);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // ---------------------------------------------------------------------------

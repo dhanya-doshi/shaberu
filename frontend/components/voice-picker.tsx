@@ -16,12 +16,16 @@ import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
 import { Toggle } from "@/components/toggle";
 import { VoiceAvatar } from "@/components/voice-avatar";
 import {
+  LOCAL_WASM_MOBILE_NOTE,
   describeLocalTtsBadge,
   getLocalTtsStatus,
+  getLocalWasmOptIn,
   getPreferDeviceEngine,
+  setLocalWasmOptIn,
   setPreferDeviceEngine,
   subscribeLocalTts,
 } from "@/lib/local-tts";
+import { isMobileTtsDevice } from "@/lib/tts-device";
 import { SHABERU_VOICE_CATALOG, normalizeVoiceGender } from "@/lib/voices";
 import { isFemaleVoice } from "@/lib/voice-avatars";
 import {
@@ -88,6 +92,9 @@ interface VoicePickerPopoverProps {
   onClose: () => void;
   preferDeviceEngine: boolean;
   onToggleDeviceEngine: () => void;
+  localWasmOptIn: boolean;
+  mobile: boolean;
+  onToggleLocalWasm: () => void;
 }
 
 /**
@@ -104,6 +111,9 @@ function VoicePickerPopover({
   onClose,
   preferDeviceEngine,
   onToggleDeviceEngine,
+  localWasmOptIn,
+  mobile,
+  onToggleLocalWasm,
 }: VoicePickerPopoverProps) {
   const [gender, setGender] = useState<GenderFilter>("all");
   const [category, setCategory] = useState<string>("all");
@@ -123,6 +133,8 @@ function VoicePickerPopover({
   const engineBadge = describeLocalTtsBadge(ttsStatus, {
     preferDeviceEngine,
     deviceVoice: selectedVoice?.engine === "web-speech",
+    localWasmOptIn: mobile ? false : localWasmOptIn,
+    mobile,
   });
 
   const categories = useMemo(() => {
@@ -301,6 +313,25 @@ function VoicePickerPopover({
             hint="Explicit browser TTS opt-in — off by default"
           />
         </div>
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <Toggle
+            checked={mobile ? false : localWasmOptIn}
+            disabled={mobile}
+            onChange={() => onToggleLocalWasm()}
+            aria-label="Local WASM Voice"
+            label="Local WASM Voice"
+            hint={
+              mobile
+                ? undefined
+                : "Desktop opt-in: in-browser Kokoro-82M (~90 MB)"
+            }
+          />
+          {mobile && (
+            <p className="mt-1 font-mono text-[9px] leading-snug text-white/45">
+              {LOCAL_WASM_MOBILE_NOTE}
+            </p>
+          )}
+        </div>
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
             const active = gender === pill.id;
@@ -478,6 +509,8 @@ export function VoicePicker({
 }: VoicePickerProps) {
   const [open, setOpen] = useState(false);
   const [preferDeviceEngine, setPreferDeviceEngineState] = useState(false);
+  const [localWasmOptIn, setLocalWasmOptInState] = useState(false);
+  const [mobileDevice, setMobileDevice] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const ttsStatus = useLocalTtsStatus();
   const selected =
@@ -485,12 +518,22 @@ export function VoicePicker({
 
   useLayoutEffect(() => {
     setPreferDeviceEngineState(getPreferDeviceEngine());
+    const mobile = isMobileTtsDevice();
+    setMobileDevice(mobile);
+    setLocalWasmOptInState(!mobile && getLocalWasmOptIn());
   }, []);
 
   const toggleDeviceEngine = () => {
     const next = !preferDeviceEngine;
     setPreferDeviceEngineState(next);
     setPreferDeviceEngine(next);
+  };
+
+  const toggleLocalWasm = () => {
+    if (mobileDevice) return;
+    const next = !localWasmOptIn;
+    setLocalWasmOptInState(next);
+    setLocalWasmOptIn(next);
   };
 
   const choose = (voiceId: string) => {
@@ -501,6 +544,8 @@ export function VoicePicker({
   const engineBadge = describeLocalTtsBadge(ttsStatus, {
     preferDeviceEngine,
     deviceVoice: selected?.engine === "web-speech",
+    localWasmOptIn: mobileDevice ? false : localWasmOptIn,
+    mobile: mobileDevice,
   });
   const triggerStatusText =
     engineBadge.kind === "loading" && engineBadge.loadingText
@@ -566,6 +611,9 @@ export function VoicePicker({
           onClose={() => setOpen(false)}
           preferDeviceEngine={preferDeviceEngine}
           onToggleDeviceEngine={toggleDeviceEngine}
+          localWasmOptIn={localWasmOptIn}
+          mobile={mobileDevice}
+          onToggleLocalWasm={toggleLocalWasm}
         />
       )}
     </div>

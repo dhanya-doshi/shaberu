@@ -71,9 +71,19 @@ license applies). Shaberu uses it only to:
 - narrate the explicit device-only catalog extras for locales Kokoro does not
   ship (Cantonese `zh-HK`, Indian English `en-IN`),
 - honor the user's explicit **Fast Native Voice** opt-in (off by default), and
-- fall back gracefully if in-browser Kokoro synthesis genuinely crashes,
-  visibly labelled `Fallback: Browser TTS` with the short error reason in the
-  voice picker.
+- provide immediate fallback whenever Cloud Neural TTS is unconfigured,
+  sleeping, or returns `503`, or if in-browser Kokoro WASM genuinely crashes,
+  visibly labelled `Browser TTS · Instant` with the short reason in the voice
+  picker.
+
+## Cloud Neural TTS (self-hosted Kokoro-82M)
+
+`deploy/kokoro-space/` packages the Apache-2.0
+[`kokoro`](https://pypi.org/project/kokoro/) Python library behind an
+OpenAI-compatible `POST /v1/audio/speech` endpoint (24 kHz mono WAV, optional
+MP3 via ffmpeg). The Shaberu backend proxies it through `/api/tts` using the
+`TTS_API_URL` and `TTS_API_KEY` environment variables. Any OpenAI-compatible
+Kokoro/Piper speech server can be substituted.
 
 Device voices are whatever the user's operating system provides; their
 licensing is governed by the browser/OS vendor, not by Shaberu.

@@ -1,7 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 /**
- * Playback-fallback guarantees.
+ * Playback-fallback guarantees for the explicit desktop-only Local WASM
+ * opt-in.
  *
  * Whenever the Kokoro worker errors, crashes, or hangs during synthesis,
  * `synthesizeForPlayback` must hand back a device-engine (Web Speech)
@@ -75,8 +76,31 @@ beforeEach(() => {
   FakeWorker.last = null;
   responder = () => {};
   vi.stubGlobal("Worker", FakeWorker);
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(
+      async () =>
+        new Response(
+          JSON.stringify({
+            configured: false,
+            reachable: false,
+            provider: "none",
+            voices: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        ),
+    ),
+  );
   errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
 });
+
+async function loadLocalWasmTts() {
+  const mod = await import("./local-tts");
+  // Local WASM is an explicit desktop-only opt-in; these tests exercise that
+  // opted-in path (the default is instant browser TTS/cloud).
+  mod.setLocalWasmOptIn(true);
+  return mod;
+}
 
 afterEach(() => {
   errorSpy.mockRestore();
@@ -99,7 +123,7 @@ describe("local-tts playback fallbacks", () => {
       }
     };
     const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
-      await import("./local-tts");
+      await loadLocalWasmTts();
 
     await expect(ensureLocalTts()).resolves.toMatchObject({ state: "ready" });
     const speech = await synthesizeForPlayback("Hello there.", "us-ava", 1);
@@ -110,7 +134,7 @@ describe("local-tts playback fallbacks", () => {
     expect(status.producedAudio).toBe(false);
     const badge = describeLocalTtsBadge(status);
     expect(badge.kind).toBe("fallback");
-    expect(badge.label).toBe("Fallback: Browser TTS");
+    expect(badge.label).toBe("Browser TTS · Instant");
     expect(badge.reason).toContain("model exploded");
     expect(errorSpy).toHaveBeenCalled();
   });
@@ -124,7 +148,7 @@ describe("local-tts playback fallbacks", () => {
       // synthesize: deliberately never responds (a hung worker).
     };
     const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
-      await import("./local-tts");
+      await loadLocalWasmTts();
 
     await ensureLocalTts();
     const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
@@ -133,13 +157,13 @@ describe("local-tts playback fallbacks", () => {
     expect(speech.kind).toBe("device");
     const status = getLocalTtsStatus();
     expect(status.fallbackReason).toContain("timed out");
-    expect(describeLocalTtsBadge(status).label).toBe("Fallback: Browser TTS");
+    expect(describeLocalTtsBadge(status).label).toBe("Browser TTS · Instant");
   });
 
   it("falls back to the device engine after a worker crash", async () => {
     responder = readyResponder();
     const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
-      await import("./local-tts");
+      await loadLocalWasmTts();
 
     await ensureLocalTts();
     FakeWorker.last?.onerror?.({ message: "worker crashed" });
@@ -148,7 +172,7 @@ describe("local-tts playback fallbacks", () => {
     const speech = await synthesizeForPlayback("Hello there.", "us-ava", 1);
     expect(speech.kind).toBe("device");
     const badge = describeLocalTtsBadge(getLocalTtsStatus());
-    expect(badge.label).toBe("Fallback: Browser TTS");
+    expect(badge.label).toBe("Browser TTS · Instant");
     expect(badge.reason).toBe("worker crashed");
     expect(errorSpy).toHaveBeenCalled();
   });
@@ -166,7 +190,7 @@ describe("local-tts playback fallbacks", () => {
       }
     };
     const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
-      await import("./local-tts");
+      await loadLocalWasmTts();
 
     await expect(ensureLocalTts()).resolves.toMatchObject({
       state: "error",
@@ -176,7 +200,7 @@ describe("local-tts playback fallbacks", () => {
     expect(speech.kind).toBe("device");
     const badge = describeLocalTtsBadge(getLocalTtsStatus());
     expect(badge.kind).toBe("fallback");
-    expect(badge.label).toBe("Fallback: Browser TTS");
+    expect(badge.label).toBe("Browser TTS · Instant");
     expect(badge.reason).toBe("blocked cdn.jsdelivr.net/ort-wasm.mjs");
     expect(errorSpy).toHaveBeenCalled();
   });
@@ -203,7 +227,7 @@ describe("local-tts playback fallbacks", () => {
       }
     };
     const { ensureLocalTts, synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
-      await import("./local-tts");
+      await loadLocalWasmTts();
 
     let settled = false;
     const ready = ensureLocalTts().then((value) => {
@@ -239,7 +263,7 @@ describe("local-tts playback fallbacks", () => {
     expect(speech.kind).toBe("kokoro");
     const activeBadge = describeLocalTtsBadge(getLocalTtsStatus());
     expect(activeBadge.kind).toBe("active");
-    expect(activeBadge.label).toBe("Kokoro Neural · Active");
+    expect(activeBadge.label).toBe("Local Neural · Desktop");
   });
 
   it("holds the cold budget to ~30s and clears buffering on timeout", async () => {
@@ -255,9 +279,11 @@ describe("local-tts playback fallbacks", () => {
       synthesizeForPlayback,
       isLocalTtsBuffering,
       getLocalTtsStatus,
-    } = await import("./local-tts");
+      refreshCloudTtsStatus,
+    } = await loadLocalWasmTts();
 
     await ensureLocalTts();
+    await refreshCloudTtsStatus();
     const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
     // A hung request is "buffering" until it settles.
     expect(isLocalTtsBuffering()).toBe(true);
@@ -288,9 +314,11 @@ describe("local-tts playback fallbacks", () => {
       ensureLocalTts,
       synthesizeForPlayback,
       isLocalTtsBuffering,
-    } = await import("./local-tts");
+      refreshCloudTtsStatus,
+    } = await loadLocalWasmTts();
 
     await ensureLocalTts();
+    await refreshCloudTtsStatus();
     const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
 
     // The warm budget (18s) is shorter than cold (30s): at 18s the hung
@@ -314,9 +342,11 @@ describe("local-tts playback fallbacks", () => {
       cancelPendingSynthesis,
       getLocalTtsStatus,
       isLocalTtsBuffering,
-    } = await import("./local-tts");
+      refreshCloudTtsStatus,
+    } = await loadLocalWasmTts();
 
     await ensureLocalTts();
+    await refreshCloudTtsStatus();
     const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
     expect(isLocalTtsBuffering()).toBe(true);
     // Cancelling (skip/seek/new track) is not an engine failure: the request

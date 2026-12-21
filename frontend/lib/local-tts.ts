@@ -1,30 +1,38 @@
 import {
+  getCloudTtsStatus,
+  synthesizeCloudTts,
+} from "./api";
+import {
   DEFAULT_SHABERU_VOICE_ID,
   KOKORO_DTYPE,
   KOKORO_MODEL_ID,
   findVoice,
   normalizeVoiceGender,
 } from "./voices";
+import { isMobileTtsDevice } from "./tts-device";
 import { pickWebSpeechLocale } from "./web-speech";
 import { stripMarkdownForSpeech } from "./formatting";
 import {
   estimateSentenceDurationMs,
   makeProportionalWordBoundaries,
 } from "./words";
-import type { VoicePreset, WordBoundary } from "./types";
+import type { CloudTtsStatus, VoicePreset, WordBoundary } from "./types";
 
 /**
- * Client-side speech engine manager.
+ * Speech engine manager: Cloud Neural → opt-in desktop WASM → instant browser.
  *
- * Primary engine: the Apache-2.0 Kokoro-82M v1.0 model running in a dedicated
- * Web Worker (`src/workers/ttsWorker.ts`) on WASM+q8 by default (WebGPU+fp32
- * only when an adapter probe succeeds). Model weights are cached in browser
- * storage after the first load, and a slow first load is never abandoned or
- * killed — the UI shows live download progress instead.
- *
- * Browser Web Speech: primary for the explicit device-only catalog extras
- * (Cantonese `zh-HK`, Indian English `en-IN`), explicit Fast Native Voice
- * opt-in, or as a visibly surfaced fallback when Kokoro genuinely crashes.
+ * Priority for narration:
+ * 1. **Cloud Neural** (`TTS_API_URL` proxied by the backend's `/api/tts`):
+ *    primary on mobile and desktop whenever `/api/tts/status` reports
+ *    `configured && reachable`. Small MP3/WAV clips stream from the backend
+ *    with rolling prefetch of the next two sentences — no WASM, no ~90 MB
+ *    mobile download, no 18-second synthesis timeout.
+ * 2. **Local Browser Kokoro WASM**: strictly an explicit desktop-only opt-in,
+ *    off by default and never auto-started on phones/tablets.
+ * 3. **Browser Web Speech** (`window.speechSynthesis`): instant zero-wait
+ *    fallback whenever Cloud Neural is unconfigured, sleeping, or returns 503,
+ *    and the engine for explicit device-only catalog voices (Cantonese zh-HK,
+ *    Indian English en-IN) or the user's Fast Native Voice choice.
  */
 
 export type LocalTtsState =
@@ -34,31 +42,55 @@ export type LocalTtsState =
   | "ready"
   | "error";
 
+/** Last known state of the optional Cloud Neural TTS proxy. */
+export interface CloudTtsSnapshot {
+  configured: boolean;
+  reachable: boolean;
+  provider: "cloud_kokoro" | "none";
+  voices: string[];
+  /** True once a probe has settled (success, unconfigured, or timeout). */
+  checked: boolean;
+  /** True while the bounded status probe is in flight. */
+  checking: boolean;
+  /** Short explanation when the cloud endpoint is asleep/unreachable. */
+  reason: string | null;
+}
+
 export interface LocalTtsStatus {
   state: LocalTtsState;
   device: "webgpu" | "wasm" | null;
   /** 0..1 download progress while loading, null when unknown. */
   progress: number | null;
   error: string | null;
-  /** True once the worker actually returned synthesized Kokoro audio. */
+  /** True once the local WASM worker actually returned synthesized audio. */
   producedAudio: boolean;
   /**
-   * Short reason shown in the UI whenever playback is using browser TTS
-   * instead of Kokoro (e.g. after a genuine load/synthesis crash).
+   * Short reason shown in the UI whenever playback had to leave an explicitly
+   * enabled local WASM engine (e.g. after a genuine load/synthesis crash).
    */
   fallbackReason: string | null;
+  /** Honest snapshot of the backend Cloud Neural TTS proxy status. */
+  cloud: CloudTtsSnapshot;
+  /** True once Cloud Neural actually returned narration audio. */
+  cloudProducedAudio: boolean;
 }
 
-export type LocalSpeechEngine = "kokoro" | "device";
+export type LocalSpeechEngine = "kokoro" | "device" | "cloud";
 
-export const ENGINE_LABEL_ACTIVE = "Kokoro Neural · Active";
+export const ENGINE_LABEL_CLOUD_ACTIVE = "Cloud Neural · Active";
+export const ENGINE_LABEL_LOCAL_DESKTOP = "Local Neural · Desktop";
+export const ENGINE_LABEL_BROWSER_INSTANT = "Browser TTS · Instant";
 export const ENGINE_LABEL_LOADING = "Loading neural model...";
 export const ENGINE_LABEL_WARMING = "Warming up...";
 export const ENGINE_LABEL_READY = "Kokoro Neural · Ready";
-export const ENGINE_LABEL_FALLBACK = "Fallback: Browser TTS";
+export const ENGINE_LABEL_FALLBACK = ENGINE_LABEL_BROWSER_INSTANT;
+export const ENGINE_LABEL_ACTIVE = ENGINE_LABEL_CLOUD_ACTIVE;
 
 /** Compact copy shown while the post-load warm-up synthesis runs. */
 export const WARMING_TEXT = "Warming up neural voice...";
+
+/** Shown on the local WASM toggle for phone/tablet users. */
+export const LOCAL_WASM_MOBILE_NOTE = "Desktop only — heavy on mobile";
 
 export type LocalTtsBadgeKind = "active" | "loading" | "ready" | "fallback";
 
@@ -92,108 +124,156 @@ export function formatLoadingProgress(progress: number | null): string {
 
 /**
  * Pure helper describing the live engine indicator for the voice picker.
- * Never lets a Kokoro voice name mask an active browser-TTS fallback.
+ *
+ * Honest priority mirroring playback: Cloud Neural (configured + reachable) →
+ * Local Neural (explicit desktop-only WASM opt-in) → Browser TTS Instant
+ * (unconfigured/waking cloud or explicit device voice). Normal browser-TTS
+ * playback is a calm, healthy "ready" badge, never a red error banner.
  */
 export function describeLocalTtsBadge(
   status: LocalTtsStatus = getLocalTtsStatus(),
-  options: { preferDeviceEngine?: boolean; deviceVoice?: boolean } = {},
+  options: {
+    preferDeviceEngine?: boolean;
+    deviceVoice?: boolean;
+    localWasmOptIn?: boolean;
+    mobile?: boolean;
+  } = {},
 ): LocalTtsEngineBadge {
-  if (options.preferDeviceEngine) {
-    const reason = "Fast Native Voice is enabled.";
-    return {
-      kind: "fallback",
-      label: ENGINE_LABEL_FALLBACK,
-      detail: reason,
-      reason,
-      percent: null,
-      loadingText: null,
-    };
-  }
-  if (options.deviceVoice) {
-    const reason = "Device voice uses browser TTS.";
-    return {
-      kind: "fallback",
-      label: ENGINE_LABEL_FALLBACK,
-      detail: reason,
-      reason,
-      percent: null,
-      loadingText: null,
-    };
-  }
-  if (status.fallbackReason) {
-    return {
-      kind: "fallback",
-      label: ENGINE_LABEL_FALLBACK,
-      detail: status.fallbackReason,
-      reason: status.fallbackReason,
-      percent: null,
-      loadingText: null,
-    };
-  }
-  if (status.state === "error") {
-    const reason = status.error || "Kokoro failed to load.";
-    return {
-      kind: "fallback",
-      label: ENGINE_LABEL_FALLBACK,
-      detail: reason,
-      reason,
-      percent: null,
-      loadingText: null,
-    };
-  }
-  if (status.state === "warming") {
-    // Model weights are resident; the worker is running its tiny discarded
-    // warm-up synthesis so the first real sentence is fast.
-    return {
-      kind: "loading",
-      label: ENGINE_LABEL_WARMING,
-      detail: WARMING_TEXT,
-      reason: null,
-      percent: 100,
-      loadingText: WARMING_TEXT,
-    };
-  }
-  if (status.state === "loading" || status.state === "idle") {
-    const percent = progressPercent(status.progress);
-    const loadingText = formatLoadingProgress(status.progress);
-    return {
-      kind: "loading",
-      label:
-        percent === null
-          ? ENGINE_LABEL_LOADING
-          : `${ENGINE_LABEL_LOADING} ${percent}%`,
-      detail: loadingText,
-      reason: null,
-      percent,
-      loadingText,
-    };
-  }
-  if (status.producedAudio) {
-    return {
-      kind: "active",
-      label: ENGINE_LABEL_ACTIVE,
-      detail: "Kokoro-82M is synthesizing speech locally in your browser.",
-      reason: null,
-      percent: null,
-      loadingText: null,
-    };
-  }
-  return {
+  const mobile = options.mobile ?? isMobileTtsDevice();
+  const wasmOptIn =
+    (options.localWasmOptIn ?? getLocalWasmOptIn()) && !mobile;
+  const cloud = status.cloud ?? emptyCloudSnapshot();
+  const browserInstant = (detail: string): LocalTtsEngineBadge => ({
     kind: "ready",
-    label: ENGINE_LABEL_READY,
-    detail: "Kokoro-82M is loaded and ready to narrate.",
+    label: ENGINE_LABEL_BROWSER_INSTANT,
+    detail,
     reason: null,
     percent: null,
     loadingText: null,
-  };
+  });
+
+  if (options.preferDeviceEngine) {
+    return browserInstant("Fast Native Voice is enabled — instant browser TTS.");
+  }
+  if (options.deviceVoice) {
+    return browserInstant("Device voice uses the browser's Web Speech engine.");
+  }
+  if (cloud.configured && cloud.reachable) {
+    if (status.fallbackReason) {
+      return {
+        kind: "fallback",
+        label: ENGINE_LABEL_BROWSER_INSTANT,
+        detail: status.fallbackReason,
+        reason: status.fallbackReason,
+        percent: null,
+        loadingText: null,
+      };
+    }
+    return {
+      kind: "active",
+      label: ENGINE_LABEL_CLOUD_ACTIVE,
+      detail: "Cloud Kokoro-82M is narrating with rolling sentence prefetch.",
+      reason: null,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  if (wasmOptIn) {
+    if (status.fallbackReason) {
+      return {
+        kind: "fallback",
+        label: ENGINE_LABEL_BROWSER_INSTANT,
+        detail: status.fallbackReason,
+        reason: status.fallbackReason,
+        percent: null,
+        loadingText: null,
+      };
+    }
+    if (status.state === "error") {
+      const reason = status.error || "Kokoro failed to load.";
+      return {
+        kind: "fallback",
+        label: ENGINE_LABEL_BROWSER_INSTANT,
+        detail: reason,
+        reason,
+        percent: null,
+        loadingText: null,
+      };
+    }
+    if (status.state === "warming") {
+      // Model weights are resident; the worker is running its tiny discarded
+      // warm-up synthesis so the first real sentence is fast.
+      return {
+        kind: "loading",
+        label: ENGINE_LABEL_WARMING,
+        detail: WARMING_TEXT,
+        reason: null,
+        percent: 100,
+        loadingText: WARMING_TEXT,
+      };
+    }
+    if (status.state === "loading" || status.state === "idle") {
+      const percent = progressPercent(status.progress);
+      const loadingText = formatLoadingProgress(status.progress);
+      return {
+        kind: "loading",
+        label:
+          percent === null
+            ? ENGINE_LABEL_LOADING
+            : `${ENGINE_LABEL_LOADING} ${percent}%`,
+        detail: loadingText,
+        reason: null,
+        percent,
+        loadingText,
+      };
+    }
+    return {
+      kind: "active",
+      label: ENGINE_LABEL_LOCAL_DESKTOP,
+      detail: "Kokoro-82M WASM is running locally on this desktop.",
+      reason: null,
+      percent: null,
+      loadingText: null,
+    };
+  }
+  if (cloud.checking) {
+    return browserInstant(
+      "Checking Cloud Neural TTS — browser voice narrates instantly meanwhile.",
+    );
+  }
+  if (cloud.configured && !cloud.reachable) {
+    return browserInstant(
+      cloud.reason
+        ? `Cloud Neural TTS unavailable (${cloud.reason}); browser voice narrates instantly.`
+        : "Cloud Neural TTS is sleeping or unreachable — browser voice narrates instantly.",
+    );
+  }
+  if (cloud.checked && !cloud.configured) {
+    return browserInstant(
+      "Cloud Neural TTS is not configured — instant browser voice.",
+    );
+  }
+  return browserInstant(
+    "Instant browser voice — no model download or timeout.",
+  );
 }
 
 export interface LocalKokoroSpeech {
   kind: "kokoro";
-  /** 16-bit PCM WAV blob synthesized by Kokoro-82M. */
+  /** Audio blob synthesized by the local in-browser Kokoro-82M worker. */
   blob: Blob;
   wordBoundaries: WordBoundary[];
   durationMs: number;
+}
+
+export interface CloudKokoroSpeech {
+  kind: "cloud";
+  /** Audio blob streamed from the backend's Cloud Neural TTS proxy. */
+  blob: Blob;
+  wordBoundaries: WordBoundary[];
+  durationMs: number;
+  /** Shaberu preset id used for the cloud request. */
+  voiceId: string;
 }
 
 export interface LocalDeviceSpeech {
@@ -206,7 +286,10 @@ export interface LocalDeviceSpeech {
   durationMs: number;
 }
 
-export type LocalSpeech = LocalKokoroSpeech | LocalDeviceSpeech;
+export type LocalSpeech =
+  | LocalKokoroSpeech
+  | CloudKokoroSpeech
+  | LocalDeviceSpeech;
 
 export type LocalTtsErrorCode =
   | "unknown-voice"
@@ -254,6 +337,23 @@ interface PendingRequest {
 const COLD_SYNTHESIS_TIMEOUT_MS = 30_000;
 const WARM_SYNTHESIS_TIMEOUT_MS = 18_000;
 
+const CLOUD_STATUS_TTL_MS = 30_000;
+const CLOUD_STATUS_UNREACHABLE_TTL_MS = 20_000;
+const CLOUD_STATUS_UNCONFIGURED_TTL_MS = 60_000;
+const CLOUD_AUDIO_CACHE_MAX_ENTRIES = 12;
+
+function emptyCloudSnapshot(): CloudTtsSnapshot {
+  return {
+    configured: false,
+    reachable: false,
+    provider: "none",
+    voices: [],
+    checked: false,
+    checking: false,
+    reason: null,
+  };
+}
+
 let worker: Worker | null = null;
 let status: LocalTtsStatus = {
   state: "idle",
@@ -262,6 +362,8 @@ let status: LocalTtsStatus = {
   error: null,
   producedAudio: false,
   fallbackReason: null,
+  cloud: emptyCloudSnapshot(),
+  cloudProducedAudio: false,
 };
 const listeners = new Set<() => void>();
 const pending = new Map<number, PendingRequest>();
@@ -272,6 +374,10 @@ let readyResolve: ((value: LocalTtsStatus) => void) | null = null;
 let synthesisWarm = false;
 /** Count of in-flight synthesize requests (drives the buffering flag). */
 let inFlightSynthesis = 0;
+/** Bounded rolling cache of cloud audio keyed by voice + spoken text. */
+const cloudAudioCache = new Map<string, Promise<Blob>>();
+let cloudStatusExpiresAt = 0;
+let cloudStatusPromise: Promise<CloudTtsSnapshot> | null = null;
 
 function emit(): void {
   for (const listener of listeners) listener();
@@ -466,6 +572,23 @@ function ensureWorker(): Worker {
  */
 export function ensureLocalTts(): Promise<LocalTtsStatus> {
   if (status.state === "ready") return Promise.resolve(status);
+  if (isMobileTtsDevice()) {
+    // Hard guard: phones/tablets must never download the ~90 MB WASM model or
+    // auto-start the worker, even if a stale opt-in flag or direct caller tries.
+    const message =
+      "Local Browser Kokoro WASM is desktop-only; mobile uses Cloud Neural or Instant Browser TTS.";
+    if (status.state !== "error" || status.error !== message) {
+      console.warn(`[shaberu] ${message}`);
+      setStatus({
+        state: "error",
+        progress: null,
+        error: message,
+        producedAudio: false,
+        fallbackReason: shortReason(message, "Local WASM is disabled on mobile."),
+      });
+    }
+    return Promise.resolve(status);
+  }
   if (readyPromise) return readyPromise;
   let instance: Worker;
   try {
@@ -519,12 +642,16 @@ export function ensureLocalTts(): Promise<LocalTtsStatus> {
 }
 
 /**
- * Warm the singleton Kokoro worker when a document opens. Simple preload only:
- * it never times out, never measures speed, and never disables or terminates
- * the worker after a slow first load.
+ * Warm the right engine when a document opens, without ever forcing heavy
+ * work on phones:
+ * - Always kick off the bounded Cloud Neural status probe (~3s max, cached).
+ * - Only start the local WASM worker when the desktop user explicitly opted
+ *   in via Local WASM Voice. Mobile devices never auto-load the worker.
  */
 export function preloadLocalTts(): void {
+  void ensureCloudTtsStatus().catch(() => undefined);
   if (getPreferDeviceEngine()) return;
+  if (!isLocalWasmEnabled()) return;
   if (status.state === "idle") {
     void ensureLocalTts().catch((cause) => {
       console.error("[shaberu] Kokoro-82M preload failed:", cause);
@@ -721,6 +848,221 @@ export function deviceSpeechForPlayback(
   return deviceSpeech(text, preset, speed);
 }
 
+// ---------------------------------------------------------------------------
+// Cloud Neural TTS (backend proxy at /api/tts, remote TTS_API_URL)
+// ---------------------------------------------------------------------------
+
+function errorReason(cause: unknown): string {
+  if (cause instanceof Error) return cause.message;
+  return String(cause ?? "Unknown error");
+}
+
+function cloudSpeech(
+  text: string,
+  blob: Blob,
+  voiceId: string,
+): CloudKokoroSpeech {
+  const spoken = speechText(text);
+  // Cloud audio is requested at 1.0x; playback speed is applied to the audio
+  // element (pitch-preserving), so word timings stay in media time.
+  const durationMs = Math.max(
+    Math.round(estimateSentenceDurationMs(spoken)),
+    200,
+  );
+  return {
+    kind: "cloud",
+    voiceId,
+    blob,
+    wordBoundaries: makeProportionalWordBoundaries(spoken, durationMs),
+    durationMs,
+  };
+}
+
+export function isCloudTtsReady(): boolean {
+  return status.cloud.configured && status.cloud.reachable;
+}
+
+function applyCloudStatus(
+  report: CloudTtsStatus,
+  reason: string | null,
+): CloudTtsSnapshot {
+  const configured = report.configured === true;
+  return {
+    configured,
+    reachable: configured && report.reachable === true,
+    provider:
+      configured && report.provider !== "none" ? "cloud_kokoro" : "none",
+    voices: configured && Array.isArray(report.voices) ? report.voices : [],
+    checked: true,
+    checking: false,
+    reason: configured ? reason : null,
+  };
+}
+
+/** Bounded (~3.2s) status probe; cached briefly so polling never stalls play. */
+function ensureCloudTtsStatus(
+  options: { force?: boolean } = {},
+): Promise<CloudTtsSnapshot> {
+  const now = Date.now();
+  if (
+    !options.force &&
+    status.cloud.checked &&
+    !status.cloud.checking &&
+    now < cloudStatusExpiresAt
+  ) {
+    return Promise.resolve(status.cloud);
+  }
+  if (cloudStatusPromise && !options.force) return cloudStatusPromise;
+
+  const run = (async (): Promise<CloudTtsSnapshot> => {
+    setStatus({
+      cloud: {
+        ...status.cloud,
+        checking: true,
+        reason: null,
+      },
+    });
+    try {
+      const report = await getCloudTtsStatus();
+      const snapshot = applyCloudStatus(
+        report,
+        report.configured && !report.reachable
+          ? "Cloud Neural TTS endpoint is sleeping or unreachable."
+          : null,
+      );
+      cloudStatusExpiresAt =
+        Date.now() +
+        (snapshot.reachable
+          ? CLOUD_STATUS_TTL_MS
+          : snapshot.configured
+            ? CLOUD_STATUS_UNREACHABLE_TTL_MS
+            : CLOUD_STATUS_UNCONFIGURED_TTL_MS);
+      setStatus({ cloud: snapshot });
+      return snapshot;
+    } catch (cause) {
+      const snapshot = applyCloudStatus(
+        {
+          configured: status.cloud.configured,
+          reachable: false,
+          provider: status.cloud.configured ? status.cloud.provider : "none",
+          voices: [],
+        },
+        "Cloud Neural TTS status is unavailable.",
+      );
+      snapshot.reason = `Cloud Neural TTS status unavailable (${errorReason(cause)}).`;
+      cloudStatusExpiresAt = Date.now() + CLOUD_STATUS_UNREACHABLE_TTL_MS;
+      setStatus({ cloud: snapshot });
+      return snapshot;
+    } finally {
+      cloudStatusPromise = null;
+    }
+  })();
+  cloudStatusPromise = run;
+  return run;
+}
+
+/** Force (or reuse) the Cloud Neural readiness probe and return its snapshot. */
+export function refreshCloudTtsStatus(
+  force = false,
+): Promise<CloudTtsSnapshot> {
+  return ensureCloudTtsStatus({ force });
+}
+
+function noteCloudSuccess(): void {
+  const patch: Partial<LocalTtsStatus> = {};
+  if (!status.cloudProducedAudio) patch.cloudProducedAudio = true;
+  if (
+    !status.cloud.reachable ||
+    !status.cloud.checked ||
+    status.cloud.checking ||
+    status.cloud.reason !== null
+  ) {
+    patch.cloud = {
+      ...status.cloud,
+      configured: true,
+      reachable: true,
+      checked: true,
+      checking: false,
+      reason: null,
+    };
+  }
+  if (status.fallbackReason !== null) patch.fallbackReason = null;
+  if (Object.keys(patch).length > 0) setStatus(patch);
+}
+
+function noteCloudUnavailable(reason: string): void {
+  const short = shortReason(reason, "Cloud Neural TTS is unavailable.");
+  cloudStatusExpiresAt = Date.now() + CLOUD_STATUS_UNREACHABLE_TTL_MS;
+  setStatus({
+    cloud: {
+      ...status.cloud,
+      configured: true,
+      reachable: false,
+      checked: true,
+      checking: false,
+      reason: short,
+    },
+  });
+}
+
+function cloudAudioKey(voiceId: string, text: string): string {
+  return `${voiceId}\u0000${speechText(text)}`;
+}
+
+export function clearCloudAudioCache(): void {
+  cloudAudioCache.clear();
+}
+
+function requestCloudSpeech(text: string, voiceId: string): Promise<Blob> {
+  const spoken = speechText(text);
+  const key = cloudAudioKey(voiceId, spoken);
+  const cached = cloudAudioCache.get(key);
+  if (cached) {
+    // Refresh LRU order.
+    cloudAudioCache.delete(key);
+    cloudAudioCache.set(key, cached);
+    return cached;
+  }
+  const pendingRequest = synthesizeCloudTts({
+    text: spoken,
+    voice_id: voiceId,
+    speed: 1,
+  }).catch((cause) => {
+    cloudAudioCache.delete(key);
+    throw cause;
+  });
+  cloudAudioCache.set(key, pendingRequest);
+  while (cloudAudioCache.size > CLOUD_AUDIO_CACHE_MAX_ENTRIES) {
+    const oldest = cloudAudioCache.keys().next().value;
+    if (oldest === undefined) break;
+    cloudAudioCache.delete(oldest);
+  }
+  return pendingRequest;
+}
+
+/**
+ * Rolling prefetch for the next two cloud sentences. Blobs land in the bounded
+ * LRU so the audio element can switch sentences without a network stall.
+ * No-op when Cloud Neural is not currently reachable or a device voice is used.
+ */
+export function prefetchCloudTtsSentences(
+  sentences: Array<{ text: string; voiceId: string }>,
+): void {
+  if (getPreferDeviceEngine() || !isCloudTtsReady()) return;
+  for (const sentence of sentences) {
+    const preset =
+      findVoice(sentence.voiceId) ?? findVoice(DEFAULT_SHABERU_VOICE_ID);
+    if (!preset || resolveSentenceEngine(preset) !== "kokoro") continue;
+    const spoken = speechText(sentence.text);
+    if (!spoken) continue;
+    const key = cloudAudioKey(preset.id, spoken);
+    if (cloudAudioCache.has(key)) continue;
+    void requestCloudSpeech(sentence.text, preset.id).catch((cause) => {
+      noteCloudUnavailable(errorReason(cause));
+    });
+  }
+}
+
 /**
  * Explicit Fast Native Voice opt-in. Defaults to `false` so Kokoro-82M is the
  * primary narrator; only the user's toggle (or a persisted explicit choice)
@@ -750,6 +1092,48 @@ export function setPreferDeviceEngine(value: boolean): void {
   if (typeof window !== "undefined") {
     try {
       window.localStorage.setItem(PREFER_DEVICE_ENGINE_KEY, String(value));
+    } catch {
+      // Persisting is best-effort.
+    }
+  }
+  emit();
+}
+
+/**
+ * Local Browser Kokoro WASM is strictly an explicit desktop-only opt-in.
+ * Off by default; phones/tablets can never enable or auto-load it (the ~90 MB
+ * model and its synthesis cost are why Cloud Neural + Browser TTS exist).
+ */
+const LOCAL_WASM_OPT_IN_KEY = "shaberu.localWasmOptIn";
+
+let localWasmOptIn = false;
+let localWasmOptInLoaded = false;
+
+export function getLocalWasmOptIn(): boolean {
+  if (!localWasmOptInLoaded && typeof window !== "undefined") {
+    localWasmOptInLoaded = true;
+    try {
+      localWasmOptIn =
+        window.localStorage.getItem(LOCAL_WASM_OPT_IN_KEY) === "true";
+    } catch {
+      // Storage can be unavailable in private modes; keep the in-memory flag.
+    }
+  }
+  return localWasmOptIn;
+}
+
+/** True only on desktop AND when the user explicitly opted into local WASM. */
+export function isLocalWasmEnabled(): boolean {
+  return getLocalWasmOptIn() && !isMobileTtsDevice();
+}
+
+export function setLocalWasmOptIn(value: boolean): void {
+  const effective = value && !isMobileTtsDevice();
+  localWasmOptIn = effective;
+  localWasmOptInLoaded = true;
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(LOCAL_WASM_OPT_IN_KEY, String(effective));
     } catch {
       // Persisting is best-effort.
     }
@@ -814,13 +1198,16 @@ export function terminateLocalTts(): void {
 }
 
 /**
- * Synthesize one sentence with the local Kokoro-82M engine.
+ * Synthesize one sentence with the best available engine.
  *
- * Kokoro is always the primary engine. While the model loads, callers await
- * `ensureLocalTts()` (the UI shows progress) instead of abandoning the worker;
- * only an explicit Fast Native opt-in, a device-only catalog voice, or a
- * genuine Kokoro crash falls back to browser TTS, and crashes are logged with
- * `console.error` and recorded in `status.fallbackReason` for the UI badge.
+ * Priority:
+ * 1. Cloud Neural (`/api/tts` → `TTS_API_URL`) whenever the bounded status
+ *    probe says `configured && reachable`.
+ * 2. Local Browser Kokoro WASM only when explicitly opted in on desktop.
+ * 3. `window.speechSynthesis` immediately — never an 18-second spinner while
+ *    mobile waits on a heavy model download or a sleeping cloud endpoint.
+ *    A `503` from `/api/tts` marks cloud unreachable and returns device speech
+ *    for this sentence at once.
  */
 export async function synthesizeForPlayback(
   text: string,
@@ -836,40 +1223,67 @@ export async function synthesizeForPlayback(
     return deviceSpeech(text, preset, speed);
   }
   if (resolveSentenceEngine(preset) !== "kokoro") {
+    // Device-only catalog voices (Cantonese zh-HK, Indian English en-IN) use
+    // the exact-locale browser voice directly.
     return deviceSpeech(text, preset, speed);
   }
 
-  if (
-    status.state === "idle" ||
-    status.state === "loading" ||
-    status.state === "warming"
-  ) {
-    await ensureLocalTts();
+  // 1. Cloud Neural primary whenever configured && reachable.
+  let cloud = status.cloud;
+  if (!cloud.checked || Date.now() >= cloudStatusExpiresAt) {
+    cloud = await ensureCloudTtsStatus();
   }
-  if (status.state !== "ready") {
-    noteFallback(status.error || status.fallbackReason || "Kokoro failed to load.");
-    return deviceSpeech(text, preset, speed);
+  if (cloud.configured && cloud.reachable) {
+    try {
+      const blob = await requestCloudSpeech(text, preset.id);
+      noteCloudSuccess();
+      return cloudSpeech(text, blob, preset.id);
+    } catch (cause) {
+      const reason = errorReason(cause);
+      noteCloudUnavailable(reason);
+      console.warn(
+        `[shaberu] Cloud Neural TTS unavailable; using instant browser TTS: ${reason}`,
+      );
+    }
   }
 
-  try {
-    const result = await requestSynthesis(text, preset.id);
-    noteKokoroSuccess();
-    return kokoroSpeech(text, result);
-  } catch (cause) {
-    // A skipped/seeked request is not an engine failure: let the stale caller
-    // discard the result without flagging a browser-TTS fallback.
-    if (cause instanceof LocalTtsError && cause.code === "cancelled") {
+  // 2. Local Browser Kokoro WASM: explicit desktop-only opt-in, never mobile.
+  if (isLocalWasmEnabled()) {
+    if (
+      status.state === "idle" ||
+      status.state === "loading" ||
+      status.state === "warming"
+    ) {
+      await ensureLocalTts();
+    }
+    if (status.state !== "ready") {
+      noteFallback(status.error || status.fallbackReason || "Kokoro failed to load.");
       return deviceSpeech(text, preset, speed);
     }
-    const reason =
-      cause instanceof LocalTtsError
-        ? `${cause.code}: ${cause.message}`
-        : cause instanceof Error
-          ? cause.message
-          : String(cause);
-    noteFallback(reason || "Kokoro synthesis failed.");
-    return deviceSpeech(text, preset, speed);
+
+    try {
+      const result = await requestSynthesis(text, preset.id);
+      noteKokoroSuccess();
+      return kokoroSpeech(text, result);
+    } catch (cause) {
+      // A skipped/seeked request is not an engine failure: let the stale caller
+      // discard the result without flagging a browser-TTS fallback.
+      if (cause instanceof LocalTtsError && cause.code === "cancelled") {
+        return deviceSpeech(text, preset, speed);
+      }
+      const reason =
+        cause instanceof LocalTtsError
+          ? `${cause.code}: ${cause.message}`
+          : cause instanceof Error
+            ? cause.message
+            : String(cause);
+      noteFallback(reason || "Kokoro synthesis failed.");
+      return deviceSpeech(text, preset, speed);
+    }
   }
+
+  // 3. Instant Browser TTS fallback: zero wait, zero download.
+  return deviceSpeech(text, preset, speed);
 }
 
 /**

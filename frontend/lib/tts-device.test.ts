@@ -1,6 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
 
-import { detectKokoroDevice, resolveKokoroModelOptions } from "./tts-device";
+import {
+  detectKokoroDevice,
+  isMobileTtsDevice,
+  resolveKokoroModelOptions,
+} from "./tts-device";
 
 /**
  * WebGPU probing must never hang or break model init: a missing, rejecting,
@@ -38,6 +42,51 @@ describe("detectKokoroDevice", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+});
+
+describe("isMobileTtsDevice", () => {
+  it("detects coarse pointers, Android/iOS UAs and iPadOS multitouch", () => {
+    expect(isMobileTtsDevice({ coarsePointer: true })).toBe(true);
+    expect(
+      isMobileTtsDevice({
+        userAgent:
+          "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 Mobile Safari/537.36",
+        platform: "Linux armv8l",
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true);
+    expect(
+      isMobileTtsDevice({
+        userAgent:
+          "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148",
+        platform: "iPhone",
+        maxTouchPoints: 5,
+      }),
+    ).toBe(true);
+    expect(
+      isMobileTtsDevice({ platform: "MacIntel", maxTouchPoints: 5 }),
+    ).toBe(true);
+  });
+
+  it("returns false for desktop pointers and desktops", () => {
+    expect(
+      isMobileTtsDevice({
+        coarsePointer: false,
+        userAgent:
+          "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/125.0 Safari/537.36",
+        platform: "Win32",
+        maxTouchPoints: 0,
+      }),
+    ).toBe(false);
+    expect(
+      isMobileTtsDevice({
+        userAgent:
+          "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Safari/537.36",
+        platform: "MacIntel",
+        maxTouchPoints: 0,
+      }),
+    ).toBe(false);
   });
 });
 

@@ -24,6 +24,56 @@ export interface GpuLike {
 /** How long to wait for an adapter before forcing WASM. */
 export const ADAPTER_TIMEOUT_MS = 5_000;
 
+/** Minimal probe inputs for mobile detection (injectable for unit tests). */
+export interface MobileDeviceProbe {
+  /** True when `matchMedia("(pointer: coarse)")` matches. */
+  coarsePointer?: boolean;
+  userAgent?: string;
+  platform?: string;
+  maxTouchPoints?: number;
+}
+
+const MOBILE_UA_PATTERN =
+  /android|iphone|ipad|ipod|mobile|harmonyos|windows phone|opera mini/i;
+
+/**
+ * True on phones/tablets where downloading and running the ~90 MB in-browser
+ * Kokoro-82M WASM model is a bad idea. Uses `matchMedia("(pointer: coarse)")`
+ * and Android/iOS user-agent/platform markers; iPads that masquerade as
+ * MacIntel with multitouch are included. SSR/Node defaults to `false`.
+ */
+export function isMobileTtsDevice(probe?: MobileDeviceProbe): boolean {
+  if (probe) {
+    if (probe.coarsePointer) return true;
+    const ua = `${probe.userAgent ?? ""} ${probe.platform ?? ""}`;
+    if (MOBILE_UA_PATTERN.test(ua)) return true;
+    return (
+      (probe.platform ?? "").toLowerCase() === "macintel" &&
+      (probe.maxTouchPoints ?? 0) > 1
+    );
+  }
+  if (typeof window !== "undefined") {
+    try {
+      if (
+        typeof window.matchMedia === "function" &&
+        window.matchMedia("(pointer: coarse)").matches
+      ) {
+        return true;
+      }
+    } catch {
+      // matchMedia can be missing/blocked in embedded webviews.
+    }
+  }
+  if (typeof navigator === "undefined") return false;
+  const nav = navigator as Navigator & { platform?: string };
+  const ua = `${nav.userAgent ?? ""} ${nav.platform ?? ""}`;
+  if (MOBILE_UA_PATTERN.test(ua)) return true;
+  return (
+    String(nav.platform ?? "").toLowerCase() === "macintel" &&
+    Number(nav.maxTouchPoints ?? 0) > 1
+  );
+}
+
 export async function detectKokoroDevice(
   gpu: GpuLike | null | undefined,
   timeoutMs: number = ADAPTER_TIMEOUT_MS,

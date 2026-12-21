@@ -187,6 +187,24 @@ export interface VoiceCloneStatus {
   message: string;
 }
 
+/** Honest backend report for the optional Cloud Neural TTS proxy. */
+export interface CloudTtsStatus {
+  /** True only when the backend has ``TTS_API_URL`` configured. */
+  configured: boolean;
+  /** True only when the remote TTS endpoint answered the bounded probe. */
+  reachable: boolean;
+  provider: "cloud_kokoro" | "none";
+  /** Real Kokoro-82M voice ids the endpoint can narrate. */
+  voices: string[];
+}
+
+/** Body for ``POST /api/tts`` (one sentence or short passage). */
+export interface CloudTtsRequest {
+  text: string;
+  voice_id: string;
+  speed: number;
+}
+
 /** A stored clone profile returned by ``GET /api/voices/clone``. */
 export interface ClonedVoice {
   id: string;

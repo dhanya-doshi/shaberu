@@ -298,14 +298,21 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    via `display: contents` on the controls wrapper, so the same nodes
    interleave around the scrubber without duplication. Reader content clears
    the dock with `pb-28 sm:pb-24`. The `VoicePicker` trigger shows a slim
-   progress bar while the Kokoro model loads; its popover header carries the
-   live engine badge: `Kokoro Neural · Active` once the worker has produced
-   audio, `Loading neural model... N%` with compact `Loading neural voice N%...`
-   progress while downloading, `Warming up...` (`Warming up neural voice...`)
-   during the post-load warm-up synthesis, or `Fallback: Browser TTS` with the
-   exact short error reason after a genuine crash/timeout. A Kokoro voice name
-   never masks an active fallback. **Fast Native Voice** is an explicit opt-in
-   `Toggle` (default off); device-only catalog voices (Cantonese `zh-HK`, Indian
+   progress bar while a neural model loads; its popover header carries the
+   live engine badge: `Cloud Neural · Active` when `/api/tts` streams
+   Kokoro-82M audio from the configured cloud endpoint (primary on mobile and
+   desktop, with rolling prefetch of the next two sentences), `Local Neural ·
+   Desktop` when the explicit desktop-only Local Browser Kokoro WASM toggle is
+   enabled, `Loading neural model... N%` with compact `Loading neural voice
+   N%...` progress while downloading WASM, `Warming up...` (`Warming up neural
+   voice...`) during the post-load warm-up synthesis, or `Browser TTS · Instant`
+   with the exact short reason after cloud `503`, a genuine worker crash, or
+   when cloud is unconfigured. A Kokoro voice name never masks the active
+   engine. **Fast Native Voice** is an explicit opt-in `Toggle` (default off).
+   **Local Browser Kokoro WASM** is a separate explicit opt-in `Toggle`
+   (default off), hidden/disabled on mobile with the note
+   `Desktop only — heavy on mobile`; phones and tablets never auto-load the
+   ~90 MB WASM model. Device-only catalog voices (Cantonese `zh-HK`, Indian
    English `en-IN`) are badged **Browser TTS** in the picker grid and are the
    only other browser-TTS paths.
 
@@ -339,7 +346,7 @@ scrolling back to the top.
 | `RecapBody` / `RecapPanel` | `components/recap-panel.tsx` | Grounded recap body / legacy modal |
 | `CompanionChatPanel` / `CompanionDrawer` | `components/companion-drawer.tsx` | Grounded chat body / legacy drawer |
 | `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio: category pills in a `HorizontalScrollStrip`, Auto-Detect Language `Toggle`, honest cloning-status badge (from `GET /api/voices/clone/status`), WAV/MP3/M4A reference clip with local audition, and a cloned-voice list with delete |
-| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices, gender-matched preview, live engine badge (`Kokoro Neural · Active`, `Loading neural model... N%`, `Warming up...`, `Fallback: Browser TTS` + reason), explicit opt-in Fast Native Voice `Toggle` (off by default) |
+| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices, gender-matched preview, live engine badge (`Cloud Neural · Active`, `Local Neural · Desktop`, `Loading neural model... N%`, `Warming up...`, `Browser TTS · Instant` + reason), explicit opt-in Fast Native Voice `Toggle` (off by default), explicit desktop-only **Local Browser Kokoro WASM** `Toggle` (off by default, disabled on mobile with `Desktop only — heavy on mobile`) |
 | `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |

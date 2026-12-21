@@ -4,8 +4,9 @@ import { SHABERU_VOICE_CATALOG } from "./voices";
 
 /**
  * Every Kokoro catalog voice must reach the in-browser Kokoro worker and come
- * back as synthesized neural audio. No Kokoro selection may ever fall through
- * to `/api/tts`, Edge TTS, or another network synthesis path.
+ * back as synthesized neural audio once the desktop user explicitly opts into
+ * Local WASM. No audio synthesis may hit `/api/tts` when the cloud endpoint is
+ * reported unconfigured.
  */
 
 interface PostedMessage {
@@ -64,13 +65,32 @@ afterEach(() => {
 
 describe("Kokoro catalog routing", () => {
   it("synthesizes every Kokoro voice locally without touching the network", async () => {
-    const fetchSpy = vi.fn(() => {
-      throw new Error("network synthesis must not be called");
+    const statusUrls: string[] = [];
+    const fetchSpy = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith("/api/tts/status")) {
+        statusUrls.push(url);
+        return new Response(
+          JSON.stringify({
+            configured: false,
+            reachable: false,
+            provider: "none",
+            voices: [],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+      throw new Error(`network synthesis must not be called: ${url}`);
     });
     vi.stubGlobal("fetch", fetchSpy);
 
-    const { synthesizeForPlayback, getLocalTtsStatus, describeLocalTtsBadge } =
-      await import("./local-tts");
+    const {
+      setLocalWasmOptIn,
+      synthesizeForPlayback,
+      getLocalTtsStatus,
+      describeLocalTtsBadge,
+    } = await import("./local-tts");
+    setLocalWasmOptIn(true);
     const kokoroVoices = SHABERU_VOICE_CATALOG.filter(
       (voice) => voice.engine === "kokoro",
     );
@@ -97,11 +117,19 @@ describe("Kokoro catalog routing", () => {
     expect(postedSynthesize.map((message) => message.voice)).toEqual(
       kokoroVoices.map((voice) => voice.id),
     );
-    expect(fetchSpy).not.toHaveBeenCalled();
+    // Only the bounded status probe touched the network; zero audio synthesis.
+    expect(statusUrls.length).toBeLessThanOrEqual(1);
+    expect(
+      fetchSpy.mock.calls.filter(([input]) =>
+        String(input).endsWith("/api/tts"),
+      ),
+    ).toEqual([]);
 
     const status = getLocalTtsStatus();
     expect(status.producedAudio).toBe(true);
     expect(status.fallbackReason).toBeNull();
-    expect(describeLocalTtsBadge(status).label).toBe("Kokoro Neural · Active");
+    expect(describeLocalTtsBadge(status).label).toBe(
+      "Local Neural · Desktop",
+    );
   });
 });
