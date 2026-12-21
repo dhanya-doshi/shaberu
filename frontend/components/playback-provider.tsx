@@ -21,6 +21,7 @@ import {
   deviceSpeechForPlayback,
   reportPlaybackFallback,
   primeSpeechSynthesis,
+  prefetchCloudTtsSentences,
   type LocalDeviceSpeech,
   cancelPendingSynthesis,
 } from "@/lib/local-tts";
@@ -81,8 +82,8 @@ import { clearActiveWord, publishActiveWord } from "@/lib/word-highlight";
 /** Default narrator: the highest-graded American English Kokoro-82M voice. */
 export const DEFAULT_VOICE_ID = DEFAULT_SHABERU_VOICE_ID;
 
-/** Sentences pre-buffered ahead of the one currently playing (single next). */
-export const LOOKAHEAD_SENTENCES = 1;
+/** Sentences pre-fetched ahead of the one currently playing (rolling cloud prefetch). */
+export const LOOKAHEAD_SENTENCES = 2;
 
 /** Minimum spacing between localStorage/API progress writes. */
 const POSITION_WRITE_INTERVAL_MS = 1500;
@@ -1110,6 +1111,28 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
           }
 
           applyPosition(cursor, item);
+
+          // Rolling Cloud Neural prefetch for the next two sentences so
+          // sentence transitions never wait on a network round-trip. No-op
+          // when cloud isn't active or the voice is device-only.
+          {
+            const lookahead: Array<{ text: string; voiceId: string }> = [];
+            let lookaheadIndex = cursor;
+            for (let step = 0; step < LOOKAHEAD_SENTENCES; step += 1) {
+              const lookaheadCursor = nextReadableSentenceIndex(
+                items,
+                lookaheadIndex,
+                1,
+              );
+              if (lookaheadCursor < 0) break;
+              lookahead.push({
+                text: items[lookaheadCursor].text,
+                voiceId: voices[lookaheadCursor] ?? "",
+              });
+              lookaheadIndex = lookaheadCursor;
+            }
+            prefetchCloudTtsSentences(lookahead);
+          }
 
           // Prime the current sentence: Kokoro audio or device speech.
           let primed: PrimedSentence | null =

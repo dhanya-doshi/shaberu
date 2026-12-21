@@ -272,9 +272,11 @@ describe("Shaberu voice catalog", () => {
     expect(isValidKokoroVoice("not_a_voice")).toBe(false);
   });
 
-  it("never routes Kokoro playback through a backend or Edge TTS endpoint", () => {
-    // Guard against regressions that would pipe Kokoro selections to the
-    // removed scraped edge-tts proxy or any backend synthesis endpoint.
+  it("never routes playback through Edge TTS or removed scraped endpoints", () => {
+    // Guard against regressions that would pipe narrations to the removed
+    // scraped edge-tts pipeline. Neural audio comes only from official
+    // Kokoro-82M paths (the opt-in local WASM worker or the explicit
+    // `/api/tts` cloud proxy), never an unofficial edge-tts service.
     const sources = [
       new URL("./local-tts.ts", import.meta.url),
       new URL("./voices.ts", import.meta.url),
@@ -285,10 +287,10 @@ describe("Shaberu voice catalog", () => {
     ];
     for (const source of sources) {
       const text = readFileSync(source, "utf8").toLowerCase();
-      expect(text).not.toContain("/api/tts");
       expect(text).not.toContain("edge-tts");
       expect(text).not.toContain("edge_tts");
       expect(text).not.toContain("speak/timed");
+      expect(text).not.toContain("/api/tts/speak");
     }
   });
 });

@@ -1,17 +1,33 @@
 import { describe, expect, it } from "vitest";
 
 import {
-  ENGINE_LABEL_ACTIVE,
+  ENGINE_LABEL_BROWSER_INSTANT,
+  ENGINE_LABEL_CLOUD_ACTIVE,
   ENGINE_LABEL_FALLBACK,
   ENGINE_LABEL_LOADING,
-  ENGINE_LABEL_READY,
+  ENGINE_LABEL_LOCAL_DESKTOP,
   ENGINE_LABEL_WARMING,
+  LOCAL_WASM_MOBILE_NOTE,
   WARMING_TEXT,
   describeLocalTtsBadge,
   formatLoadingProgress,
   progressPercent,
+  type CloudTtsSnapshot,
   type LocalTtsStatus,
 } from "./local-tts";
+
+function cloud(patch: Partial<CloudTtsSnapshot> = {}): CloudTtsSnapshot {
+  return {
+    configured: false,
+    reachable: false,
+    provider: "none",
+    voices: [],
+    checked: true,
+    checking: false,
+    reason: null,
+    ...patch,
+  };
+}
 
 function status(patch: Partial<LocalTtsStatus> = {}): LocalTtsStatus {
   return {
@@ -21,6 +37,8 @@ function status(patch: Partial<LocalTtsStatus> = {}): LocalTtsStatus {
     error: null,
     producedAudio: false,
     fallbackReason: null,
+    cloud: cloud(),
+    cloudProducedAudio: false,
     ...patch,
   };
 }
@@ -44,99 +62,139 @@ describe("loading progress formatting", () => {
 });
 
 describe("describeLocalTtsBadge", () => {
-  it("shows Kokoro Neural · Active only after the worker produced audio", () => {
-    const active = describeLocalTtsBadge(
-      status({ state: "ready", progress: 1, producedAudio: true }),
-    );
-    expect(active.kind).toBe("active");
-    expect(active.label).toBe(ENGINE_LABEL_ACTIVE);
-    expect(active.label).toBe("Kokoro Neural · Active");
-    expect(active.reason).toBeNull();
-
-    const ready = describeLocalTtsBadge(status({ state: "ready", progress: 1 }));
-    expect(ready.kind).toBe("ready");
-    expect(ready.label).toBe(ENGINE_LABEL_READY);
+  it("shows Browser TTS · Instant (never a red error) when cloud is unconfigured", () => {
+    const badge = describeLocalTtsBadge(status(), { mobile: true });
+    expect(badge.kind).toBe("ready");
+    expect(badge.kind).not.toBe("fallback");
+    expect(badge.label).toBe(ENGINE_LABEL_BROWSER_INSTANT);
+    expect(badge.label).toBe("Browser TTS · Instant");
+    expect(badge.reason).toBeNull();
   });
 
-  it("shows Loading neural model... with live progress while loading", () => {
+  it("shows Cloud Neural · Active whenever configured && reachable", () => {
+    const active = describeLocalTtsBadge(
+      status({
+        producedAudio: true,
+        cloud: cloud({
+          configured: true,
+          reachable: true,
+          provider: "cloud_kokoro",
+          voices: ["af_heart"],
+        }),
+        cloudProducedAudio: true,
+      }),
+      { mobile: true },
+    );
+    expect(active.kind).toBe("active");
+    expect(active.label).toBe(ENGINE_LABEL_CLOUD_ACTIVE);
+    expect(active.label).toBe("Cloud Neural · Active");
+    expect(active.reason).toBeNull();
+  });
+
+  it("shows Browser TTS · Instant while a configured cloud endpoint sleeps or checks", () => {
+    const sleeping = describeLocalTtsBadge(
+      status({
+        cloud: cloud({
+          configured: true,
+          reachable: false,
+          provider: "cloud_kokoro",
+          reason: "Cloud Neural TTS endpoint is sleeping or unreachable.",
+        }),
+      }),
+      { mobile: true },
+    );
+    expect(sleeping.kind).toBe("ready");
+    expect(sleeping.label).toBe("Browser TTS · Instant");
+    expect(sleeping.detail).toMatch(/sleeping|unreachable/i);
+
+    const checking = describeLocalTtsBadge(
+      status({
+        cloud: cloud({
+          configured: false,
+          reachable: false,
+          checked: false,
+          checking: true,
+        }),
+      }),
+      { mobile: true },
+    );
+    expect(checking.kind).toBe("ready");
+    expect(checking.label).toBe("Browser TTS · Instant");
+    expect(checking.detail).toMatch(/checking/i);
+  });
+
+  it("shows Local Neural · Desktop only for explicit desktop WASM opt-in", () => {
+    const local = describeLocalTtsBadge(
+      status({ state: "ready", progress: 1, producedAudio: true }),
+      { localWasmOptIn: true, mobile: false },
+    );
+    expect(local.kind).toBe("active");
+    expect(local.label).toBe(ENGINE_LABEL_LOCAL_DESKTOP);
+    expect(local.label).toBe("Local Neural · Desktop");
+
+    // A phone can never activate local WASM even if a stale flag was stored.
+    const phone = describeLocalTtsBadge(
+      status({ state: "ready", progress: 1, producedAudio: true }),
+      { localWasmOptIn: true, mobile: true },
+    );
+    expect(phone.label).toBe("Browser TTS · Instant");
+    expect(phone.kind).toBe("ready");
+  });
+
+  it("shows Loading neural model... with live progress while local WASM loads", () => {
     const loading = describeLocalTtsBadge(
       status({ state: "loading", progress: 0.45 }),
+      { localWasmOptIn: true, mobile: false },
     );
     expect(loading.kind).toBe("loading");
     expect(loading.label).toBe("Loading neural model... 45%");
     expect(loading.label.startsWith(ENGINE_LABEL_LOADING)).toBe(true);
-    expect(loading.label).toBe(`${ENGINE_LABEL_LOADING} 45%`);
     expect(loading.loadingText).toBe("Loading neural voice 45%...");
     expect(loading.percent).toBe(45);
 
-    const idle = describeLocalTtsBadge(status({ state: "idle" }));
-    expect(idle.kind).toBe("loading");
-    expect(idle.label).toBe("Loading neural model...");
-    expect(idle.loadingText).toBe("Loading neural voice...");
-  });
-
-  it("shows the Warming up... badge while the post-load warm-up runs", () => {
     const warming = describeLocalTtsBadge(
       status({ state: "warming", progress: 1 }),
+      { localWasmOptIn: true, mobile: false },
     );
     expect(warming.kind).toBe("loading");
-    expect(warming.label).toBe("Warming up...");
     expect(warming.label).toBe(ENGINE_LABEL_WARMING);
+    expect(warming.label).toBe("Warming up...");
     expect(warming.loadingText).toBe(WARMING_TEXT);
-    expect(warming.loadingText).toBe("Warming up neural voice...");
-    expect(warming.reason).toBeNull();
   });
 
-  it("surfaces Fallback: Browser TTS with the exact short error reason", () => {
+  it("keeps Fallback reason visible when an opted-in local WASM engine fails", () => {
     const fallback = describeLocalTtsBadge(
       status({
         state: "error",
-        error: "blocked https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs",
-        fallbackReason: "blocked https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs",
+        error: "worker crashed",
+        fallbackReason: "worker crashed",
       }),
+      { localWasmOptIn: true, mobile: false },
     );
     expect(fallback.kind).toBe("fallback");
     expect(fallback.label).toBe(ENGINE_LABEL_FALLBACK);
-    expect(fallback.label).toBe("Fallback: Browser TTS");
-    expect(fallback.reason).toBe(
-      "blocked https://cdn.jsdelivr.net/npm/onnxruntime-web/dist/ort-wasm-simd-threaded.jsep.mjs",
-    );
+    expect(fallback.label).toBe("Browser TTS · Instant");
+    expect(fallback.reason).toBe("worker crashed");
     expect(fallback.detail).toBe(fallback.reason);
   });
 
-  it("keeps the fallback surface even if a later status looks ready", () => {
-    const fallback = describeLocalTtsBadge(
-      status({
-        state: "ready",
-        producedAudio: true,
-        fallbackReason: "synthesis-timeout: Kokoro synthesis timed out.",
-      }),
-    );
-    expect(fallback.kind).toBe("fallback");
-    expect(fallback.label).toBe("Fallback: Browser TTS");
-    expect(fallback.reason).toContain("synthesis-timeout");
-  });
-
-  it("uses fallback reason for an error status without a recorded reason", () => {
-    const fallback = describeLocalTtsBadge(
-      status({ state: "error", error: "worker crashed" }),
-    );
-    expect(fallback.kind).toBe("fallback");
-    expect(fallback.label).toBe("Fallback: Browser TTS");
-    expect(fallback.reason).toBe("worker crashed");
-  });
-
-  it("shows fallback for explicit Fast Native Voice and device-only voices", () => {
-    const optedIn = describeLocalTtsBadge(status({ state: "ready" }), {
+  it("labels explicit Fast Native Voice and device-only voices as Browser TTS · Instant", () => {
+    const optedIn = describeLocalTtsBadge(status(), {
       preferDeviceEngine: true,
     });
-    expect(optedIn.label).toBe("Fallback: Browser TTS");
-    expect(optedIn.reason).toContain("Fast Native Voice");
+    expect(optedIn.kind).toBe("ready");
+    expect(optedIn.label).toBe("Browser TTS · Instant");
+    expect(optedIn.detail).toMatch(/Fast Native Voice/i);
 
-    const deviceVoice = describeLocalTtsBadge(status({ state: "ready" }), {
+    const deviceVoice = describeLocalTtsBadge(status(), {
       deviceVoice: true,
     });
-    expect(deviceVoice.label).toBe("Fallback: Browser TTS");
-    expect(deviceVoice.reason).toMatch(/device/i);
+    expect(deviceVoice.kind).toBe("ready");
+    expect(deviceVoice.label).toBe("Browser TTS · Instant");
+    expect(deviceVoice.detail).toMatch(/device/i);
+  });
+
+  it("documents the mobile note on the Local WASM toggle", () => {
+    expect(LOCAL_WASM_MOBILE_NOTE).toBe("Desktop only — heavy on mobile");
   });
 });

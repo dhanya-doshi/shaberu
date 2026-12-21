@@ -11,9 +11,14 @@ optionally, zero-shot cloning through a configurable Hugging Face Space.
 
 from __future__ import annotations
 
+import hashlib
 import logging
+import math
 import tempfile
+import threading
+import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -21,6 +26,7 @@ from io import BytesIO
 from pathlib import Path
 from typing import Any
 
+import httpx
 from mutagen import File as MutagenFile
 
 from app.config import get_settings
@@ -766,3 +772,381 @@ class VoiceCloneService:
 def get_voice_clone_service() -> VoiceCloneService:
     """FastAPI dependency returning a voice clone service."""
     return VoiceCloneService()
+
+
+# ---------------------------------------------------------------------------
+# Optional Cloud Neural TTS proxy (TTS_API_URL -> OpenAI-compatible server)
+# ---------------------------------------------------------------------------
+CLOUD_TTS_ENV_VAR = "TTS_API_URL"
+CLOUD_TTS_PROVIDER = "cloud_kokoro"
+CLOUD_TTS_DEFAULT_VOICE = "af_heart"
+CLOUD_TTS_STATUS_TTL_SECONDS = 20.0
+CLOUD_TTS_PROBE_BUDGET_SECONDS = 3.0
+CLOUD_TTS_STATUS_CACHE_CONTROL = "no-store"
+CLOUD_TTS_AUDIO_CACHE_CONTROL = "private, max-age=86400"
+CLOUD_TTS_CACHE_MAX_ENTRIES = 48
+CLOUD_TTS_CACHE_MAX_BYTES = 12 * 1024 * 1024
+CLOUD_TTS_MAX_AUDIO_BYTES = 8 * 1024 * 1024
+
+
+class CloudTtsUnavailable(TTSError):
+    """Raised when the optional cloud TTS endpoint is unset/asleep/failing.
+
+    The router maps this to a clean ``503`` so the frontend immediately uses
+    its zero-wait browser TTS fallback instead of showing a spinner.
+    """
+
+
+@dataclass(frozen=True)
+class CloudTtsEndpoint:
+    """Resolved URLs for an OpenAI-compatible speech server."""
+
+    base_url: str
+    speech_url: str
+    health_url: str
+    models_url: str
+
+
+def resolve_cloud_tts_endpoint(raw: str | None) -> CloudTtsEndpoint | None:
+    """Accept a base URL or a full ``/v1/audio/speech`` URL without doubling."""
+    value = (raw or "").strip().rstrip("/")
+    if not value:
+        return None
+    if value.endswith("/v1/audio/speech"):
+        speech_url = value
+        base_url = value[: -len("/v1/audio/speech")]
+    elif value.endswith("/audio/speech"):
+        speech_url = value
+        base_url = value[: -len("/audio/speech")]
+        base_url = base_url.removesuffix("/v1")
+    elif value.endswith("/v1"):
+        base_url = value[: -len("/v1")]
+        speech_url = f"{value}/audio/speech"
+    else:
+        base_url = value
+        speech_url = f"{value}/v1/audio/speech"
+    return CloudTtsEndpoint(
+        base_url=base_url,
+        speech_url=speech_url,
+        health_url=f"{base_url}/health",
+        models_url=f"{base_url}/v1/models",
+    )
+
+
+def resolve_cloud_tts_voice(voice_id: str) -> str:
+    """Map a Shaberu preset id or raw Kokoro voice id to a Kokoro-82M voice id."""
+    cleaned = (voice_id or "").strip()
+    if not cleaned:
+        raise TTSError("A voice_id is required.")
+    preset = find_preset(cleaned)
+    if preset is not None:
+        if preset.engine != "kokoro":
+            raise TTSError(
+                f"Voice {preset.id!r} is device-only; Cloud Neural TTS only "
+                "narrates Kokoro-82M presets."
+            )
+        return preset.voice
+    if cleaned in KOKORO_MODEL_VOICES:
+        return cleaned
+    raise TTSError(f"Unknown voice_id: {voice_id!r}.")
+
+
+def normalize_cloud_tts_speed(speed: Any) -> float:
+    """Clamp playback speed into Kokoro's 0.5x–2.0x range."""
+    try:
+        value = float(speed)
+    except (TypeError, ValueError):
+        return 1.0
+    if math.isnan(value) or math.isinf(value):
+        return 1.0
+    return max(0.5, min(2.0, value))
+
+
+def _cloud_tts_headers(api_key: str | None, *, json_body: bool = False) -> dict[str, str]:
+    headers: dict[str, str] = {}
+    if json_body:
+        headers["Content-Type"] = "application/json"
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    return headers
+
+
+def _probe_cloud_tts(endpoint: CloudTtsEndpoint, headers: dict[str, str]) -> bool:
+    """Bounded (~3s total) probe; /health first, then /v1/models on 404."""
+    timeout = httpx.Timeout(CLOUD_TTS_PROBE_BUDGET_SECONDS)
+    for url in (endpoint.health_url, endpoint.models_url):
+        try:
+            response = httpx.get(url, headers=headers, timeout=timeout)
+        except Exception:  # noqa: BLE001 - any probe failure means unreachable
+            return False
+        if response.status_code < 400:
+            return True
+        if response.status_code != 404:
+            return False
+    return False
+
+
+_cloud_tts_status_lock = threading.Lock()
+_cloud_tts_status_cache: tuple[float, dict[str, Any]] | None = None
+
+
+def _cloud_tts_voices() -> list[str]:
+    return sorted(KOKORO_MODEL_VOICES)
+
+
+def clear_cloud_tts_status_cache() -> None:
+    """Clear the short in-memory status probe cache (used by tests/config)."""
+    global _cloud_tts_status_cache
+    with _cloud_tts_status_lock:
+        _cloud_tts_status_cache = None
+
+
+def cloud_tts_status(force: bool = False) -> dict[str, Any]:
+    """Honest Cloud Neural TTS readiness report.
+
+    Never probes when ``TTS_API_URL`` is unset. Otherwise the probe is cached
+    briefly (~20s) so repeated UI status checks stay snappy and cannot hang.
+    """
+    settings = get_settings()
+    if not settings.tts_api_url:
+        return {
+            "configured": False,
+            "reachable": False,
+            "provider": "none",
+            "voices": [],
+        }
+
+    global _cloud_tts_status_cache
+    now = time.monotonic()
+    if not force:
+        with _cloud_tts_status_lock:
+            cached = _cloud_tts_status_cache
+            if cached is not None and now < cached[0]:
+                return dict(cached[1])
+
+    endpoint = resolve_cloud_tts_endpoint(settings.tts_api_url)
+    assert endpoint is not None  # TTS_API_URL was non-empty
+    reachable = _probe_cloud_tts(
+        endpoint, _cloud_tts_headers(settings.tts_api_key)
+    )
+    snapshot: dict[str, Any] = {
+        "configured": True,
+        "reachable": reachable,
+        "provider": CLOUD_TTS_PROVIDER,
+        "voices": _cloud_tts_voices() if reachable else [],
+    }
+    with _cloud_tts_status_lock:
+        _cloud_tts_status_cache = (
+            time.monotonic() + CLOUD_TTS_STATUS_TTL_SECONDS,
+            snapshot,
+        )
+    return dict(snapshot)
+
+
+_cloud_tts_cache_lock = threading.Lock()
+_cloud_tts_cache: OrderedDict[
+    tuple[str, float, str], tuple[bytes, str]
+] = OrderedDict()
+_cloud_tts_cache_bytes = 0
+
+
+def clear_cloud_tts_cache() -> None:
+    """Clear the bounded in-memory cloud audio LRU cache."""
+    global _cloud_tts_cache_bytes
+    with _cloud_tts_cache_lock:
+        _cloud_tts_cache.clear()
+        _cloud_tts_cache_bytes = 0
+
+
+def _cloud_tts_cache_get(key: tuple[str, float, str]) -> tuple[bytes, str] | None:
+    with _cloud_tts_cache_lock:
+        value = _cloud_tts_cache.get(key)
+        if value is not None:
+            _cloud_tts_cache.move_to_end(key)
+        return value
+
+
+def _cloud_tts_cache_put(
+    key: tuple[str, float, str], value: tuple[bytes, str]
+) -> None:
+    global _cloud_tts_cache_bytes
+    audio = value[0]
+    if len(audio) > CLOUD_TTS_CACHE_MAX_BYTES:
+        return
+    max_entries = max(1, int(CLOUD_TTS_CACHE_MAX_ENTRIES))
+    max_bytes = int(CLOUD_TTS_CACHE_MAX_BYTES)
+    with _cloud_tts_cache_lock:
+        previous = _cloud_tts_cache.pop(key, None)
+        if previous is not None:
+            _cloud_tts_cache_bytes -= len(previous[0])
+        _cloud_tts_cache[key] = value
+        _cloud_tts_cache_bytes += len(audio)
+        while _cloud_tts_cache and (
+            len(_cloud_tts_cache) > max_entries
+            or _cloud_tts_cache_bytes > max_bytes
+        ):
+            _, evicted = _cloud_tts_cache.popitem(last=False)
+            _cloud_tts_cache_bytes -= len(evicted[0])
+
+
+def _sniff_audio_content_type(data: bytes, response_format: str) -> str:
+    if data.startswith(b"RIFF") and data[8:12] == b"WAVE":
+        return "audio/wav"
+    if data.startswith(b"ID3") or data[:2] in (
+        b"\xff\xfb",
+        b"\xff\xf3",
+        b"\xff\xf2",
+        b"\xff\xfa",
+    ):
+        return "audio/mpeg"
+    if data.startswith(b"OggS"):
+        return "audio/ogg"
+    if data.startswith(b"fLaC"):
+        return "audio/flac"
+    if data.startswith(b"FORM") and data[8:12] == b"AIFF":
+        return "audio/aiff"
+    return "audio/wav" if response_format == "wav" else "audio/mpeg"
+
+
+def _response_header(headers: Any, name: str) -> str:
+    try:
+        value = headers.get(name)
+    except Exception:  # noqa: BLE001 - defensive against odd header objects
+        value = None
+    if value is not None:
+        return str(value)
+    try:
+        for key, item in dict(headers).items():
+            if str(key).lower() == name.lower():
+                return str(item)
+    except Exception:  # noqa: BLE001 - non-mapping headers fall through to empty
+        logger.debug("Could not read header %s from response", name)
+    return ""
+
+
+class _CloudFormatRejected(Exception):
+    """Internal signal that upstream rejected ``response_format``."""
+
+    def __init__(self, status_code: int, detail: str = "") -> None:
+        super().__init__(detail or f"HTTP {status_code}")
+        self.status_code = status_code
+
+
+def _request_cloud_tts_audio(
+    endpoint: CloudTtsEndpoint,
+    *,
+    api_key: str | None,
+    response_format: str,
+    text: str,
+    voice: str,
+    speed: float,
+    timeout: httpx.Timeout,
+) -> tuple[bytes, str]:
+    payload = {
+        "model": "kokoro",
+        "input": text,
+        "voice": voice,
+        "response_format": response_format,
+        "speed": speed,
+    }
+    try:
+        response = httpx.post(
+            endpoint.speech_url,
+            headers=_cloud_tts_headers(api_key, json_body=True),
+            json=payload,
+            timeout=timeout,
+        )
+    except httpx.TimeoutException as exc:
+        raise CloudTtsUnavailable(
+            "Cloud Neural TTS timed out while contacting TTS_API_URL."
+        ) from exc
+    except httpx.HTTPError as exc:
+        raise CloudTtsUnavailable(
+            f"Cloud Neural TTS request failed: {exc}"
+        ) from exc
+
+    status_code = int(response.status_code)
+    if status_code >= 400:
+        if status_code in {400, 404, 406, 415, 422}:
+            raise _CloudFormatRejected(status_code, getattr(response, "text", ""))
+        raise CloudTtsUnavailable(
+            f"Cloud Neural TTS upstream returned HTTP {status_code}."
+        )
+
+    audio = response.content
+    if not audio:
+        raise CloudTtsUnavailable("Cloud Neural TTS upstream returned empty audio.")
+    if len(audio) > CLOUD_TTS_MAX_AUDIO_BYTES:
+        raise CloudTtsUnavailable("Cloud Neural TTS upstream audio is too large.")
+
+    header_type = _response_header(response.headers, "content-type")
+    media_type = header_type.split(";")[0].strip().lower()
+    if not media_type.startswith("audio/"):
+        media_type = _sniff_audio_content_type(audio, response_format)
+    return audio, media_type
+
+
+def synthesize_cloud_tts(
+    text: str,
+    voice_id: str,
+    speed: Any = 1.0,
+) -> tuple[bytes, str]:
+    """Proxy one sentence to ``TTS_API_URL`` and return ``(audio, mime_type)``.
+
+    Validation runs before checking configuration so malformed requests always
+    produce ``422``. Missing/asleep/failing cloud endpoints raise
+    ``CloudTtsUnavailable`` (mapped to a clean prompt ``503``).
+    """
+    spoken = validate_text(text)
+    voice = resolve_cloud_tts_voice(voice_id)
+    normalized_speed = normalize_cloud_tts_speed(speed)
+
+    settings = get_settings()
+    endpoint = resolve_cloud_tts_endpoint(settings.tts_api_url)
+    if endpoint is None:
+        raise CloudTtsUnavailable(
+            "Cloud Neural TTS is not configured on the backend. "
+            f"Set {CLOUD_TTS_ENV_VAR} to an OpenAI-compatible speech server."
+        )
+
+    digest = hashlib.sha256(spoken.encode("utf-8")).hexdigest()
+    cache_key = (voice, normalized_speed, digest)
+    cached = _cloud_tts_cache_get(cache_key)
+    if cached is not None:
+        return cached
+
+    preferred = (settings.tts_api_format or "mp3").strip().lower()
+    if preferred not in {"mp3", "wav"}:
+        preferred = "mp3"
+    formats = [preferred]
+    if preferred == "mp3":
+        formats.append("wav")
+    timeout = httpx.Timeout(
+        settings.tts_api_timeout,
+        connect=settings.tts_api_connect_timeout,
+    )
+
+    result: tuple[bytes, str] | None = None
+    for index, response_format in enumerate(formats):
+        try:
+            result = _request_cloud_tts_audio(
+                endpoint,
+                api_key=settings.tts_api_key,
+                response_format=response_format,
+                text=spoken,
+                voice=voice,
+                speed=normalized_speed,
+                timeout=timeout,
+            )
+            break
+        except _CloudFormatRejected as exc:
+            if index + 1 >= len(formats):
+                raise CloudTtsUnavailable(
+                    f"Cloud Neural TTS upstream rejected {response_format} "
+                    f"format (HTTP {exc.status_code})."
+                ) from exc
+    if result is None:  # pragma: no cover - defensive, loop always sets or raises
+        raise CloudTtsUnavailable("Cloud Neural TTS did not return audio.")
+
+    _cloud_tts_cache_put(cache_key, result)
+    return result

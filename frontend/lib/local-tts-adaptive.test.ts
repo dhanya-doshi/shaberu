@@ -45,14 +45,15 @@ describe("explicit Fast Native Voice opt-in", () => {
     expect(speech.kind).toBe("device");
   });
 
-  it("labels the active engine as a browser-TTS fallback while enabled", () => {
+  it("labels the active engine as instant browser TTS while enabled", () => {
     setPreferDeviceEngine(true);
     const badge = describeLocalTtsBadge(getLocalTtsStatus(), {
       preferDeviceEngine: true,
     });
-    expect(badge.kind).toBe("fallback");
-    expect(badge.label).toBe("Fallback: Browser TTS");
-    expect(badge.reason).toContain("Fast Native Voice");
+    expect(badge.kind).toBe("ready");
+    expect(badge.label).toBe("Browser TTS · Instant");
+    expect(badge.detail).toContain("Fast Native Voice");
+    expect(badge.reason).toBeNull();
   });
 
   it("can be turned back off explicitly", () => {

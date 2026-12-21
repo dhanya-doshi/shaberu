@@ -1601,10 +1601,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
     if (savedAutoScroll !== null) setAutoScroll(savedAutoScroll !== "false");
   }, [refreshOffline]);
 
-  // Warm the singleton Kokoro worker the moment a document opens (not only
-  // after pressing Play). A slow first load is never killed or timed out; the
-  // voice picker shows live download progress while it completes.
   useEffect(() => {
+    // Probe Cloud Neural TTS (bounded, non-blocking) the moment a document
+    // opens. Local WASM is only preloaded after an explicit desktop-only
+    // opt-in — phones never download the model automatically.
     preloadLocalTts();
   }, []);
 

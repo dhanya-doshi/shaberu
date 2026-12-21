@@ -312,6 +312,29 @@ class VoicePresetOut(BaseModel):
     web_speech_locales: list[str] = Field(default_factory=list)
 
 
+class CloudTtsStatus(BaseModel):
+    """Honest report of the optional Cloud Neural TTS proxy.
+
+    ``configured`` is true only when ``TTS_API_URL`` is set; ``reachable`` is
+    true only when the bounded probe to that endpoint succeeded. Phones read
+    this before choosing an engine so an unset/sleeping cloud endpoint falls
+    back to instant browser TTS instead of hanging.
+    """
+
+    configured: bool
+    reachable: bool
+    provider: Literal["cloud_kokoro", "none"]
+    voices: list[str] = Field(default_factory=list)
+
+
+class CloudTtsRequest(BaseModel):
+    """Payload for one cloud-narrated sentence or short passage."""
+
+    text: str = Field(..., min_length=1, max_length=5000)
+    voice_id: str = Field(default="us-ava", max_length=120)
+    speed: float = Field(default=1.0)
+
+
 class VoiceCloneResponse(BaseModel):
     """A registered zero-shot character voice."""
 
