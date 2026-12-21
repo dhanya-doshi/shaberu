@@ -11,9 +11,11 @@ import {
 } from "react";
 
 import {
+  cursorSoftAlpha,
   DEFAULT_APPEARANCE,
   hexToRgba,
   readAppearanceSettings,
+  themeWipeColor,
   writeAppearanceSettings,
   type AppearanceSettings,
 } from "@/lib/appearance";
@@ -50,7 +52,7 @@ function applyDocumentAppearance(settings: AppearanceSettings): void {
   root.style.setProperty("--reader-cursor", settings.cursorColor);
   root.style.setProperty(
     "--reader-cursor-soft",
-    hexToRgba(settings.cursorColor, settings.theme === "warm" ? 0.24 : 0.3),
+    hexToRgba(settings.cursorColor, cursorSoftAlpha(settings.theme)),
   );
 }
 
@@ -79,7 +81,7 @@ export function AppearanceProvider({ children }: { children: ReactNode }) {
         runThemeWipe(
           () => setSettings(next),
           origin,
-          next.theme === "warm" ? "#FDF9F3" : "#141310",
+          themeWipeColor(next.theme),
         );
         return;
       }

@@ -1,4 +1,8 @@
-export type ThemeId = "black-blue" | "warm";
+export type ThemeId =
+  | "black-blue"
+  | "warm"
+  | "editorial-light"
+  | "editorial-dark";
 
 export type ReaderFontId =
   | "source-serif"
@@ -52,12 +56,16 @@ export const READER_FONTS: ReaderFontOption[] = [
   },
 ];
 
-export const THEME_OPTIONS: Array<{
+export interface ThemeOption {
   id: ThemeId;
   label: string;
   description: string;
   swatches: [string, string, string];
-}> = [
+  /** Optional miniature editorial preview swatch metadata. */
+  editorial?: "light" | "dark";
+}
+
+export const THEME_OPTIONS: ThemeOption[] = [
   {
     id: "black-blue",
     label: "Midnight Folio",
@@ -70,7 +78,46 @@ export const THEME_OPTIONS: Array<{
     description: "Ivory paper with crimson ink and burnt-ochre highlights.",
     swatches: ["#FDF9F3", "#F1EDE7", "#760009"],
   },
+  {
+    id: "editorial-light",
+    label: "Editorial Light",
+    description:
+      "Warm cream paper, matte black rules, highlighter yellow and blueprint cobalt.",
+    swatches: ["#F2EFE9", "#FFFFFF", "#FFD000"],
+    editorial: "light",
+  },
+  {
+    id: "editorial-dark",
+    label: "Editorial Dark",
+    description:
+      "Dark drafting canvas, warm off-white ink, hard offset shadows, yellow and emerald.",
+    swatches: ["#111110", "#1B1B19", "#FFD000"],
+    editorial: "dark",
+  },
 ];
+
+/** True for the optional Swiss / neo-brutalist editorial themes. */
+export function isEditorialTheme(theme: ThemeId): boolean {
+  return theme === "editorial-light" || theme === "editorial-dark";
+}
+
+/** Background color painted during the radial theme wipe for each theme. */
+export function themeWipeColor(theme: ThemeId): string {
+  if (theme === "warm") return "#FDF9F3";
+  if (theme === "editorial-light") return "#F2EFE9";
+  if (theme === "editorial-dark") return "#111110";
+  return "#141310";
+}
+
+/** Soft alpha for the active sentence / spoken-word cursor halo. */
+export function cursorSoftAlpha(theme: ThemeId): number {
+  return theme === "warm" || theme === "editorial-light" ? 0.24 : 0.3;
+}
+
+/** CSS class applied to the filtered PDF canvas frame when PDF theming is on. */
+export function pdfThemeClass(theme: ThemeId, applyThemeToPdf: boolean): string {
+  return applyThemeToPdf ? `pdf-theme-${theme}` : "";
+}
 
 export const CURSOR_COLOR_PRESETS = [
   "#9B4500",
@@ -124,7 +171,12 @@ function browserStorage(): AppearanceStorage | null {
 }
 
 export function isThemeId(value: unknown): value is ThemeId {
-  return value === "black-blue" || value === "warm";
+  return (
+    value === "black-blue" ||
+    value === "warm" ||
+    value === "editorial-light" ||
+    value === "editorial-dark"
+  );
 }
 
 export function isReaderFontId(value: unknown): value is ReaderFontId {
@@ -210,7 +262,7 @@ export function readerFontFamily(font: ReaderFontId): string {
 }
 
 export function themeLabel(theme: ThemeId): string {
-  return theme === "warm" ? "Warm Ivory" : "Midnight Folio";
+  return THEME_OPTIONS.find((option) => option.id === theme)?.label ?? "Midnight Folio";
 }
 
 export function hexToRgb(hex: string): { r: number; g: number; b: number } {

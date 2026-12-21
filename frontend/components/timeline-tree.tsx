@@ -153,7 +153,7 @@ export function TimelineTree({
       }`}
       data-timeline-stage={stage}
     >
-      <div className="flex items-center justify-between gap-2">
+      <div className="timeline-header flex items-center justify-between gap-2">
         <h2 className="min-w-0 truncate font-label text-label-lg text-white">
           {stageTitle}
         </h2>

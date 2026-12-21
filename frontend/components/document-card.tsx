@@ -279,6 +279,14 @@ function DocumentCardBase({
         <span className="line-clamp-2">{document.title}</span>
       </Link>
 
+      {/* Tiny mono metadata tag (PDF · 533 PGS). Hidden by default; the
+          Editorial themes reveal it as a crisp uppercase spec line. Purely
+          decorative, so it never affects the other themes or behavior. */}
+      <span className="document-tile-meta" aria-hidden="true">
+        {formatShort(document.source_type)}
+        {document.total_pages ? ` · ${document.total_pages} PGS` : ""}
+      </span>
+
       {renameOpen && (
         <div className="fixed inset-0 z-50 flex items-end justify-center bg-black/70 p-4 backdrop-blur-sm sm:items-center">
           <button

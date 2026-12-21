@@ -133,6 +133,112 @@ Type scale (defined in `tailwind.config.ts`): `display-lg` 40/48 −0.5px,
 
 ---
 
+## 2b. Optional Editorial themes (`editorial-light` / `editorial-dark`)
+
+Two **optional** Swiss / neo-brutalist themes sit alongside the two original
+OpenFolio themes. They are registered in `THEME_OPTIONS`
+(`frontend/lib/appearance.ts`) and are selectable from the Themes tab; the
+default theme remains **Midnight Folio** (`black-blue`), and **Warm Ivory**
+(`warm`) plus Midnight Folio keep their exact OpenFolio styling. Every editorial
+rule in `globals.css` is scoped to `html[data-theme^="editorial"]`, so the two
+original themes never repaint.
+
+### Theme matrix
+
+| Role | Midnight Folio (`black-blue`) | Warm Ivory (`warm`) | Editorial Light (`editorial-light`) | Editorial Dark (`editorial-dark`) |
+| :-- | :-- | :-- | :-- | :-- |
+| canvas / background | `#141310` | `#FDF9F3` | `#F2EFE9` cream | `#111110` drafting |
+| card / surface | `#1C1C18` | `#F7F3ED` | `#FFFFFF` | `#1B1B19` |
+| ink | `#E6E2DC` | `#1C1C18` | `#111111` | `#F2EFE9` |
+| muted ink | — | — | `#4F4E4A` | `#A8A69E` |
+| primary (accent) | `#FFB4AC` rose | `#760009` crimson | `#FFD000` yellow | `#FFD000` yellow |
+| on-accent ink | `#690007` | `#FFFFFF` | `#111111` | `#111110` |
+| secondary | `#FFB68E` | `#9B4500` | `#1D4ED8` cobalt | `#2563EB` cobalt |
+| structural border | `#59413E` | `#E1BFBB` | `#111111` | `#46453F` |
+| hard shadow | soft glow | soft glow | `3px 3px 0 #111111` | `3px 3px 0 #000000` |
+| status green / alert red | — | — | `#0F6B3A` / `#DC2626` | `#15803D` / `#EF4444` |
+
+### Editorial design tokens
+
+Defined per-mode on the `html[data-theme="editorial-*"]` block in
+`globals.css`, in addition to the shared `--shaberu-*-rgb` tokens:
+`--surface-canvas`, `--surface-card`, `--ink-primary`, `--ink-muted`,
+`--border-strong`, `--border-soft`, `--shadow-hard` (aliased as
+`--shadow-color`), `--radius-card` / `--radius-control` (2px, inside the
+0–3px editorial window), `--accent-primary` (+ `--accent-primary-ink`),
+`--accent-secondary` (+ `--accent-secondary-ink`), `--accent-success`,
+`--accent-danger`, `--index-bar-bg` / `--index-bar-fg` (the high-contrast
+index drawer strip), and `--font-display` / `--font-body` / `--font-mono`.
+
+The shared `--shaberu-*-rgb` tokens are remapped so existing Tailwind utilities
+(`bg-black`, `text-white`, `border-line`, `accent`, `ochre`, `tertiary`,
+`surface-low`, `surface-variant`) repaint without per-component branching.
+`--shaberu-selection-bg` is blue-tinted in both editorial modes so `::selection`
+never clashes with the yellow badges; saved-highlight `mark` colors are left
+distinct and legible.
+
+### Editorial typography
+
+Loaded via `next/font/google` in `frontend/app/layout.tsx` with
+`display: "swap"` and exposed as `--font-editorial-display` /
+`--font-editorial-body` / `--font-editorial-mono`:
+
+- **Space Grotesk** — tight bold display sans for headings (`letter-spacing:
+  -0.025em`), section titles, and nav.
+- **Inter** — UI/body copy (the editorial `body` default).
+- **JetBrains Mono** — uppercase eyebrow/spec tags, counters, table headers,
+  stats, and timestamps with `tabular-nums`.
+
+Reader prose keeps the user's chosen reading font (applied inline by the
+reader); editorial only restyles chrome, headings, and structural treatment.
+
+### Editorial surface rules
+
+- **Corners:** 0–3px (`--radius-card` / `--radius-control`) on cards, tabs,
+  popovers, inputs, chips, badges, tables, and the bottom player bar. The voice
+  avatar disc (`.voice-avatar-frame`) stays circular.
+- **Matte, not glass:** `backdrop-filter` is disabled and translucent scrims
+  (`.bg-black/70`…`/95`) resolve to solid matte fills under editorial themes.
+- **Crisp rules:** 1.5–2px borders (`--border-strong`); header/nav carries a
+  crisp 2px bottom rule; the active tab is a solid yellow (dark ink) or cobalt
+  (white ink) fill with a hard offset shadow.
+- **Hard shadows:** zero-blur `box-shadow: 3px 3px 0 var(--shadow-color)` on
+  elevated surfaces (covers, cards, popovers, dialogs, dock).
+- **Mechanical press:** interactive buttons/tabs/cover cards press down on
+  `:active` with `transform: translate(2px, 2px)` and a cleared shadow.
+- **Index strips:** the TOC / Playback Queue / timeline headers use the
+  `--index-bar-bg` / `--index-bar-fg` pair (matte black + white mono title in
+  Light; inverted cream + dark in Dark) with bordered rectangular jump items.
+- **Contrast:** opacity utilities get per-mode alpha floors, and in Editorial
+  Light `.text-accent` resolves to cobalt (yellow text on cream fails contrast);
+  in Editorial Dark `.text-ochre` resolves to a readable light blue. WCAG AA
+  (≥ 4.5:1) is preserved for buttons, badges, and text in both modes.
+- **Motion:** all editorial transitions respect `prefers-reduced-motion`.
+
+### Editorial PDF filters
+
+When **Apply theme to PDF** is on, `pdfThemeClass()` (`frontend/lib/appearance.ts`)
+adds `.pdf-theme-editorial-light` / `.pdf-theme-editorial-dark`. The canvas
+filter tints only the rendered page — the text layer and saved-highlight overlay
+live in separate stacked layers, so highlights are never filtered:
+
+- `editorial-light`: `sepia(0.08) contrast(1.03) brightness(0.99)` on `#F2EFE9`.
+- `editorial-dark`: `invert(0.92) hue-rotate(180deg) brightness(0.94)
+  contrast(1.06)` on `#111110`.
+
+### Theme switching & persistence
+
+Editorial themes reuse the existing radial wipe transition and the global
+`shaberu.appearance` localStorage key — there is **no** per-book theme key.
+`themeWipeColor()` paints the wipe (`#F2EFE9` light, `#111110` dark) and
+`cursorSoftAlpha()` sets the active-sentence halo alpha. Both IDs are whitelisted
+in the `APPEARANCE_BOOTSTRAP` inline script in `frontend/app/layout.tsx` so the
+correct theme paints before hydration. The Themes tab renders a miniature live
+preview swatch (`EditorialThemePreview` in `appearance-settings.tsx`) for each
+editorial option.
+
+---
+
 ## 3. Screen map
 
 ### Library & Import Hub — `frontend/app/page.tsx`

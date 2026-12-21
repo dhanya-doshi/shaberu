@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import { Inter, JetBrains_Mono, Space_Grotesk } from "next/font/google";
 import type { ReactNode } from "react";
 
 import { AppearanceProvider } from "@/components/appearance-provider";
@@ -37,11 +38,34 @@ export const viewport: Viewport = {
   viewportFit: "cover",
 };
 
-const APPEARANCE_BOOTSTRAP = `(function(){try{var raw=window.localStorage.getItem("shaberu.appearance");if(!raw)return;var s=JSON.parse(raw);var root=document.documentElement;if(s&&(s.theme==="warm"||s.theme==="black-blue")){root.dataset.theme=s.theme;}if(s&&typeof s.cursorColor==="string"&&/^#[0-9a-fA-F]{6}$/.test(s.cursorColor)){root.style.setProperty("--reader-cursor",s.cursorColor);}}catch(e){}})();`;
+const APPEARANCE_BOOTSTRAP = `(function(){try{var raw=window.localStorage.getItem("shaberu.appearance");if(!raw)return;var s=JSON.parse(raw);var root=document.documentElement;if(s&&(s.theme==="warm"||s.theme==="black-blue"||s.theme==="editorial-light"||s.theme==="editorial-dark")){root.dataset.theme=s.theme;}if(s&&typeof s.cursorColor==="string"&&/^#[0-9a-fA-F]{6}$/.test(s.cursorColor)){root.style.setProperty("--reader-cursor",s.cursorColor);}}catch(e){}})();`;
+
+// Editorial theme typography: Space Grotesk display headings, Inter UI/body
+// copy, and JetBrains Mono labels/exponents. Loaded through next/font so the
+// files are self-hosted with swap; existing themes keep their own font stack.
+const editorialDisplay = Space_Grotesk({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-editorial-display",
+});
+const editorialBody = Inter({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-editorial-body",
+});
+const editorialMono = JetBrains_Mono({
+  subsets: ["latin"],
+  display: "swap",
+  variable: "--font-editorial-mono",
+});
 
 export default function RootLayout({ children }: { children: ReactNode }) {
   return (
-    <html lang="en" className="bg-black" suppressHydrationWarning>
+    <html
+      lang="en"
+      className={`bg-black ${editorialDisplay.variable} ${editorialBody.variable} ${editorialMono.variable}`}
+      suppressHydrationWarning
+    >
       <head>
         <link rel="preconnect" href="https://fonts.googleapis.com" />
         <link
