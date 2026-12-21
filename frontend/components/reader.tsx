@@ -2619,7 +2619,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   data-page-container={entry.page}
                   className="scroll-mt-36"
                 >
-                  <p className="mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/30">
+                  <p className="page-eyebrow mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/30">
                     Page {entry.page} · Timeline{" "}
                     {formatTimelineClock(timelinePageClocks[index] ?? 0)}
                   </p>

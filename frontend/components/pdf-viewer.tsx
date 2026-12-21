@@ -8,6 +8,7 @@ import "react-pdf/dist/Page/TextLayer.css";
 
 import { useAppearance } from "@/components/appearance-provider";
 import { getRequestHeaders } from "@/lib/identity";
+import { pdfThemeClass as resolvePdfThemeClass } from "@/lib/appearance";
 import {
   highlightColorMeta,
   highlightIntervalFromOffsets,
@@ -285,11 +286,10 @@ export function PdfViewer({
   onTextSelect,
 }: PdfViewerProps) {
   const { settings: appearance } = useAppearance();
-  const pdfThemeClass = appearance.applyThemeToPdf
-    ? appearance.theme === "warm"
-      ? "pdf-theme-warm"
-      : "pdf-theme-black-blue"
-    : "";
+  const pdfThemeClass = resolvePdfThemeClass(
+    appearance.theme,
+    appearance.applyThemeToPdf,
+  );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const highlightRef = useRef<HTMLDivElement | null>(null);
   const [source, setSource] = useState<ArrayBuffer | null>(null);

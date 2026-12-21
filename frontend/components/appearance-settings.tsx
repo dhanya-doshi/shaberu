@@ -24,6 +24,7 @@ import type { AutoSkipOverrides } from "@/lib/types";
 import {
   clampReaderFontSize,
   contrastTextColor,
+  cursorSoftAlpha,
   CURSOR_COLOR_PRESETS,
   hexToRgba,
   MAX_READER_FONT_SIZE,
@@ -31,7 +32,183 @@ import {
   READER_FONTS,
   readerFontFamily,
   THEME_OPTIONS,
+  type ThemeOption,
 } from "@/lib/appearance";
+
+const EDITORIAL_PREVIEW_PALETTE = {
+  light: {
+    canvas: "#F2EFE9",
+    card: "#FFFFFF",
+    ink: "#111111",
+    muted: "#4F4E4A",
+    border: "#111111",
+    shadow: "#111111",
+    yellow: "#FFD000",
+    yellowInk: "#111111",
+    cobalt: "#1D4ED8",
+    cobaltInk: "#FFFFFF",
+  },
+  dark: {
+    canvas: "#111110",
+    card: "#1B1B19",
+    ink: "#F2EFE9",
+    muted: "#A8A69E",
+    border: "#46453F",
+    shadow: "#000000",
+    yellow: "#FFD000",
+    yellowInk: "#111110",
+    cobalt: "#2563EB",
+    cobaltInk: "#FFFFFF",
+  },
+} as const;
+
+/**
+ * Miniature live preview of the editorial themes: cream/drafting canvas, a
+ * hard-framed cover tile, solid yellow/cobalt tags and tight display type.
+ * Inline styles keep the preview independent of the active app theme.
+ */
+function EditorialThemePreview({ tone }: { tone: NonNullable<ThemeOption["editorial"]> }) {
+  const palette = EDITORIAL_PREVIEW_PALETTE[tone];
+  const displayFont =
+    "var(--font-editorial-display, 'Space Grotesk', 'Inter', sans-serif)";
+  const monoFont =
+    "var(--font-editorial-mono, 'JetBrains Mono', ui-monospace, monospace)";
+  return (
+    <span
+      aria-hidden="true"
+      className="editorial-preview block w-full"
+      style={{
+        background: palette.canvas,
+        border: `1.5px solid ${palette.border}`,
+        borderRadius: 2,
+        boxShadow: `2px 2px 0 ${palette.shadow}`,
+        padding: 7,
+        color: palette.ink,
+        fontFamily: displayFont,
+      }}
+    >
+      <span
+        className="flex items-center justify-between gap-1"
+        style={{
+          borderBottom: `1.5px solid ${palette.border}`,
+          paddingBottom: 4,
+          marginBottom: 5,
+        }}
+      >
+        <span
+          style={{
+            fontFamily: monoFont,
+            fontSize: 7,
+            fontWeight: 700,
+            letterSpacing: "0.08em",
+            textTransform: "uppercase",
+            lineHeight: 1.2,
+          }}
+        >
+          Editorial
+        </span>
+        <span
+          style={{
+            background: palette.yellow,
+            color: palette.yellowInk,
+            border: `1px solid ${palette.yellowInk}`,
+            borderRadius: 1,
+            padding: "1px 4px",
+            fontFamily: monoFont,
+            fontSize: 6,
+            fontWeight: 700,
+            letterSpacing: "0.06em",
+            textTransform: "uppercase",
+            lineHeight: 1.2,
+          }}
+        >
+          Index
+        </span>
+      </span>
+      <span className="flex items-stretch gap-1.5">
+        <span
+          className="flex shrink-0 flex-col justify-between"
+          style={{
+            width: 26,
+            height: 36,
+            background: palette.card,
+            border: `1.5px solid ${palette.border}`,
+            boxShadow: `2px 2px 0 ${palette.shadow}`,
+            borderRadius: 2,
+            padding: 3,
+          }}
+        >
+          <span
+            className="block w-full"
+            style={{ height: 2, background: palette.yellow, border: `0.5px solid ${palette.border}` }}
+          />
+          <span style={{ display: "block", height: 2, width: "100%", background: palette.yellow }} />
+          <span style={{ display: "block", height: 2, width: "72%", background: palette.muted }} />
+          <span style={{ display: "block", height: 2, width: "55%", background: palette.muted }} />
+        </span>
+        <span className="flex min-w-0 flex-1 flex-col gap-1">
+          <span
+            style={{
+              fontFamily: displayFont,
+              fontWeight: 700,
+              fontSize: 11,
+              lineHeight: 1.05,
+              letterSpacing: "-0.025em",
+              color: palette.ink,
+            }}
+          >
+            Aa Folio
+          </span>
+          <span className="flex flex-wrap gap-1">
+            <span
+              style={{
+                background: palette.yellow,
+                color: palette.yellowInk,
+                border: `1px solid ${palette.yellowInk}`,
+                borderRadius: 1,
+                padding: "1px 4px",
+                fontFamily: monoFont,
+                fontSize: 6,
+                fontWeight: 700,
+                letterSpacing: "0.06em",
+                lineHeight: 1.2,
+              }}
+            >
+              Primary
+            </span>
+            <span
+              style={{
+                background: palette.cobalt,
+                color: palette.cobaltInk,
+                border: `1px solid ${palette.border}`,
+                borderRadius: 1,
+                padding: "1px 4px",
+                fontFamily: monoFont,
+                fontSize: 6,
+                fontWeight: 700,
+                letterSpacing: "0.06em",
+                lineHeight: 1.2,
+              }}
+            >
+              Cobalt
+            </span>
+          </span>
+          <span
+            style={{
+              fontFamily: monoFont,
+              fontSize: 6,
+              color: palette.muted,
+              letterSpacing: "0.04em",
+              lineHeight: 1.2,
+            }}
+          >
+            PDF · 533 PGS
+          </span>
+        </span>
+      </span>
+    </span>
+  );
+}
 
 export function AppearanceSettingsPanel({
   onReplayGuide,
@@ -67,7 +244,7 @@ export function AppearanceSettingsPanel({
     <div className="space-y-6">
       {/* Global theme */}
       <section aria-label="Theme">
-        <h3 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45">
+        <h3 className="editorial-tag text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45">
           Theme
         </h3>
         <div className="mt-2.5 grid grid-cols-2 gap-2.5">
@@ -78,6 +255,7 @@ export function AppearanceSettingsPanel({
                 key={theme.id}
                 type="button"
                 data-theme-option={theme.id}
+                data-editorial-preview={theme.editorial}
                 aria-pressed={active}
                 onClick={(event) =>
                   updateSettings(
@@ -85,30 +263,49 @@ export function AppearanceSettingsPanel({
                     { x: event.clientX, y: event.clientY },
                   )
                 }
-                className={`rounded-2xl border p-3 text-left transition ${
+                className={`theme-option rounded-2xl border p-3 text-left transition ${
                   active
                     ? "border-accent bg-accent/10 shadow-glow"
                     : "border-line bg-white/[0.02] hover:border-accent/50"
                 }`}
               >
-                <span className="flex items-center gap-1.5">
-                  {theme.swatches.map((color) => (
-                    <span
-                      key={color}
-                      className="h-4 w-4 rounded-full border border-black/20"
-                      style={{ backgroundColor: color }}
-                    />
-                  ))}
-                  {active && (
-                    <CheckIcon className="ml-auto h-4 w-4 text-accent" />
-                  )}
-                </span>
-                <span className="mt-2 block text-xs font-semibold text-white">
-                  {theme.label}
-                </span>
-                <span className="mt-1 block text-[10px] leading-relaxed text-white/50">
-                  {theme.description}
-                </span>
+                {theme.editorial ? (
+                  <>
+                    <EditorialThemePreview tone={theme.editorial} />
+                    <span className="mt-2 flex items-center gap-1.5">
+                      <span className="block text-xs font-semibold text-white">
+                        {theme.label}
+                      </span>
+                      {active && (
+                        <CheckIcon className="ml-auto h-4 w-4 text-accent" />
+                      )}
+                    </span>
+                    <span className="mt-1 block text-[10px] leading-relaxed text-white/50">
+                      {theme.description}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <span className="flex items-center gap-1.5">
+                      {theme.swatches.map((color) => (
+                        <span
+                          key={color}
+                          className="h-4 w-4 rounded-full border border-black/20"
+                          style={{ backgroundColor: color }}
+                        />
+                      ))}
+                      {active && (
+                        <CheckIcon className="ml-auto h-4 w-4 text-accent" />
+                      )}
+                    </span>
+                    <span className="mt-2 block text-xs font-semibold text-white">
+                      {theme.label}
+                    </span>
+                    <span className="mt-1 block text-[10px] leading-relaxed text-white/50">
+                      {theme.description}
+                    </span>
+                  </>
+                )}
               </button>
             );
           })}
@@ -273,7 +470,7 @@ export function AppearanceSettingsPanel({
             style={{
               backgroundColor: hexToRgba(
                 settings.cursorColor,
-                settings.theme === "warm" ? 0.24 : 0.3,
+                cursorSoftAlpha(settings.theme),
               ),
             }}
           >
