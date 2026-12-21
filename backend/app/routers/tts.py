@@ -1,11 +1,12 @@
-"""Voice endpoints: the copyright-clean catalog and zero-shot cloning.
+"""Voice endpoints: the copyright-clean catalog, zero-shot cloning and TTS proxy.
 
-Neural synthesis itself runs client-side in the browser on the Apache-2.0
-Kokoro-82M v1.0 model (with the native Web Speech API for locales Kokoro does
-not ship, as an explicit opt-in, and as a visibly reported last-resort
-fallback), so this router only serves the curated voice catalog and the
-optional cloning Space. See ``docs/THIRD_PARTY_NOTICES.md`` for model
-attribution.
+Neural narration uses the Apache-2.0 Kokoro-82M model. On desktop the model
+can still run client-side in the browser as an explicit opt-in, while the
+optional Cloud Neural proxy (``POST /api/tts`` -> ``TTS_API_URL``) streams
+small audio clips to phones/desktops with no WASM download. The native Web
+Speech API remains the instant fallback for locales Kokoro does not ship,
+explicit opt-in, or when the cloud endpoint is unconfigured/sleeping. See
+``docs/THIRD_PARTY_NOTICES.md`` for model attribution.
 """
 
 from __future__ import annotations
@@ -13,10 +14,21 @@ from __future__ import annotations
 import logging
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
+from fastapi import (
+    APIRouter,
+    Depends,
+    File,
+    Form,
+    HTTPException,
+    Response,
+    UploadFile,
+    status,
+)
 
 from app.schemas import (
     ClonedVoiceOut,
+    CloudTtsRequest,
+    CloudTtsStatus,
     VoiceCloneDeleteResponse,
     VoiceCloneResponse,
     VoiceCloneStatus,
@@ -24,10 +36,15 @@ from app.schemas import (
 )
 from app.services.memory import MemoryError
 from app.services.tts import (
+    CLOUD_TTS_AUDIO_CACHE_CONTROL,
+    CLOUD_TTS_STATUS_CACHE_CONTROL,
+    CloudTtsUnavailable,
     TTSError,
     VoiceCloneService,
     clone_status,
+    cloud_tts_status,
     get_voice_clone_service,
+    synthesize_cloud_tts,
 )
 
 logger = logging.getLogger(__name__)
@@ -156,3 +173,51 @@ def delete_cloned_voice(
         )
         raise HTTPException(status_code=code, detail=str(exc)) from exc
     return VoiceCloneDeleteResponse(deleted=True, id=voice_id)
+
+
+@router.get(
+    "/api/tts/status",
+    response_model=CloudTtsStatus,
+    summary="Report whether Cloud Neural TTS is configured and reachable",
+)
+def get_tts_status(response: Response) -> CloudTtsStatus:
+    """Bounded honest report used by the frontend engine picker.
+
+    Never probes when ``TTS_API_URL`` is unset; otherwise the probe is capped
+    at ~3s and cached briefly so mobile first-play never waits on a sleeping
+    Space before falling back to instant browser TTS.
+    """
+    response.headers["Cache-Control"] = CLOUD_TTS_STATUS_CACHE_CONTROL
+    return CloudTtsStatus(**cloud_tts_status())
+
+
+@router.post(
+    "/api/tts",
+    summary="Proxy one sentence to the configured Cloud Neural TTS endpoint",
+    responses={
+        200: {"content": {"audio/mpeg": {}, "audio/wav": {}}},
+        422: {"description": "Invalid text, voice_id or speed"},
+        503: {"description": "Cloud Neural TTS unconfigured, asleep or unreachable"},
+    },
+)
+def synthesize_tts(payload: CloudTtsRequest) -> Response:
+    """Validate then proxy sentence audio; clean 503 keeps mobile fallback instant."""
+    try:
+        audio, media_type = synthesize_cloud_tts(
+            payload.text, payload.voice_id, payload.speed
+        )
+    except CloudTtsUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except TTSError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    return Response(
+        content=audio,
+        media_type=media_type,
+        headers={"Cache-Control": CLOUD_TTS_AUDIO_CACHE_CONTROL},
+    )
