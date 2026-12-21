@@ -178,6 +178,25 @@ export interface VoiceProfile {
   preview_url: string;
 }
 
+/** Honest backend report of zero-shot cloning readiness (never faked). */
+export interface VoiceCloneStatus {
+  configured: boolean;
+  space: string | null;
+  api_name: string;
+  storage_bucket: string;
+  message: string;
+}
+
+/** A stored clone profile returned by ``GET /api/voices/clone``. */
+export interface ClonedVoice {
+  id: string;
+  name: string;
+  engine: string;
+  voice_id: string;
+  language: string;
+  sample_url: string | null;
+}
+
 export interface WordBoundary {
   text: string;
   /** Word start in milliseconds from the beginning of the audio clip. */
@@ -300,6 +319,17 @@ export interface UsageStatistics {
   monthly: UsageBreakdown;
   yearly: UsageBreakdown;
   books: BookUsageStats[];
+}
+
+/**
+ * `GET /health` payload. ``storage_mode`` is ``"supabase"`` when documents are
+ * persisted, ``"memory"`` when the backend fell back to ephemeral RAM (Supabase
+ * env vars missing/unreachable), or ``"storage_error"`` with a reason.
+ */
+export interface HealthStatus {
+  status: string;
+  storage_mode: string;
+  storage_error: string | null;
 }
 
 export type SupportReportCategory = "bug" | "feature" | "audio";

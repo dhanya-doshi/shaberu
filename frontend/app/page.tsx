@@ -26,6 +26,7 @@ import {
   ApiError,
   deleteDocument,
   errorMessage,
+  getHealth,
   getUsageDashboard,
   listDocuments,
   renameDocument,
@@ -51,6 +52,7 @@ import {
   readDocumentProgress,
   readLibraryCache,
   removeCachedDocument,
+  shouldPreserveCachedLibrary,
   updateCachedDocument,
   upsertCachedDocument,
   writeLibraryCache,
@@ -91,6 +93,10 @@ export default function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // Set when the backend reports it is running on ephemeral RAM (Supabase env
+  // vars missing/unreachable) so the user knows documents won't survive a
+  // container restart. Never faked: driven by GET /health storage_mode.
+  const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
   const [tab, setTab] = useState<TabId>("library");
   const [modeFilter, setModeFilter] = useState<ModeFilter>("all");
@@ -123,11 +129,28 @@ export default function LibraryPage() {
     try {
       // Re-attach upload-time first headings the list endpoint does not carry.
       const data = mergeCachedFirstHeadings(await listDocuments());
+      // A cold-starting free-tier container, a transient Supabase outage, or an
+      // un-hydrated guest identity can all legitimately return `[]` while the
+      // real library still exists. Never let an empty response wipe a populated
+      // cache or blank the screen — keep showing this device's last saved copy
+      // and reconcile on the next non-empty refresh. (Genuine deletes are
+      // handled separately by handleDelete, which prunes the cache first, so a
+      // legitimately empty library still persists as empty.)
+      const cached = readLibraryCache();
+      if (shouldPreserveCachedLibrary(data, cached)) {
+        setNotice(
+          "The server returned no documents just now (it may still be waking up). Showing this device's saved library — your books are safe and will sync automatically.",
+        );
+        void refreshUsage(cached ?? []);
+        return;
+      }
       setDocuments(data);
       writeLibraryCache(data);
       setError(null);
       void refreshUsage(data);
     } catch (cause) {
+      // A failed/timeout refresh must never clear the cached library either;
+      // the error banner surfaces the problem while the cache stays on screen.
       setError(errorMessage(cause));
       void refreshUsage();
     } finally {
@@ -143,6 +166,33 @@ export default function LibraryPage() {
     }
     void refresh();
   }, [refresh]);
+
+  // Warn when the backend is running on ephemeral RAM (Supabase env vars
+  // missing/unreachable) so the user knows documents will not survive a
+  // container restart, instead of the library silently vanishing later. Best
+  // effort: a cold-starting or offline API simply shows no banner.
+  useEffect(() => {
+    let cancelled = false;
+    getHealth()
+      .then((health) => {
+        if (cancelled) return;
+        if (health.storage_mode === "memory") {
+          setStorageWarning(
+            health.storage_error
+              ? `Documents are being kept in temporary server memory (${health.storage_error}) and may disappear when the server restarts. Connect Supabase to persist your library.`
+              : "Documents are being kept in temporary server memory and may disappear when the server restarts. Connect Supabase (SUPABASE_URL + SUPABASE_SERVICE_ROLE_KEY) to persist your library.",
+          );
+        } else {
+          setStorageWarning(null);
+        }
+      })
+      .catch(() => {
+        // Health probe failed (cold start / offline): show no misleading banner.
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
 
   useEffect(() => {
     const onLibraryChanged = () => void refresh();
@@ -370,8 +420,16 @@ export default function LibraryPage() {
         ]}
       />
 
-      {(notice || error) && (
+      {(notice || error || storageWarning) && (
         <div className="mt-4 space-y-2">
+          {storageWarning && (
+            <p
+              role="status"
+              className="rounded-xl border border-ochre/40 bg-ochre/10 px-4 py-3 text-xs text-ochre"
+            >
+              {storageWarning}
+            </p>
+          )}
           {notice && (
             <p className="rounded-xl border border-accent/30 bg-accent/5 px-4 py-3 text-xs text-accent">
               {notice}

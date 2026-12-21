@@ -144,6 +144,27 @@ export function clearLibraryCache(): void {
   }
 }
 
+/**
+ * True when an incoming library list must NOT overwrite the cached one.
+ *
+ * A cold-starting free-tier container, a transient Supabase outage, or an
+ * un-hydrated guest identity can all legitimately return an empty list while
+ * the real library still exists. In that case the library page keeps showing
+ * (and caching) the last known-good documents instead of wiping the shelf to
+ * empty — the "documents disappeared on reload" bug. A genuinely empty library
+ * (no cache, or an empty cache) still persists as empty, and real deletes go
+ * through ``removeCachedDocument`` first so they are never masked by this
+ * guard.
+ */
+export function shouldPreserveCachedLibrary(
+  incoming: DocumentSummary[],
+  cached: DocumentSummary[] | null,
+): boolean {
+  return (
+    incoming.length === 0 && Array.isArray(cached) && cached.length > 0
+  );
+}
+
 /** Patch one cached row after a rename without waiting for a refetch. */
 export function updateCachedDocument(
   id: string,

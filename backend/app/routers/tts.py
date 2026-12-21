@@ -15,11 +15,18 @@ from typing import Annotated
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile, status
 
-from app.schemas import VoiceCloneResponse, VoicePresetOut
+from app.schemas import (
+    ClonedVoiceOut,
+    VoiceCloneDeleteResponse,
+    VoiceCloneResponse,
+    VoiceCloneStatus,
+    VoicePresetOut,
+)
 from app.services.memory import MemoryError
 from app.services.tts import (
     TTSError,
     VoiceCloneService,
+    clone_status,
     get_voice_clone_service,
 )
 
@@ -96,3 +103,56 @@ async def clone_voice(
         ) from exc
 
     return VoiceCloneResponse(**profile)
+
+
+@router.get(
+    "/api/voices/clone/status",
+    response_model=VoiceCloneStatus,
+    summary="Report whether the zero-shot cloning Space is configured",
+)
+def get_clone_status() -> VoiceCloneStatus:
+    """Honest, side-effect-free cloning readiness report.
+
+    Never calls the Space (so it cannot hang a free-tier container); it only
+    reads env configuration. ``configured`` is false until ``HF_VOICE_SPACE``
+    is set, and ``message`` names the exact env vars so the UI can disable the
+    Create button and explain why instead of faking success.
+    """
+    return VoiceCloneStatus(**clone_status())
+
+
+@router.get(
+    "/api/voices/clone",
+    response_model=list[ClonedVoiceOut],
+    summary="List stored cloned voices",
+)
+def list_cloned_voices(service: CloneServiceDep) -> list[ClonedVoiceOut]:
+    try:
+        rows = service.list_cloned_voices()
+    except TTSError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    return [ClonedVoiceOut(**row) for row in rows]
+
+
+@router.delete(
+    "/api/voices/clone/{voice_id}",
+    response_model=VoiceCloneDeleteResponse,
+    summary="Delete a cloned voice",
+)
+def delete_cloned_voice(
+    voice_id: str, service: CloneServiceDep
+) -> VoiceCloneDeleteResponse:
+    try:
+        service.delete_cloned_voice(voice_id)
+    except TTSError as exc:
+        # A missing id is a 404; any other storage problem is a 503.
+        code = (
+            status.HTTP_404_NOT_FOUND
+            if "does not exist" in str(exc)
+            else status.HTTP_503_SERVICE_UNAVAILABLE
+        )
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    return VoiceCloneDeleteResponse(deleted=True, id=voice_id)

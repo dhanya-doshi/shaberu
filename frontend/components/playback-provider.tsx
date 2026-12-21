@@ -20,6 +20,7 @@ import {
   synthesizeForPlayback,
   deviceSpeechForPlayback,
   reportPlaybackFallback,
+  primeSpeechSynthesis,
   type LocalDeviceSpeech,
   cancelPendingSynthesis,
 } from "@/lib/local-tts";
@@ -1363,9 +1364,12 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const playTrack = useCallback(
     async (track: PlaybackTrack, options?: { autoplay?: boolean }) => {
-      // Synchronous head of the click handler: unlock audio before the async
-      // synthesis pipeline starts.
+      // Synchronous head of the click handler: unlock audio AND prime the
+      // Web Speech engine before the async synthesis pipeline starts, so the
+      // browser-TTS fallback can produce audio on the first attempt (mobile
+      // browsers mute speechSynthesis until a real user gesture touches it).
       unlockAudioOnGesture();
+      primeSpeechSynthesis();
       const items = buildPlaybackQueue(
         track.pages,
         track.startPage,

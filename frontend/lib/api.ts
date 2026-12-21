@@ -26,8 +26,11 @@ import type {
   UsageSession,
   UsageSessionInput,
   UsageStatistics,
+  VoiceCloneStatus,
   VoicePreset,
   VoiceProfile,
+  ClonedVoice,
+  HealthStatus,
 } from "./types";
 import {
   createLocalAnnotationId,
@@ -459,6 +462,19 @@ export async function warmUpApi(): Promise<void> {
       0,
     )
   );
+}
+
+/**
+ * Lightweight health probe. Callers use ``storage_mode`` to warn the reader
+ * when the backend is running on ephemeral RAM (Supabase env vars missing) so
+ * documents will not survive a container restart. Best-effort: a cold-starting
+ * container may reject this, and callers should ignore the failure.
+ */
+export function getHealth(): Promise<HealthStatus> {
+  return request<HealthStatus>("/health", {
+    method: "GET",
+    cache: "no-store",
+  });
 }
 
 /**
@@ -980,6 +996,22 @@ export async function cloneVoice(
   return request<VoiceProfile>("/api/voices/clone", {
     method: "POST",
     body: form,
+  });
+}
+
+/** Honest cloning-readiness report; never calls the Space, never fakes success. */
+export function getCloneStatus(): Promise<VoiceCloneStatus> {
+  return request<VoiceCloneStatus>("/api/voices/clone/status");
+}
+
+/** Stored clone profiles the user can audition or delete. */
+export function listClonedVoices(): Promise<ClonedVoice[]> {
+  return request<ClonedVoice[]>("/api/voices/clone");
+}
+
+export async function deleteClonedVoice(id: string): Promise<void> {
+  await request<void>(`/api/voices/clone/${encodeURIComponent(id)}`, {
+    method: "DELETE",
   });
 }
 

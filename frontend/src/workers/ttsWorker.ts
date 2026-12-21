@@ -36,6 +36,7 @@ import {
   isValidKokoroVoice,
 } from "../../lib/voices";
 import { phonemizeKokoro } from "../../lib/kokoro-g2p";
+import { splitIntoSpeechClauses } from "../../lib/speech-chunks";
 import { stripMarkdownForSpeech } from "../../lib/formatting";
 import {
   detectKokoroDevice,
@@ -96,10 +97,39 @@ const cancelledRequests = new Set<number>();
 
 const ONNX_WASM_PATHS = "/onnx/";
 
+// A tiny, discarded synthesis run right after the model loads. It forces the
+// WASM/GPU kernels to compile and the tokenizer + default style vector to
+// initialise, so the first *real* sentence is fast instead of tripping the
+// cold-start synthesis timeout. Two words keeps it trivially cheap, and the
+// audio is thrown away (never played) — it is purely a warm-up.
+const WARMUP_TEXT = "Testing audio.";
+const WARMUP_VOICE = "af_heart";
+const WARMUP_TIMEOUT_MS = 20_000;
+
 let tts: KokoroTTS | null = null;
 let initPromise: Promise<void> | null = null;
 let activeDevice: KokoroDevice | null = null;
+let warmUpComplete = false;
 const progressTracker = createKokoroProgressTracker();
+
+/** Resolve with ``promise`` or reject once ``ms`` elapse (whichever first). */
+function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
+  return new Promise<T>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      reject(new Error(`timed out after ${ms}ms`));
+    }, ms);
+    promise.then(
+      (value) => {
+        clearTimeout(timer);
+        resolve(value);
+      },
+      (error: unknown) => {
+        clearTimeout(timer);
+        reject(error);
+      },
+    );
+  });
+}
 
 interface OnnxRuntimeEnvironment {
   wasmPaths?: string;
@@ -124,6 +154,7 @@ function configureWasmThreads(): void {
       hardwareConcurrency?: number;
       deviceMemory?: number;
       userAgent?: string;
+      crossOriginIsolated?: boolean;
     };
     const cores = Number.isFinite(nav.hardwareConcurrency)
       ? Number(nav.hardwareConcurrency)
@@ -137,9 +168,18 @@ function configureWasmThreads(): void {
       (memory !== undefined && memory <= 8) ||
       mobile ||
       cores <= 4;
-    const threads = lowMemory
+    const desired = lowMemory
       ? 1
       : Math.min(Math.max(cores - 1, 1), 4);
+    // Multi-threaded WASM needs SharedArrayBuffer, which only exists when the
+    // page is cross-origin isolated (COOP: same-origin + COEP: credentialless).
+    // If the isolation headers never arrived — a proxy stripped them, or an
+    // older deployment is serving the app — asking for >1 thread makes
+    // onnxruntime-web throw or hang while creating the session, which surfaces
+    // as synthesis that never completes. Single-threaded works everywhere, so
+    // that is the safe floor whenever isolation is not confirmed.
+    const isolated = nav.crossOriginIsolated === true;
+    const threads = isolated ? desired : 1;
     const runtime = env as unknown as OnnxRuntimeEnvironment;
     const wasm = runtime.backends?.onnx?.wasm;
     if (wasm) wasm.numThreads = threads;
@@ -262,31 +302,71 @@ class VoiceSelectionError extends Error {
   }
 }
 
-interface RawAudioLike {
-  /** transformers.js `RawAudio` exposes the PCM samples as `.audio`. */
+interface ClauseAudio {
   audio: Float32Array;
-  sampling_rate: number;
+  sampleRate: number;
 }
 
-function toPrepared(audio: RawAudioLike): PreparedAudio {
+/**
+ * Phonemize ONE clause with uccharan (covers every Kokoro-82M v1.0 language)
+ * and feed the phonemes straight into the Kokoro tokenizer + model.
+ *
+ * We deliberately do **not** call ``tts.generate(clause, { voice })`` here:
+ * kokoro-js's own ``generate``/``stream`` phonemize with a bundled espeak-ng
+ * that only covers English (``en``/``en-us``), so Japanese, Mandarin, Hindi,
+ * French, Spanish, Italian and Portuguese would come out as mispronounced
+ * English. ``generate_from_ids`` is exactly what ``generate`` calls *after*
+ * phonemizing, so this is the multilingual-correct equivalent of "generate per
+ * chunk". ``stream()`` is never used: its async sentence splitter can deadlock
+ * on a single long input — the very hang these timeouts exist to recover from.
+ */
+async function synthesizeClause(
+  clause: string,
+  kokoroVoice: string,
+  speed: number,
+): Promise<ClauseAudio> {
+  if (!tts) throw new Error("The Kokoro engine is still initializing.");
+  const phones = (await phonemizeKokoro(clause, kokoroVoice)).trim();
+  if (!phones) {
+    throw new Error(
+      `No phonemes were produced for Kokoro voice "${kokoroVoice}".`,
+    );
+  }
+  const encoded = tts.tokenizer(phones, { truncation: true });
+  const inputIds = encoded?.input_ids;
+  const dims = inputIds?.dims;
+  if (!inputIds || !Array.isArray(dims) || dims.length === 0) {
+    throw new Error("The Kokoro tokenizer returned no input ids.");
+  }
+  if (dims[dims.length - 1] < 3) {
+    throw new Error("The Kokoro tokenizer input is too short.");
+  }
+  const audio = await tts.generate_from_ids(inputIds, {
+    voice: kokoroVoice as GenerateOptions["voice"],
+    speed,
+  });
   const samples = audio.audio;
   const sampleRate = audio.sampling_rate;
   if (!samples || samples.length === 0) {
     throw new Error("Kokoro-82M returned empty audio.");
   }
   if (!Number.isFinite(sampleRate) || sampleRate <= 0) {
-    throw new Error(`Kokoro-82M returned an invalid sample rate: ${sampleRate}.`);
+    throw new Error(
+      `Kokoro-82M returned an invalid sample rate: ${sampleRate}.`,
+    );
   }
-  return {
-    audio: samples,
-    sampleRate,
-    durationMs: Math.round((samples.length / sampleRate) * 1000),
-  };
+  return { audio: samples, sampleRate };
 }
 
 /**
- * Phonemize text with uccharan (covers every Kokoro-82M v1.0 language) and
- * feed the phonemes straight into the Kokoro tokenizer + model.
+ * Synthesize one utterance as ~15–22 word clauses and concatenate the PCM.
+ *
+ * Splitting long sentences keeps every ``generate_from_ids`` call small and
+ * fast: a single huge tensor is the usual cause of a synthesis hang/timeout,
+ * and the Kokoro tokenizer truncates past ~510 tokens (silently dropping the
+ * tail). Each clause is phonemized + synthesized independently, then the audio
+ * is joined into one clip. Word boundaries are distributed proportionally over
+ * the combined duration by the caller, so highlighting stays in sync.
  */
 async function synthesize(
   text: string,
@@ -312,24 +392,55 @@ async function synthesize(
     ? Math.min(Math.max(speed, 0.5), 2)
     : 1;
 
-  const phones = (await phonemizeKokoro(text, kokoroVoice)).trim();
-  if (!phones) {
-    throw new Error(`No phonemes were produced for Kokoro voice "${kokoroVoice}".`);
+  const clauses = splitIntoSpeechClauses(text);
+  if (clauses.length === 0) {
+    throw new Error(
+      `No phonemes were produced for Kokoro voice "${kokoroVoice}".`,
+    );
   }
-  const encoded = tts.tokenizer(phones, { truncation: true });
-  const inputIds = encoded?.input_ids;
-  const dims = inputIds?.dims;
-  if (!inputIds || !Array.isArray(dims) || dims.length === 0) {
-    throw new Error("The Kokoro tokenizer returned no input ids.");
+
+  const chunks: Float32Array[] = [];
+  let sampleRate = 24000;
+  for (const clause of clauses) {
+    const result = await synthesizeClause(clause, kokoroVoice, effectiveSpeed);
+    sampleRate = result.sampleRate;
+    chunks.push(result.audio);
   }
-  if (dims[dims.length - 1] < 3) {
-    throw new Error("The Kokoro tokenizer input is too short.");
+  if (chunks.length === 0) {
+    throw new Error(
+      `No phonemes were produced for Kokoro voice "${kokoroVoice}".`,
+    );
   }
-  const audio = await tts.generate_from_ids(inputIds, {
-    voice: kokoroVoice as GenerateOptions["voice"],
-    speed: effectiveSpeed,
-  });
-  return toPrepared(audio);
+  const total = chunks.reduce((sum, chunk) => sum + chunk.length, 0);
+  const merged = new Float32Array(total);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  return {
+    audio: merged,
+    sampleRate,
+    durationMs: Math.round((merged.length / sampleRate) * 1000),
+  };
+}
+
+/**
+ * Tiny discarded synthesis that compiles the WASM/GPU kernels and caches the
+ * default style vector so the first real sentence is fast. Best-effort and
+ * time-boxed: a failure or hang here never blocks readiness.
+ */
+async function runWarmUp(): Promise<boolean> {
+  try {
+    await withTimeout(
+      synthesizeClause(WARMUP_TEXT, WARMUP_VOICE, 1),
+      WARMUP_TIMEOUT_MS,
+    );
+    return true;
+  } catch (cause) {
+    console.warn("[shaberu] Kokoro-82M warm-up skipped:", cause);
+    return false;
+  }
 }
 
 async function handleInit(message: InitMessage): Promise<void> {
@@ -339,6 +450,7 @@ async function handleInit(message: InitMessage): Promise<void> {
       state: "ready",
       device: activeDevice,
       progress: 1,
+      warm: warmUpComplete,
     });
     return;
   }
@@ -357,11 +469,22 @@ async function handleInit(message: InitMessage): Promise<void> {
     });
   }
   await initPromise;
+  // Weights are resident. Run the tiny warm-up, then report ready. Readiness is
+  // always reported (the warm-up is time-boxed), so a slow/hung warm-up can
+  // never reintroduce the stuck-buffering bug it exists to prevent.
+  scope.postMessage({
+    type: "status",
+    state: "warming",
+    device: activeDevice,
+    progress: 1,
+  });
+  warmUpComplete = await runWarmUp();
   scope.postMessage({
     type: "status",
     state: "ready",
     device: activeDevice,
     progress: 1,
+    warm: warmUpComplete,
   });
 }
 

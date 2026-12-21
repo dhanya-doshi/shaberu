@@ -2,6 +2,7 @@
 
 import { useEffect, useRef, useState } from "react";
 
+import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
 import { SparklesIcon, VolumeIcon, XIcon } from "@/components/icons";
 import { usePlayer } from "@/components/player-provider";
 import { errorMessage, getChats, sendChat } from "@/lib/api";
@@ -155,18 +156,20 @@ export function CompanionChatPanel({
       </div>
 
       <div className="safe-bottom border-t border-line px-4 py-3">
-        <div className="hide-scrollbar mb-2.5 flex gap-2 overflow-x-auto">
-          {QUICK_CHIPS.map((chip) => (
-            <button
-              key={chip}
-              type="button"
-              className="chip shrink-0"
-              disabled={sending}
-              onClick={() => void send(chip)}
-            >
-              {chip}
-            </button>
-          ))}
+        <div className="mb-2.5">
+          <HorizontalScrollStrip ariaLabel="Quick prompts" className="gap-2">
+            {QUICK_CHIPS.map((chip) => (
+              <button
+                key={chip}
+                type="button"
+                className="chip shrink-0"
+                disabled={sending}
+                onClick={() => void send(chip)}
+              >
+                {chip}
+              </button>
+            ))}
+          </HorizontalScrollStrip>
         </div>
         <form
           className="flex items-center gap-2"

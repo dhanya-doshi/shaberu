@@ -12,6 +12,8 @@ import {
 import { createPortal } from "react-dom";
 
 import { CheckIcon, SparklesIcon, XIcon } from "@/components/icons";
+import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
+import { Toggle } from "@/components/toggle";
 import { VoiceAvatar } from "@/components/voice-avatar";
 import {
   describeLocalTtsBadge,
@@ -30,7 +32,10 @@ import {
 import type { VoicePreset } from "@/lib/types";
 
 const MOBILE_BREAKPOINT = 640;
-const POPOVER_WIDTH = 328;
+// Desktop popover width. The panel itself uses `w-[min(92vw,440px)]`; this
+// constant only feeds the viewport-clamp math (92vw never exceeds 440px at or
+// above the 640px mobile breakpoint, so 440 is the effective desktop width).
+const POPOVER_WIDTH = 440;
 const VIEWPORT_MARGIN = 8;
 const FOCUS_RING =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
@@ -287,33 +292,14 @@ function VoicePickerPopover({
       )}
 
       <div className="flex flex-col gap-2 px-3.5 py-2.5">
-        <div className="flex items-center justify-between gap-3 rounded-xl border border-line bg-surface-low px-3 py-2">
-          <span className="min-w-0">
-            <span className="block text-[11px] font-semibold text-white/85">
-              Fast Native Voice
-            </span>
-            <span className="block truncate text-[10px] text-white/45">
-              Explicit browser TTS opt-in — off by default
-            </span>
-          </span>
-          <button
-            type="button"
-            role="switch"
-            aria-checked={preferDeviceEngine}
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <Toggle
+            checked={preferDeviceEngine}
+            onChange={() => onToggleDeviceEngine()}
             aria-label="Fast Native Voice"
-            onClick={onToggleDeviceEngine}
-            className={`relative h-5 w-9 shrink-0 rounded-full border transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
-              preferDeviceEngine
-                ? "border-accent bg-accent"
-                : "border-line bg-white/10"
-            }`}
-          >
-            <span
-              className={`absolute top-0.5 h-3.5 w-3.5 rounded-full bg-white transition-transform duration-state-change motion-reduce:transition-none ${
-                preferDeviceEngine ? "translate-x-[1.05rem]" : "translate-x-0.5"
-              }`}
-            />
-          </button>
+            label="Fast Native Voice"
+            hint="Explicit browser TTS opt-in — off by default"
+          />
         </div>
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
@@ -335,10 +321,9 @@ function VoicePickerPopover({
             );
           })}
         </div>
-        <div
-          className="hide-scrollbar flex gap-1.5 overflow-x-auto pb-0.5"
-          role="group"
-          aria-label="Filter by language or accent"
+        <HorizontalScrollStrip
+          ariaLabel="Filter by language or accent"
+          className="pb-0.5"
         >
           {["all", ...categories].map((value) => {
             const active = category === value;
@@ -358,16 +343,22 @@ function VoicePickerPopover({
               </button>
             );
           })}
-        </div>
+        </HorizontalScrollStrip>
       </div>
 
-      <div className="hide-scrollbar grid min-h-0 flex-1 grid-cols-2 gap-1.5 overflow-y-auto px-3.5 pb-3.5 sm:grid-cols-3">
+      <div className="hide-scrollbar grid min-h-0 flex-1 grid-cols-1 content-start gap-1.5 overflow-y-auto px-3.5 pb-3.5 sm:grid-cols-2">
         {filtered.map((voice) => {
           const active = voice.id === selectedId;
+          // Device-only voices (Cantonese zh-HK, Indian English en-IN, and any
+          // locale without in-browser Kokoro G2P) are narrated by the browser's
+          // Web Speech engine — say so honestly on the card. Japanese/Mandarin/
+          // Hindi do have local Kokoro G2P, so they stay Kokoro-badged.
+          const deviceOnly =
+            voice.engine === "web-speech" || voice.kokoro_support === "device";
           return (
             <div
               key={voice.id}
-              className={`relative flex items-center gap-1.5 rounded-xl border p-1.5 transition-colors duration-state-change motion-reduce:transition-none ${
+              className={`relative flex items-center gap-2 rounded-xl border p-2 transition-colors duration-state-change motion-reduce:transition-none ${
                 active
                   ? "border-accent bg-accent/10 ring-1 ring-accent"
                   : "border-line bg-surface-low hover:border-accent/50"
@@ -377,20 +368,27 @@ function VoicePickerPopover({
                 type="button"
                 onClick={() => onSelect(voice.id)}
                 aria-pressed={active}
-                className={`flex min-w-0 flex-1 items-center gap-1.5 rounded-lg text-left ${FOCUS_RING}`}
+                className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left ${FOCUS_RING}`}
               >
                 <VoiceAvatar voice={voice} />
-                <span className="min-w-0">
-                  <span className="block truncate font-title text-[12px] font-semibold text-white">
-                    {voice.name}
+                <span className="min-w-0 flex-1">
+                  <span className="flex flex-wrap items-center gap-1.5">
+                    <span className="font-title text-[12px] font-semibold text-white">
+                      {voice.name}
+                    </span>
+                    {deviceOnly && (
+                      <span className="shrink-0 rounded-full border border-ochre/40 bg-ochre/10 px-1.5 py-px font-mono text-[8px] uppercase tracking-wide text-ochre">
+                        Browser TTS
+                      </span>
+                    )}
                   </span>
-                  <span className="block truncate font-label text-[9px] text-white/45">
+                  <span className="mt-0.5 block font-label text-[9px] leading-snug text-white/45">
                     {isFemaleVoice(voice) ? "Female" : "Male"} ·{" "}
                     {voice.category || voice.language}
                   </span>
                 </span>
                 {active && (
-                  <CheckIcon className="ml-auto h-3.5 w-3.5 shrink-0 text-accent" />
+                  <CheckIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
                 )}
               </button>
               <button
@@ -445,9 +443,8 @@ function VoicePickerPopover({
       ref={panelRef}
       role="dialog"
       aria-label="Choose a voice"
-      className="fixed z-[80] hidden max-h-[26rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
+      className="fixed z-[80] hidden w-[min(92vw,440px)] max-h-[26rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
       style={{
-        width: POPOVER_WIDTH,
         left: placement?.left ?? VIEWPORT_MARGIN,
         bottom: placement?.bottom ?? 96,
       }}

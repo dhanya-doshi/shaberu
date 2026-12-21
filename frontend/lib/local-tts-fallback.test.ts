@@ -216,7 +216,7 @@ describe("local-tts playback fallbacks", () => {
     expect(loadingStatus.progress).toBeCloseTo(0.45);
     const loadingBadge = describeLocalTtsBadge(loadingStatus);
     expect(loadingBadge.kind).toBe("loading");
-    expect(loadingBadge.label).toBe("Loading Neural Model… 45%");
+    expect(loadingBadge.label).toBe("Loading neural model... 45%");
     expect(loadingBadge.loadingText).toBe("Loading neural voice 45%...");
     expect(loadingBadge.percent).toBe(45);
 
@@ -240,5 +240,92 @@ describe("local-tts playback fallbacks", () => {
     const activeBadge = describeLocalTtsBadge(getLocalTtsStatus());
     expect(activeBadge.kind).toBe("active");
     expect(activeBadge.label).toBe("Kokoro Neural · Active");
+  });
+
+  it("holds the cold budget to ~30s and clears buffering on timeout", async () => {
+    vi.useFakeTimers();
+    responder = (message, worker) => {
+      if (message.type === "init") {
+        worker.emit({ ...READY, device: "wasm", progress: 1 });
+      }
+      // synthesize: deliberately never responds (a hung worker).
+    };
+    const {
+      ensureLocalTts,
+      synthesizeForPlayback,
+      isLocalTtsBuffering,
+      getLocalTtsStatus,
+    } = await import("./local-tts");
+
+    await ensureLocalTts();
+    const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
+    // A hung request is "buffering" until it settles.
+    expect(isLocalTtsBuffering()).toBe(true);
+
+    // Just short of the cold budget: still pending, still buffering.
+    await vi.advanceTimersByTimeAsync(29_000);
+    expect(isLocalTtsBuffering()).toBe(true);
+
+    // At ~30s the request times out: buffering clears and the device engine
+    // narrates instead of leaving the reader stuck.
+    await vi.advanceTimersByTimeAsync(1_000);
+    const speech = await playback;
+    expect(speech.kind).toBe("device");
+    expect(isLocalTtsBuffering()).toBe(false);
+    expect(getLocalTtsStatus().fallbackReason).toContain("timed out");
+  });
+
+  it("tightens the budget to ~18s once the engine is warm", async () => {
+    vi.useFakeTimers();
+    responder = (message, worker) => {
+      if (message.type === "init") {
+        // A successful warm-up marks the engine warm.
+        worker.emit({ ...READY, device: "wasm", progress: 1, warm: true });
+      }
+      // synthesize: deliberately never responds.
+    };
+    const {
+      ensureLocalTts,
+      synthesizeForPlayback,
+      isLocalTtsBuffering,
+    } = await import("./local-tts");
+
+    await ensureLocalTts();
+    const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
+
+    // The warm budget (18s) is shorter than cold (30s): at 18s the hung
+    // request has already timed out and buffering is cleared.
+    await vi.advanceTimersByTimeAsync(18_000);
+    expect(isLocalTtsBuffering()).toBe(false);
+    const speech = await playback;
+    expect(speech.kind).toBe("device");
+  });
+
+  it("does not flag a fallback for a cancelled (skipped) request", async () => {
+    responder = (message, worker) => {
+      if (message.type === "init") {
+        worker.emit({ ...READY, device: "wasm", progress: 1 });
+      }
+      // synthesize: hang so the request is still pending when it is cancelled.
+    };
+    const {
+      ensureLocalTts,
+      synthesizeForPlayback,
+      cancelPendingSynthesis,
+      getLocalTtsStatus,
+      isLocalTtsBuffering,
+    } = await import("./local-tts");
+
+    await ensureLocalTts();
+    const playback = synthesizeForPlayback("Hello there.", "us-ava", 1);
+    expect(isLocalTtsBuffering()).toBe(true);
+    // Cancelling (skip/seek/new track) is not an engine failure: the request
+    // resolves to the device engine and records no fallback, and buffering
+    // clears so a stale sentence can never play.
+    cancelPendingSynthesis();
+    const speech = await playback;
+    expect(speech.kind).toBe("device");
+    expect(isLocalTtsBuffering()).toBe(false);
+    expect(getLocalTtsStatus().fallbackReason).toBeNull();
   });
 });

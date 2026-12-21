@@ -17,6 +17,11 @@ export function getSupabaseClient(): SupabaseClient | null {
   if (!client) {
     client = createClient(supabaseUrl, supabaseAnonKey, {
       auth: {
+        // PKCE (the Supabase default, set explicitly) pairs with the
+        // full-page-redirect OAuth flow used by signInWithGoogle. Under
+        // COOP: same-origin a popup would be blocked, so the redirect flow +
+        // PKCE code exchange is the only reliable path.
+        flowType: "pkce",
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,

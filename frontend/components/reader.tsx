@@ -2400,7 +2400,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   return (
     <div
-      className={`reader min-h-screen bg-black pb-48 ${
+      className={`reader min-h-screen bg-black pb-28 sm:pb-24 ${
         timelineOpen ? "lg:pl-[300px]" : ""
       } ${studyOpen ? "lg:pr-[340px]" : ""}`}
     >
@@ -2738,106 +2738,122 @@ export function Reader({ book }: { book: DocumentDetail }) {
       {/* Immersive single-row audio dock: 36px voice avatar, transport, inline
           timeline scrubber + page position, speed and More. Offline download
           and the sleep timer live in the More drawer. */}
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 safe-bottom">
+      {/* Bottom audio dock. Mobile (<640px) is a two-tier full-width dock: the
+          timeline scrubber spans the top edge-to-edge, with the transport row
+          (avatar · prev/play/next · speed · more) evenly spaced beneath it on
+          44px touch targets. Desktop collapses to a single row — avatar |
+          transport | flex-1 scrubber + page | speed | more — via display:
+          contents on the controls wrapper, so the same nodes interleave
+          around the scrubber without duplication. */}
+      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
         <div
-          className={`mx-auto flex h-16 max-w-3xl items-center gap-1 px-2.5 sm:gap-1.5 sm:px-4 ${
+          className={`w-full px-3 sm:px-6 ${
             timelineOpen ? "lg:pl-[300px]" : ""
           } ${studyOpen ? "lg:pr-[340px]" : ""}`}
         >
-          <VoicePicker
-            selectedId={player.voiceId}
-            onSelect={player.setVoiceId}
-            className="shrink-0"
-          />
-
-          <span className="mx-0.5 hidden h-6 w-px shrink-0 bg-line sm:block" aria-hidden="true" />
-
-          <div className="flex shrink-0 items-center gap-0.5">
-            <button
-              type="button"
-              className="icon-button h-9 w-9"
-              aria-label="Previous sentence"
-              disabled={!player.hasQueue}
-              onClick={() => player.previousSentence()}
-            >
-              <PreviousSentenceIcon className="h-4 w-4" />
-            </button>
-            <button
-              type="button"
-              onClick={() => void handlePlay()}
-              disabled={player.loading}
-              aria-label={player.playing ? "Pause" : "Play"}
-              className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50"
-            >
-              {player.loading ? (
-                <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
-              ) : player.playing ? (
-                <PauseIcon className="h-5 w-5" />
-              ) : (
-                <PlayIcon className="ml-0.5 h-5 w-5" />
-              )}
-            </button>
-            <button
-              type="button"
-              className="icon-button h-9 w-9"
-              aria-label="Next sentence"
-              disabled={!player.hasQueue}
-              onClick={() => player.nextSentence()}
-            >
-              <NextSentenceIcon className="h-4 w-4" />
-            </button>
-          </div>
-
-          <div className="flex min-w-0 flex-1 items-center gap-2 px-1 sm:px-2">
-            <div
-              className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-variant/60"
-              role="progressbar"
-              aria-valuemin={0}
-              aria-valuemax={100}
-              aria-valuenow={Math.round(readingFraction * 100)}
-              aria-label="Reading progress"
-            >
+          <div className="flex flex-col gap-1.5 sm:h-16 sm:flex-row sm:items-center sm:gap-1.5">
+            {/* Timeline scrubber + page position: top tier on mobile, inline
+                flex-1 region on desktop (order-5, between transport and speed). */}
+            <div className="order-1 flex min-w-0 items-center gap-2 pt-1.5 sm:order-5 sm:flex-1 sm:pt-0">
               <div
-                className="h-full w-full rounded-full bg-accent transition-transform duration-500"
-                style={{
-                  transform: `scaleX(${readingFraction})`,
-                  transformOrigin: "left",
-                }}
-              />
+                className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-variant/60"
+                role="progressbar"
+                aria-valuemin={0}
+                aria-valuemax={100}
+                aria-valuenow={Math.round(readingFraction * 100)}
+                aria-label="Reading progress"
+              >
+                <div
+                  className="h-full w-full rounded-full bg-accent transition-transform duration-500"
+                  style={{
+                    transform: `scaleX(${readingFraction})`,
+                    transformOrigin: "left",
+                  }}
+                />
+              </div>
+              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-white/45 sm:text-[11px]">
+                Page <OdometerNumber value={displayPage} />/<OdometerNumber value={maxPage} />
+              </span>
             </div>
-            <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-white/45 sm:text-[11px]">
-              Page <OdometerNumber value={displayPage} />/<OdometerNumber value={maxPage} />
-            </span>
-          </div>
 
-          <div ref={dockSpeedRef} className="relative shrink-0">
-            <button
-              type="button"
-              className="inline-flex h-9 items-center rounded-full border border-line bg-surface-low px-2.5 font-mono text-[11px] tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent"
-              aria-label={`Playback speed ${player.rate.toFixed(2)} times`}
-              aria-expanded={dockSpeedOpen}
-              onClick={() => setDockSpeedOpen((open) => !open)}
-            >
-              {player.rate.toFixed(2)}x
-            </button>
-            {dockSpeedOpen && (
-              <SpeedPopover
-                rate={player.rate}
-                onChange={player.setRate}
-                className="absolute bottom-full right-0 z-50 mb-3 w-64 max-w-[calc(100vw-1.5rem)]"
+            {/* Controls: evenly spaced 44px-target row on mobile; dissolves
+                into the desktop row (sm:contents) so avatar/transport/speed/
+                more interleave around the scrubber by order. */}
+            <div className="order-2 flex items-center justify-between gap-1 pb-1 sm:contents">
+              <VoicePicker
+                selectedId={player.voiceId}
+                onSelect={player.setVoiceId}
+                className="order-1 shrink-0"
               />
-            )}
-          </div>
 
-          <button
-            type="button"
-            className="icon-button h-9 w-9 shrink-0"
-            aria-label="More"
-            aria-haspopup="dialog"
-            onClick={() => setMoreOpen(true)}
-          >
-            <MoreIcon className="h-4 w-4" />
-          </button>
+              <span className="mx-0.5 hidden h-6 w-px shrink-0 bg-line sm:order-2 sm:block" aria-hidden="true" />
+
+              <div className="order-2 flex shrink-0 items-center gap-0.5 sm:order-4">
+                <button
+                  type="button"
+                  className="icon-button h-11 w-11 sm:h-9 sm:w-9"
+                  aria-label="Previous sentence"
+                  disabled={!player.hasQueue}
+                  onClick={() => player.previousSentence()}
+                >
+                  <PreviousSentenceIcon className="h-4 w-4" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void handlePlay()}
+                  disabled={player.loading}
+                  aria-label={player.playing ? "Pause" : "Play"}
+                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50 sm:h-10 sm:w-10"
+                >
+                  {player.loading ? (
+                    <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
+                  ) : player.playing ? (
+                    <PauseIcon className="h-5 w-5" />
+                  ) : (
+                    <PlayIcon className="ml-0.5 h-5 w-5" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  className="icon-button h-11 w-11 sm:h-9 sm:w-9"
+                  aria-label="Next sentence"
+                  disabled={!player.hasQueue}
+                  onClick={() => player.nextSentence()}
+                >
+                  <NextSentenceIcon className="h-4 w-4" />
+                </button>
+              </div>
+
+              <div ref={dockSpeedRef} className="order-3 relative shrink-0 sm:order-6">
+                <button
+                  type="button"
+                  className="inline-flex h-11 items-center rounded-full border border-line bg-surface-low px-3 font-mono text-[11px] tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent sm:h-9 sm:px-2.5"
+                  aria-label={`Playback speed ${player.rate.toFixed(2)} times`}
+                  aria-expanded={dockSpeedOpen}
+                  onClick={() => setDockSpeedOpen((open) => !open)}
+                >
+                  {player.rate.toFixed(2)}x
+                </button>
+                {dockSpeedOpen && (
+                  <SpeedPopover
+                    rate={player.rate}
+                    onChange={player.setRate}
+                    className="absolute bottom-full right-0 z-50 mb-3 w-64 max-w-[calc(100vw-1.5rem)]"
+                  />
+                )}
+              </div>
+
+              <button
+                type="button"
+                className="icon-button order-4 h-11 w-11 shrink-0 sm:order-7 sm:h-9 sm:w-9"
+                aria-label="More"
+                aria-haspopup="dialog"
+                onClick={() => setMoreOpen(true)}
+              >
+                <MoreIcon className="h-4 w-4" />
+              </button>
+            </div>
+          </div>
         </div>
       </div>
 

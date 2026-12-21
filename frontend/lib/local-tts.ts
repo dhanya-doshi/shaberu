@@ -27,7 +27,12 @@ import type { VoicePreset, WordBoundary } from "./types";
  * opt-in, or as a visibly surfaced fallback when Kokoro genuinely crashes.
  */
 
-export type LocalTtsState = "idle" | "loading" | "ready" | "error";
+export type LocalTtsState =
+  | "idle"
+  | "loading"
+  | "warming"
+  | "ready"
+  | "error";
 
 export interface LocalTtsStatus {
   state: LocalTtsState;
@@ -47,9 +52,13 @@ export interface LocalTtsStatus {
 export type LocalSpeechEngine = "kokoro" | "device";
 
 export const ENGINE_LABEL_ACTIVE = "Kokoro Neural · Active";
-export const ENGINE_LABEL_LOADING = "Loading Neural Model…";
+export const ENGINE_LABEL_LOADING = "Loading neural model...";
+export const ENGINE_LABEL_WARMING = "Warming up...";
 export const ENGINE_LABEL_READY = "Kokoro Neural · Ready";
 export const ENGINE_LABEL_FALLBACK = "Fallback: Browser TTS";
+
+/** Compact copy shown while the post-load warm-up synthesis runs. */
+export const WARMING_TEXT = "Warming up neural voice...";
 
 export type LocalTtsBadgeKind = "active" | "loading" | "ready" | "fallback";
 
@@ -130,6 +139,18 @@ export function describeLocalTtsBadge(
       reason,
       percent: null,
       loadingText: null,
+    };
+  }
+  if (status.state === "warming") {
+    // Model weights are resident; the worker is running its tiny discarded
+    // warm-up synthesis so the first real sentence is fast.
+    return {
+      kind: "loading",
+      label: ENGINE_LABEL_WARMING,
+      detail: WARMING_TEXT,
+      reason: null,
+      percent: 100,
+      loadingText: WARMING_TEXT,
     };
   }
   if (status.state === "loading" || status.state === "idle") {
@@ -222,11 +243,16 @@ interface PendingRequest {
 }
 
 /**
- * A hung Kokoro inference must never stall playback: after this budget the
- * sentence is narrated by the device engine instead. Real per-sentence
- * synthesis is a few seconds even on slow WASM, so this only trips on a hang.
+ * A hung Kokoro inference must never stall playback: after the budget the
+ * sentence is narrated by the device engine instead. The first synthesis of a
+ * session is "cold" (WASM/GPU kernels may still be compiling) and gets a
+ * generous budget; once the engine has proven it can synthesize — via the
+ * post-load warm-up or a first successful result — inference is "warm" and a
+ * tighter budget trips faster, so a genuine hang recovers quickly instead of
+ * leaving the reader stuck on "buffering".
  */
-const SYNTHESIS_TIMEOUT_MS = 60_000;
+const COLD_SYNTHESIS_TIMEOUT_MS = 30_000;
+const WARM_SYNTHESIS_TIMEOUT_MS = 18_000;
 
 let worker: Worker | null = null;
 let status: LocalTtsStatus = {
@@ -242,6 +268,10 @@ const pending = new Map<number, PendingRequest>();
 let nextRequestId = 1;
 let readyPromise: Promise<LocalTtsStatus> | null = null;
 let readyResolve: ((value: LocalTtsStatus) => void) | null = null;
+/** True once the engine has proven it can synthesize (warm-up or a result). */
+let synthesisWarm = false;
+/** Count of in-flight synthesize requests (drives the buffering flag). */
+let inFlightSynthesis = 0;
 
 function emit(): void {
   for (const listener of listeners) listener();
@@ -281,7 +311,20 @@ function noteFallback(reason: string): void {
 }
 
 function noteKokoroSuccess(): void {
+  // The first successful result also proves the engine is warm.
+  synthesisWarm = true;
   setStatus({ producedAudio: true, fallbackReason: null, error: null });
+}
+
+/** True while at least one Kokoro synthesis request is in flight. */
+export function isLocalTtsBuffering(): boolean {
+  return inFlightSynthesis > 0;
+}
+
+/** `crossOriginIsolated` for timeout diagnostics (false when headers are absent). */
+function getCrossOriginIsolated(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.crossOriginIsolated === true;
 }
 
 /** Snapshot of the Kokoro engine state (idle/loading/ready/error). */
@@ -322,15 +365,20 @@ function ensureWorker(): Worker {
       audio?: Float32Array;
       sampleRate?: number;
       durationMs?: number;
+      /** True when the worker's post-load warm-up synthesis succeeded. */
+      warm?: boolean;
     };
     if (!data || typeof data !== "object") return;
 
     if (data.type === "status") {
       const nextState = data.state ?? "idle";
+      // A successful post-load warm-up means inference is already proven fast;
+      // subsequent syntheses use the tighter warm budget.
+      if (data.warm === true) synthesisWarm = true;
       const nextProgress =
         data.progress !== undefined
           ? data.progress
-          : nextState === "ready"
+          : nextState === "ready" || nextState === "warming"
             ? 1
             : nextState === "error"
               ? null
@@ -349,7 +397,9 @@ function ensureWorker(): Worker {
         fallbackReason:
           nextState === "error"
             ? shortReason(nextError ?? "Kokoro failed to load.")
-            : nextState === "loading" || nextState === "ready"
+            : nextState === "loading" ||
+                nextState === "warming" ||
+                nextState === "ready"
               ? null
               : status.fallbackReason,
       });
@@ -492,26 +542,52 @@ function requestSynthesis(
 ): Promise<WorkerResult> {
   const instance = ensureWorker();
   const requestId = nextRequestId++;
+  const startedAt = Date.now();
+  inFlightSynthesis += 1;
   return new Promise<WorkerResult>((resolve, reject) => {
+    // Single settlement gate: clears the timer and the buffering flag exactly
+    // once, whether the request resolves, errors, times out, or is cancelled.
+    let settled = false;
+    const finish = (settle: () => void) => {
+      if (settled) return;
+      settled = true;
+      inFlightSynthesis = Math.max(inFlightSynthesis - 1, 0);
+      settle();
+    };
     // A hung worker (deadlocked WebGPU inference, stalled WASM) must never
-    // leave playback waiting forever: reject after SYNTHESIS_TIMEOUT_MS so
-    // the caller falls back to the device engine and audio keeps playing.
+    // leave playback waiting forever. Cold synthesis gets a generous budget;
+    // warm synthesis trips faster so a genuine hang recovers quickly instead
+    // of leaving the reader stuck on "buffering".
+    const timeoutMs = synthesisWarm
+      ? WARM_SYNTHESIS_TIMEOUT_MS
+      : COLD_SYNTHESIS_TIMEOUT_MS;
     let timer: ReturnType<typeof setTimeout> | null = setTimeout(() => {
       timer = null;
-      if (!pending.has(requestId)) return;
+      if (!pending.has(requestId)) {
+        finish(() => {});
+        return;
+      }
+      // Invalidate the request token first so a late result can never play.
       pending.delete(requestId);
       try {
         instance.postMessage({ type: "cancel", requestId });
       } catch {
         // Ignore worker post failures during teardown.
       }
-      reject(
-        new LocalTtsError(
-          "synthesis-timeout",
-          "Kokoro synthesis timed out; the device engine will narrate this sentence.",
-        ),
+      const elapsedMs = Date.now() - startedAt;
+      const error = new LocalTtsError(
+        "synthesis-timeout",
+        `Kokoro synthesis timed out after ${Math.round(elapsedMs / 1000)}s; the device engine will narrate this sentence.`,
       );
-    }, SYNTHESIS_TIMEOUT_MS);
+      console.error(
+        `[shaberu] Kokoro-82M synthesis timed out after ${elapsedMs}ms ` +
+          `(device=${status.device ?? "unknown"}, dtype=${KOKORO_DTYPE}, ` +
+          `crossOriginIsolated=${getCrossOriginIsolated()}); ` +
+          `falling back to browser TTS.`,
+        error,
+      );
+      finish(() => reject(error));
+    }, timeoutMs);
     const clearTimer = () => {
       if (timer !== null) {
         clearTimeout(timer);
@@ -521,13 +597,19 @@ function requestSynthesis(
     pending.set(requestId, {
       resolve: (result) => {
         clearTimer();
-        resolve(
-          result ?? { audio: new Float32Array(0), sampleRate: 24000, durationMs: 0 },
+        finish(() =>
+          resolve(
+            result ?? {
+              audio: new Float32Array(0),
+              sampleRate: 24000,
+              durationMs: 0,
+            },
+          ),
         );
       },
       reject: (error) => {
         clearTimer();
-        reject(error);
+        finish(() => reject(error));
       },
     });
     try {
@@ -543,10 +625,12 @@ function requestSynthesis(
     } catch (cause) {
       clearTimer();
       pending.delete(requestId);
-      reject(
-        new LocalTtsError(
-          "worker-error",
-          cause instanceof Error ? cause.message : String(cause),
+      finish(() =>
+        reject(
+          new LocalTtsError(
+            "worker-error",
+            cause instanceof Error ? cause.message : String(cause),
+          ),
         ),
       );
     }
@@ -682,6 +766,30 @@ export function reportPlaybackFallback(reason: string): void {
   noteFallback(reason || "Browser audio playback failed.");
 }
 
+/**
+ * Prime the native Web Speech engine inside a user gesture.
+ *
+ * Some mobile browsers keep `speechSynthesis` muted until it is first "touched"
+ * by a real user activation. Calling this from the Play/Pause handler (which
+ * runs synchronously inside the tap) populates the voice list and unlocks the
+ * engine, so the Kokoro→browser-TTS fallback can actually produce audio on the
+ * first attempt instead of staying silent. Best-effort: every playback path
+ * keeps its own fallbacks.
+ */
+export function primeSpeechSynthesis(): void {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+  try {
+    // The device-voice list loads asynchronously in some browsers; touch it.
+    window.speechSynthesis.getVoices();
+    // A silent utterance within the gesture unlocks the engine on iOS/Android.
+    const utterance = new SpeechSynthesisUtterance(" ");
+    utterance.volume = 0;
+    window.speechSynthesis.speak(utterance);
+  } catch {
+    // Priming is an optimization; narration paths handle their own fallbacks.
+  }
+}
+
 /** Stop the worker and reset engine state (explicit teardown only). */
 export function terminateLocalTts(): void {
   if (worker) {
@@ -731,7 +839,11 @@ export async function synthesizeForPlayback(
     return deviceSpeech(text, preset, speed);
   }
 
-  if (status.state === "idle" || status.state === "loading") {
+  if (
+    status.state === "idle" ||
+    status.state === "loading" ||
+    status.state === "warming"
+  ) {
     await ensureLocalTts();
   }
   if (status.state !== "ready") {

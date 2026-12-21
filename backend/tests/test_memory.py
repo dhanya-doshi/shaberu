@@ -2748,3 +2748,40 @@ class TestUsageAnalytics:
         assert service.book_usage_stats(
             document_id, Identity(user_id=USER_ONE)
         )["active_seconds"] == 30.0
+
+
+class TestLargeDocumentNoPageCap:
+    """Regression guard: large PDFs must round-trip completely.
+
+    A "200" did appear in the page pipeline — as the ``document_pages`` insert
+    batch size. There is no hard page-count cap (the parser, the
+    ``GET /api/documents/{id}`` fetch, and the timeline all pass through every
+    page), but page rows are now inserted in small batches so a 500+ page
+    upload can never blow Render's 512 MB statement budget and silently drop
+    the tail. These tests prove a 350+ page document survives ingest + fetch.
+    """
+
+    def test_every_page_beyond_200_round_trips(
+        self, service: MemoryService, db: FakeSupabase
+    ) -> None:
+        page_count = 350
+        document = make_document(
+            *[f"Page {index} body text." for index in range(1, page_count + 1)]
+        )
+
+        document_id = service.ingest_document(document, title="Epic 533")
+
+        result = service.get_document(document_id)
+        assert result is not None
+        assert len(result["pages"]) == page_count
+        stored = db.tables["document_pages"]
+        assert len(stored) == page_count
+        assert [page["page_number"] for page in stored] == list(
+            range(1, page_count + 1)
+        )
+
+    def test_page_rows_use_small_insert_batches(self) -> None:
+        # The old 200-row batches could exceed the free-tier statement budget
+        # on a 500+ page PDF; page rows now go in batches of 50.
+        assert memory.PAGE_INSERT_BATCH_SIZE == 50
+        assert memory.PAGE_INSERT_BATCH_SIZE < 200
