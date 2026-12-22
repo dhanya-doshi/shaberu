@@ -13,6 +13,7 @@ import { createPortal } from "react-dom";
 
 import { CheckIcon, SparklesIcon, XIcon } from "@/components/icons";
 import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
+import { KittenAutoRetryToggle } from "@/components/kitten-auto-retry-toggle";
 import { KittenLocalPackCard } from "@/components/kitten-local-pack";
 import { Toggle } from "@/components/toggle";
 import { VoiceAvatar } from "@/components/voice-avatar";
@@ -386,6 +387,9 @@ function VoicePickerPopover({
           selectedVoiceId={selectedId}
           onSelectVoice={onSelect}
         />
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <KittenAutoRetryToggle />
+        </div>
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
             const active = gender === pill.id;

@@ -1,18 +1,26 @@
 "use client";
 
 import { ListIcon, XIcon } from "@/components/icons";
+import { formatReadingClock } from "@/lib/reading-time";
+import { formatListeningDuration } from "@/lib/timeline";
 import type { TocEntry } from "@/lib/types";
 
 export function TocDrawer({
   open,
   entries,
   currentPage,
+  pageStartSeconds = {},
+  totalSeconds = 0,
   onClose,
   onSelect,
 }: {
   open: boolean;
   entries: TocEntry[];
   currentPage: number;
+  /** Speed-adjusted start clock (seconds) keyed by document page number. */
+  pageStartSeconds?: Record<number, number>;
+  /** Whole-document duration (seconds) at the current speed. */
+  totalSeconds?: number;
   onClose: () => void;
   onSelect: (page: number) => void;
 }) {
@@ -44,7 +52,12 @@ export function TocDrawer({
             </span>
             <div>
               <h2 className="text-sm font-semibold">Contents</h2>
-              <p className="text-[11px] text-white/40">{entries.length} chapters</p>
+              <p className="text-[11px] text-white/40">
+                {entries.length} chapters
+                {totalSeconds > 0
+                  ? ` · ${formatListeningDuration(totalSeconds)} at current speed`
+                  : ""}
+              </p>
             </div>
           </div>
           <button type="button" className="icon-button" onClick={onClose} aria-label="Close">
@@ -60,6 +73,7 @@ export function TocDrawer({
           )}
           {entries.map((entry, index) => {
             const active = entry.page === currentPage;
+            const startSeconds = pageStartSeconds[entry.page];
             return (
               <button
                 key={`${entry.page}-${index}`}
@@ -79,6 +93,11 @@ export function TocDrawer({
                   {entry.page}
                 </span>
                 <span className="min-w-0 flex-1 truncate text-xs">{entry.title}</span>
+                {typeof startSeconds === "number" && (
+                  <span className="mt-0.5 shrink-0 font-mono text-[10px] tabular-nums text-white/35">
+                    {formatReadingClock(startSeconds)}
+                  </span>
+                )}
               </button>
             );
           })}

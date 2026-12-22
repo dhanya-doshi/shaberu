@@ -9,11 +9,9 @@ import {
   HighlightIcon,
   XIcon,
 } from "@/components/icons";
+import { formatReadingClock, type ReadingTimeline } from "@/lib/reading-time";
 import {
   buildTimelineChapters,
-  countPageWords,
-  estimatePageSeconds,
-  formatTimelineClock,
   type TimelineTocEntry,
 } from "@/lib/timeline";
 import type { Bookmark, Highlight } from "@/lib/types";
@@ -30,8 +28,8 @@ interface TimelineTreeProps {
   toc: TimelineTocEntry[];
   /** Pages in document order with their sentence lists. */
   pages: TimelinePageEntry[];
-  /** Estimated clock (seconds) at the start of each page. */
-  pageClocks: number[];
+  /** Speed-adjusted reading timeline (word counts, page/sentence clocks). */
+  timeline: ReadingTimeline;
   bookmarks: Bookmark[];
   highlights: Highlight[];
   /** Page the reader is currently showing. */
@@ -57,7 +55,7 @@ interface TimelineTreeProps {
 export function TimelineTree({
   toc,
   pages,
-  pageClocks,
+  timeline,
   bookmarks,
   highlights,
   currentPage,
@@ -72,6 +70,15 @@ export function TimelineTree({
     () => buildTimelineChapters(toc, pages.length),
     [toc, pages.length],
   );
+  const timelineIndexByPage = useMemo(() => {
+    const map = new Map<number, number>();
+    pages.forEach((entry, index) => map.set(entry.page, index));
+    return map;
+  }, [pages]);
+  const pageStartClock = (page: number) => {
+    const index = timelineIndexByPage.get(page);
+    return index !== undefined ? (timeline.pages[index]?.startSeconds ?? 0) : 0;
+  };
 
   const initialChapter = useMemo(() => {
     const focus = activePage > 0 ? activePage : currentPage;
@@ -209,7 +216,7 @@ export function TimelineTree({
                       isActive ? "text-accent" : "text-white/45"
                     }`}
                   >
-                    {formatTimelineClock(pageClocks[entry.startPage - 1] ?? 0)} ·{" "}
+                    {formatReadingClock(pageStartClock(entry.startPage))} ·{" "}
                     Pages {entry.startPage}–{entry.endPage}
                   </span>
                   <p
@@ -245,7 +252,7 @@ export function TimelineTree({
             )}
             <div className="flex flex-col gap-2 py-1">
               {chapterPages.map((entry) => {
-                const index = entry.page - 1;
+                const index = timelineIndexByPage.get(entry.page) ?? entry.page - 1;
                 const isFocus = entry.page === currentPage;
                 const isSpoken = entry.page === activePage;
                 const bookmarked = bookmarkedPages.has(entry.page);
@@ -278,7 +285,7 @@ export function TimelineTree({
                         isFocus || isSpoken ? "text-accent" : "text-white/45"
                       }`}
                     >
-                      {formatTimelineClock(pageClocks[index] ?? 0)} · Page{" "}
+                      {formatReadingClock(timeline.pages[index]?.startSeconds ?? 0)} · Page{" "}
                       {entry.page}
                       {isSpoken ? " · Playing" : ""}
                     </span>
@@ -329,17 +336,16 @@ export function TimelineTree({
                   sentencePage,
                   sentence,
                 );
-                const clock =
-                  (pageClocks[sentencePage - 1] ?? 0) +
-                  estimatePageSeconds(
-                    pages
-                      .find((entry) => entry.page === sentencePage)
-                      ?.sentences.slice(0, sentenceIndex)
-                      .reduce(
-                        (sum, item) => sum + countPageWords(item),
-                        0,
-                      ) ?? 0,
-                  );
+                const sentenceTimelineIndex =
+                  timelineIndexByPage.get(sentencePage);
+                const sentenceClock =
+                  sentenceTimelineIndex !== undefined
+                    ? (timeline.pages[sentenceTimelineIndex]?.sentenceStarts[
+                        sentenceIndex
+                      ] ??
+                      timeline.pages[sentenceTimelineIndex]?.startSeconds ??
+                      0)
+                    : 0;
                 return (
                   <button
                     key={`${sentencePage}-${sentenceIndex}`}
@@ -362,7 +368,7 @@ export function TimelineTree({
                             : "text-white/45"
                       }`}
                     >
-                      {formatTimelineClock(clock)} ·{" "}
+                      {formatReadingClock(sentenceClock)} ·{" "}
                       {isSpoken ? "Now reading" : isHighlighted ? "Highlighted" : "Tap to read"}
                     </span>
                     <p

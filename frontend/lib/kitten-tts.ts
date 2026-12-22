@@ -79,6 +79,16 @@ export interface KittenTtsStatus {
   packInstalled: boolean;
   /** True while a download/init/synthesis warm-up is in flight. */
   busy: boolean;
+  /**
+   * Opt-in preference: automatically retry KittenTTS after a timeout (cold
+   * load or synthesis). Persisted under ``KITTEN_AUTO_RETRY_KEY``; off by
+   * default so nothing retries behind the listener's back.
+   */
+  autoRetry: boolean;
+  /** 1-based auto-retry attempt currently scheduled/running (0 = none). */
+  retryAttempt: number;
+  /** True once the bounded auto-retry streak (3 attempts) is exhausted. */
+  retryExhausted: boolean;
 }
 
 /** One synthesized sentence: transferable PCM + word cursor metadata. */
@@ -154,6 +164,29 @@ const CONFIG_BYTES_FALLBACK = 8_192;
 const DOWNLOAD_PROGRESS_CAP = 0.98;
 
 /**
+ * KittenTTS synthesis speed is always 1.0. Playback speed is applied exactly
+ * once, by the pitch-preserving ``HTMLAudioElement.playbackRate``. Passing the
+ * user's speed to the model *and* to the element would double-apply it (and
+ * the model's speed knob changes tempo, not just duration), so this constant
+ * is the single source of truth for the synthesis payload.
+ */
+export const KITTEN_MODEL_SPEED = 1;
+/** Bounded automatic retries per timeout streak. */
+export const KITTEN_MAX_AUTO_RETRIES = 3;
+/** Short backoff between automatic retries: 1s → 2s → 4s. */
+export const KITTEN_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
+/** Persisted opt-in preference for automatic timeout retries. */
+export const KITTEN_AUTO_RETRY_KEY = "shaberu_kittentts_auto_retry";
+
+/** Test seam: shorten the backoff so retry tests settle in milliseconds. */
+export function setKittenRetryDelaysForTests(delays?: number[]): void {
+  retryDelaysMs =
+    Array.isArray(delays) && delays.length > 0
+      ? delays.map((value) => Math.max(Number(value) || 0, 0))
+      : [...KITTEN_RETRY_DELAYS_MS];
+}
+
+/**
  * Mutable budget seams (see `setKittenTimeoutsForTests`): production keeps
  * the constants above; tests shrink them so the hang and slower-than-real-
  * time paths settle in milliseconds of real time.
@@ -161,6 +194,7 @@ const DOWNLOAD_PROGRESS_CAP = 0.98;
 let warmupTimeoutMs = WARMUP_TIMEOUT_MS;
 let coldSynthesisTimeoutMs = COLD_SYNTHESIS_TIMEOUT_MS;
 let warmSynthesisTimeoutMs = WARM_SYNTHESIS_TIMEOUT_MS;
+let retryDelaysMs: number[] = [...KITTEN_RETRY_DELAYS_MS];
 
 /**
  * Test-only seam: shorten the warm-up/synthesis budgets. `vi.resetModules()`
@@ -266,6 +300,32 @@ export function markKittenSetupSeen(): void {
   writeStoredValue(KITTEN_SETUP_SEEN_KEY, "true");
 }
 
+/**
+ * Whether the device opted into automatic KittenTTS timeout retries. Reads
+ * localStorage directly so the default is always a clean, explicit ``false``.
+ */
+export function getKittenAutoRetry(): boolean {
+  return readStoredValue(KITTEN_AUTO_RETRY_KEY) === "true";
+}
+
+/** Sync the persisted auto-retry preference into the status store (mount). */
+export function refreshKittenAutoRetry(): boolean {
+  const enabled = getKittenAutoRetry();
+  if (status.autoRetry !== enabled) setStatus({ autoRetry: enabled });
+  return enabled;
+}
+
+/**
+ * Persist the opt-in auto-retry preference. Turning it off also cancels any
+ * pending retry timer so nothing re-initializes behind the listener's back.
+ */
+export function setKittenAutoRetry(enabled: boolean): void {
+  const next = Boolean(enabled);
+  writeStoredValue(KITTEN_AUTO_RETRY_KEY, next ? "true" : "false");
+  setStatus({ autoRetry: next });
+  if (!next) cancelKittenAutoRetry();
+}
+
 // ---------------------------------------------------------------------------
 // Status store
 // ---------------------------------------------------------------------------
@@ -282,6 +342,9 @@ function initialStatus(): KittenTtsStatus {
     nonEnglishReason: null,
     packInstalled: false,
     busy: false,
+    autoRetry: false,
+    retryAttempt: 0,
+    retryExhausted: false,
   };
 }
 
@@ -352,6 +415,132 @@ let activeAbort: AbortController | null = null;
 let activeRejectGate: ((error: KittenTtsError) => void) | null = null;
 /** Cached Cache-API presence check; invalidated after download/removal. */
 let installedCheck: Promise<boolean> | null = null;
+/** Pending bounded auto-retry timer (null when idle). */
+let retryTimer: ReturnType<typeof setTimeout> | null = null;
+/** 1-based attempt of the current auto-retry streak (0 = none). */
+let retryAttempt = 0;
+/** Bumped whenever a pending/in-flight retry streak is cancelled. */
+let retryGeneration = 0;
+
+/** Compact live label shared by the picker card and the player badge. */
+export function kittenRetryingLabel(
+  attempt: number,
+  max = KITTEN_MAX_AUTO_RETRIES,
+): string {
+  const bounded = Math.min(Math.max(Math.trunc(attempt) || 1, 1), max);
+  return `Retrying KittenTTS (${bounded}/${max})…`;
+}
+
+/**
+ * Cancel any pending retry timer and reset the streak counter. Called when the
+ * listener pauses, leaves the tab, changes voice, turns the preference off, or
+ * manually retries — never when a sentence is merely skipped (that is not a
+ * failure and must not reset a healthy streak mid-timeout).
+ */
+export function cancelKittenAutoRetry(): void {
+  retryGeneration += 1;
+  if (retryTimer !== null) {
+    clearTimeout(retryTimer);
+    retryTimer = null;
+  }
+  retryAttempt = 0;
+  if (status.retryAttempt !== 0 || status.retryExhausted) {
+    setStatus({ retryAttempt: 0, retryExhausted: false });
+  }
+}
+
+/** Reset the streak after a success, voice change, or manual retry. */
+export function resetKittenRetryStreak(): void {
+  cancelKittenAutoRetry();
+}
+
+/**
+ * Schedule the next bounded auto-retry after a timeout. Returns false when the
+ * preference is off or the streak is already exhausted, so the caller keeps
+ * the honest per-session Browser TTS fallback.
+ */
+function scheduleKittenAutoRetry(reason: string): boolean {
+  if (!status.autoRetry) return false;
+  if (retryTimer !== null) return true;
+  const max = retryDelaysMs.length;
+  if (retryAttempt >= max) {
+    setStatus({
+      tripped: true,
+      retryAttempt: 0,
+      retryExhausted: true,
+      fallbackReason: shortReason(reason),
+    });
+    return false;
+  }
+  retryAttempt += 1;
+  const attempt = retryAttempt;
+  setStatus({
+    tripped: true,
+    retryAttempt: attempt,
+    retryExhausted: false,
+    fallbackReason: shortReason(reason),
+  });
+  const delay = Math.max(retryDelaysMs[attempt - 1] ?? 0, 0);
+  const generation = retryGeneration;
+  retryTimer = setTimeout(() => {
+    retryTimer = null;
+    if (generation !== retryGeneration) return;
+    void runKittenAutoRetry(attempt, generation);
+  }, delay);
+  return true;
+}
+
+/**
+ * One bounded retry attempt: recycle the worker (a timed-out inference can
+ * leave WASM wedged), then re-initialize from the verified cache and run the
+ * warm-up timing test again. Playback is never blocked — Browser TTS narrates
+ * meanwhile, and the next sentence uses KittenTTS once healthy.
+ */
+async function runKittenAutoRetry(
+  attempt: number,
+  generation: number,
+): Promise<void> {
+  await teardownClient();
+  if (generation !== retryGeneration) return;
+  synthesisWarm = false;
+  consecutiveFailures = 0;
+  // Mirror a manual retry: clear the tripped snapshot (the worker is gone) so
+  // ensureKittenTts re-initializes from the verified cache instead of
+  // returning the stale "ready" snapshot.
+  setStatus({
+    state: "idle",
+    tripped: false,
+    error: null,
+    fallbackReason: null,
+    progress: null,
+    retryAttempt: attempt,
+    retryExhausted: false,
+  });
+  const result = await ensureKittenTts({ allowDownload: true });
+  if (generation !== retryGeneration) return;
+  if (result.state === "ready" && !result.tripped) {
+    retryAttempt = 0;
+    setStatus({
+      retryAttempt: 0,
+      retryExhausted: false,
+      fallbackReason: null,
+    });
+    return;
+  }
+  // A timeout during this attempt already scheduled the next one through
+  // `scheduleKittenAutoRetry`. Anything else stops the streak honestly.
+  if (retryTimer === null) {
+    retryAttempt = retryDelaysMs.length;
+    setStatus({
+      tripped: true,
+      retryAttempt: 0,
+      retryExhausted: true,
+      fallbackReason: shortReason(
+        result.fallbackReason ?? result.error ?? "KittenTTS retry failed.",
+      ),
+    });
+  }
+}
 
 /** Per-asset download bookkeeping for the 0→100% progress bar. */
 const downloadLoaded = new Map<string, number>();
@@ -487,6 +676,12 @@ async function runEnsure(allowDownload: boolean): Promise<KittenTtsStatus> {
     consecutiveFailures = 0;
     synthesisWarm = true;
     installedCheck = null;
+    // A healthy init is a success for the streak: clear the retry counter.
+    retryAttempt = 0;
+    if (retryTimer !== null) {
+      clearTimeout(retryTimer);
+      retryTimer = null;
+    }
     setStatus({
       state: "ready",
       device: warmDevice,
@@ -498,6 +693,8 @@ async function runEnsure(allowDownload: boolean): Promise<KittenTtsStatus> {
       nonEnglishReason: null,
       packInstalled: true,
       tripped: false,
+      retryAttempt: 0,
+      retryExhausted: false,
     });
     return status;
   } catch (cause) {
@@ -505,6 +702,11 @@ async function runEnsure(allowDownload: boolean): Promise<KittenTtsStatus> {
     const reason = reasonOf(cause);
     console.error(`[shaberu] KittenTTS init failed (${code}):`, cause);
     await teardownClient();
+    if (code === "synthesis-timeout") {
+      // Cold-load/warm-up timeout: opt-in bounded auto-retry recycles the
+      // worker in the background while Browser TTS narrates.
+      scheduleKittenAutoRetry(reason);
+    }
     if (code === "pack-not-installed") {
       // Not a failure of an installed engine: no circuit-breaker, the Local
       // Pack section simply offers the download.
@@ -620,7 +822,12 @@ async function runWarmUp(
   }, warmupTimeoutMs);
   try {
     const synthesis = target.synthesize<KittenRawResult>(
-      { text: WARMUP_TEXT, voice: "Bella", speed: 1, cleanText: true },
+      {
+        text: WARMUP_TEXT,
+        voice: "Bella",
+        speed: KITTEN_MODEL_SPEED,
+        cleanText: true,
+      },
       controller.signal,
     );
     // A losing race branch must never surface as an unhandled rejection.
@@ -706,6 +913,7 @@ export async function refreshKittenPackInstalled(
  * engine returns to "not installed"; preferred voice choices are untouched.
  */
 export async function removeKittenModel(): Promise<void> {
+  cancelKittenAutoRetry();
   cancelKittenSynthesis();
   await teardownClient();
   if (typeof window === "undefined" || !("caches" in window)) {
@@ -727,6 +935,7 @@ export async function removeKittenModel(): Promise<void> {
 /** Hard teardown for tests/unmount (does not touch the Cache API). */
 export async function terminateKittenTts(): Promise<void> {
   ensurePromise = null;
+  cancelKittenAutoRetry();
   cancelKittenSynthesis();
   await teardownClient();
   setStatus(initialStatus());
@@ -875,7 +1084,12 @@ async function synthesizeKittenSentenceOnce(
 
   try {
     const synthesis = target.synthesize<KittenRawResult>(
-      { text: spoken, voice: cleanVoice, speed: 1, cleanText: true },
+      {
+        text: spoken,
+        voice: cleanVoice,
+        speed: KITTEN_MODEL_SPEED,
+        cleanText: true,
+      },
       controller.signal,
     );
     // A losing race branch must never surface as an unhandled rejection.
@@ -895,6 +1109,10 @@ async function synthesizeKittenSentenceOnce(
     );
     consecutiveFailures = 0;
     synthesisWarm = true;
+    // Audio succeeded: reset the auto-retry streak (success rule).
+    if (retryAttempt !== 0 || retryTimer !== null || status.retryAttempt !== 0) {
+      cancelKittenAutoRetry();
+    }
     clearKittenNonEnglishRouting();
     if (status.fallbackReason !== null) {
       setStatus({ fallbackReason: null, error: null });
@@ -924,6 +1142,7 @@ async function synthesizeKittenSentenceOnce(
             "KittenTTS synthesis timed out.",
           ),
         });
+        scheduleKittenAutoRetry(cause.message);
         throw cause;
       }
       if (cause.code === "cancelled") {
@@ -989,7 +1208,9 @@ export function isKittenTtsBusy(): boolean {
  * same honest reason.
  */
 export function retryKittenTts(): void {
-  if (!status.tripped && status.state !== "error") return;
+  if (!status.tripped && status.state !== "error" && !status.retryExhausted) return;
+  // Manual retry always starts a fresh streak (even after auto-retry stopped).
+  resetKittenRetryStreak();
   cancelKittenSynthesis();
   synthesisWarm = false;
   consecutiveFailures = 0;
@@ -999,6 +1220,8 @@ export function retryKittenTts(): void {
     error: null,
     state: "idle",
     progress: null,
+    retryAttempt: 0,
+    retryExhausted: false,
   });
   void ensureKittenTts({ allowDownload: true }).catch(() => undefined);
 }
@@ -1064,7 +1287,7 @@ export async function previewKittenVoice(voiceId: string): Promise<void> {
       {
         text: `Hi, I'm ${cleanVoice}. This is how I sound.`,
         voice: cleanVoice,
-        speed: 1,
+        speed: KITTEN_MODEL_SPEED,
         cleanText: true,
       },
       controller.signal,
@@ -1128,13 +1351,28 @@ export function describeKittenBadge(
     ? ` ${current.nonEnglishReason}`
     : "";
 
+  if (current.retryAttempt > 0) {
+    const label = kittenRetryingLabel(current.retryAttempt);
+    const reason =
+      current.fallbackReason ?? current.error ?? "KittenTTS timed out.";
+    return {
+      kind: "loading",
+      label,
+      detail: `${reason} ${label} Browser TTS narrates meanwhile.`,
+      reason: null,
+      percent: null,
+      loadingText: label,
+    };
+  }
   if (current.tripped || current.state === "error") {
     const reason =
       current.fallbackReason ?? current.error ?? "KittenTTS failed.";
     return {
       kind: "fallback",
       label: KITTEN_ENGINE_LABEL_BROWSER,
-      detail: reason,
+      detail: current.retryExhausted
+        ? `${reason} Auto-retry stopped after ${KITTEN_MAX_AUTO_RETRIES} attempts.`
+        : reason,
       reason,
       percent: null,
       loadingText: null,

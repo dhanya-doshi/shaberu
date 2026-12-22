@@ -5,7 +5,10 @@ import { useRouter } from "next/navigation";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { DocumentCover } from "@/components/document-cover";
+import { usePlayback } from "@/components/playback-provider";
 import { isPdfSource } from "@/lib/covers";
+import { durationSecondsFromWords } from "@/lib/reading-time";
+import { formatListeningDuration } from "@/lib/timeline";
 import type { DocumentSummary } from "@/lib/types";
 
 const VISIBLE_FLANK = 5;
@@ -24,6 +27,7 @@ interface DepthCarouselProps {
  */
 export function DepthCarousel({ documents }: DepthCarouselProps) {
   const router = useRouter();
+  const player = usePlayback();
   const [active, setActive] = useState(0);
   const [drag, setDrag] = useState(0);
   const [settling, setSettling] = useState(false);
@@ -152,6 +156,12 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
           const translateZ = -Math.min(distance, 5) * 30;
           const rotateY = Math.min(Math.max(offset * -7, -24), 24);
           const isActive = index === active;
+          const durationLabel =
+            (document.word_count ?? 0) > 0
+              ? formatListeningDuration(
+                  durationSecondsFromWords(document.word_count ?? 0, player.rate),
+                )
+              : null;
           return (
             <div
               key={document.id}
@@ -189,13 +199,16 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
                       ? `/api/documents/${document.id}/pdf`
                       : null
                   }
+                  durationLabel={durationLabel}
                   className="h-full w-full"
                 />
                 <span className="depth-carousel-caption">
                   <span className="line-clamp-1 font-semibold">{document.title}</span>
                   <span className="mt-0.5 block text-[10px] text-white/45">
                     {document.word_count
-                      ? `${document.word_count.toLocaleString()} words`
+                      ? `${document.word_count.toLocaleString()} words${
+                          durationLabel ? ` · ${durationLabel}` : ""
+                        }`
                       : `${document.total_pages || 1} page${document.total_pages === 1 ? "" : "s"}`}
                   </span>
                 </span>

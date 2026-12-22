@@ -34,3 +34,18 @@ export function unlockAudioOnGesture(): void {
     // Unlocking is an optimization; playback paths handle their own fallbacks.
   }
 }
+
+/**
+ * The shared unlock context's hardware sample rate, or null when no context
+ * exists yet. Used by the KittenTTS audio-path diagnostic so support can
+ * verify the model rate (24 kHz) against the device clock (commonly 48 kHz
+ * on Android) without creating a context just to inspect it.
+ */
+export function getUnlockedContextSampleRate(): number | null {
+  if (!unlockedContext || unlockedContext.state === "closed") return null;
+  try {
+    return unlockedContext.sampleRate;
+  } catch {
+    return null;
+  }
+}
