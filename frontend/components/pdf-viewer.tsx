@@ -16,6 +16,11 @@ import {
   normalizePageText,
   selectionPageRange,
 } from "@/lib/annotations";
+import {
+  getActiveWord,
+  subscribeActiveWord,
+  type ActiveWordPosition,
+} from "@/lib/word-highlight";
 import type { Highlight } from "@/lib/types";
 
 // The worker is bundled by Next so the reader renders real PDF pages without a
@@ -151,6 +156,34 @@ function rectsForRange(
     addBox(layout.boxes[owner]);
   }
   return rects;
+}
+
+/**
+ * Clamp a multi-line sentence's tint rects so adjacent lines never overlap.
+ *
+ * `rectsForRange` merges same-line boxes, but a sentence spanning several lines
+ * yields one rect per line; when the PDF's leading is tighter than the glyph
+ * box, neighbouring rects overlap and a translucent fill would show a darker
+ * "seam" band where they cross. Each rect is therefore capped at the next
+ * line's top (same column only), so the tint reads as one clean wash.
+ */
+function clampSentenceRects(rects: HighlightRect[]): HighlightRect[] {
+  if (rects.length <= 1) return rects;
+  const sorted = rects
+    .map((rect) => ({ ...rect }))
+    .sort((a, b) => a.top - b.top || a.left - b.left);
+  for (let index = 0; index < sorted.length - 1; index += 1) {
+    const current = sorted[index];
+    const next = sorted[index + 1];
+    const sameColumn =
+      next.left < current.left + current.width &&
+      next.left + next.width > current.left;
+    if (sameColumn && next.top < current.top + current.height) {
+      const gap = next.top - current.top;
+      if (gap > 0) current.height = gap;
+    }
+  }
+  return sorted;
 }
 
 function storedRects(offsets: Record<string, unknown> | undefined): HighlightRect[] {
@@ -292,6 +325,14 @@ export function PdfViewer({
   );
   const containerRef = useRef<HTMLDivElement | null>(null);
   const highlightRef = useRef<HTMLDivElement | null>(null);
+  // Spoken-word pill driven by direct DOM writes from the word-highlight
+  // pub/sub (zero React re-renders per word), plus a per-sentence map of the
+  // active sentence's haystack offset and word character ranges.
+  const wordPillRef = useRef<HTMLSpanElement | null>(null);
+  const sentenceMapRef = useRef<{
+    start: number;
+    words: Array<[number, number]>;
+  } | null>(null);
   const [source, setSource] = useState<ArrayBuffer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -463,6 +504,72 @@ export function PdfViewer({
     () => matchRects(layout, activeSentence),
     [activeSentence, layout],
   );
+
+  // Seam-free sentence tint: clamp overlapping line boxes so a multi-line
+  // highlight reads as one clean wash (see clampSentenceRects).
+  const sentenceRects = useMemo(() => clampSentenceRects(rects), [rects]);
+
+  // Map the active sentence onto the page layout: its haystack offset plus the
+  // character range of every word. Recomputed per sentence (cheap), so the
+  // per-word pill update below stays a pure direct-DOM write.
+  useEffect(() => {
+    if (layout && activeSentence) {
+      const needle = activeSentence.replace(/\s+/g, " ").trim().toLowerCase();
+      const start = needle ? layout.haystack.indexOf(needle) : -1;
+      if (start >= 0) {
+        const words: Array<[number, number]> = [];
+        const wordRe = /\S+/g;
+        let match: RegExpExecArray | null;
+        while ((match = wordRe.exec(needle)) !== null) {
+          words.push([match.index, match.index + match[0].length]);
+        }
+        sentenceMapRef.current = { start, words };
+        return;
+      }
+    }
+    sentenceMapRef.current = null;
+  }, [layout, activeSentence]);
+
+  // Drive the spoken-word pill straight from the word-highlight pub/sub — the
+  // exact same contract Clean Text View uses for `.reader-word.is-speaking`:
+  // direct DOM style writes on every word tick, zero React re-renders. The pill
+  // lives in the unfiltered highlight layer, so it is never inverted by the PDF
+  // canvas filter and stays legible in both light and dark PDF modes.
+  useEffect(() => {
+    const apply = (position: ActiveWordPosition | null) => {
+      const pill = wordPillRef.current;
+      if (!pill) return;
+      const map = sentenceMapRef.current;
+      let box: HighlightRect | null = null;
+      if (
+        position &&
+        map &&
+        layout &&
+        position.page === pageNumber &&
+        position.wordIndex >= 0 &&
+        position.wordIndex < map.words.length
+      ) {
+        const [wordStart, wordEnd] = map.words[position.wordIndex];
+        const wordRects = rectsForRange(
+          layout,
+          map.start + wordStart,
+          map.start + wordEnd,
+        );
+        if (wordRects.length > 0) box = wordRects[0];
+      }
+      if (!box) {
+        pill.style.opacity = "0";
+        return;
+      }
+      pill.style.left = `${box.left}%`;
+      pill.style.top = `${box.top}%`;
+      pill.style.width = `${box.width}%`;
+      pill.style.height = `${box.height}%`;
+      pill.style.opacity = "1";
+    };
+    apply(getActiveWord());
+    return subscribeActiveWord(apply);
+  }, [layout, pageNumber, activeSentence]);
 
   const savedRects = useMemo(() => {
     const result: Array<{ rect: HighlightRect; color: string; id: string }> = [];
@@ -703,11 +810,15 @@ export function PdfViewer({
                   }}
                 />
               ))}
-              {rects.map((rect, index) => (
+              {/* Active sentence: a filled translucent tint in the user's
+                  cursor color (same visual language as Clean Text View), with
+                  overlapping line boxes clamped so there are no double seams.
+                  No hollow wireframe border. */}
+              {sentenceRects.map((rect, index) => (
                 <span
                   key={index}
                   data-pdf-highlight={index === 0 ? "active" : undefined}
-                  className="pdf-highlight-rect absolute"
+                  className="pdf-cursor-sentence absolute"
                   style={{
                     left: `${rect.left}%`,
                     top: `${rect.top}%`,
@@ -715,12 +826,18 @@ export function PdfViewer({
                     height: `${rect.height}%`,
                     minWidth: "0.4%",
                     minHeight: "0.6%",
-                    backgroundColor: "transparent",
-                    boxShadow:
-                      "inset 0 0 0 1px rgba(37, 99, 235, 0.7), inset 0 -2px 0 rgba(37, 99, 235, 0.95)",
                   }}
                 />
               ))}
+              {/* Active spoken word: a brighter filled pill positioned over the
+                  exact word by direct DOM writes from the word-highlight
+                  subscription (zero React re-renders per word). */}
+              <span
+                ref={wordPillRef}
+                className="pdf-cursor-word absolute"
+                aria-hidden="true"
+                style={{ left: 0, top: 0, width: 0, height: 0, opacity: 0 }}
+              />
             </div>
           </div>
         </Document>

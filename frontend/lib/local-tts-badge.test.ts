@@ -39,6 +39,7 @@ function status(patch: Partial<LocalTtsStatus> = {}): LocalTtsStatus {
     fallbackReason: null,
     cloud: cloud(),
     cloudProducedAudio: false,
+    localTripped: false,
     ...patch,
   };
 }
