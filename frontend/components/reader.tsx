@@ -7,11 +7,11 @@ import { Fragment, memo, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useAppearance } from "@/components/appearance-provider";
 import {
   ArrowDownIcon,
-  BookIcon,
   BookmarkIcon,
   CheckIcon,
   ChevronLeftIcon,
   ChevronRightIcon,
+  FocusIcon,
   HeadphonesIcon,
   ListIcon,
   MoreIcon,
@@ -20,6 +20,7 @@ import {
   PauseIcon,
   PlayIcon,
   PreviousSentenceIcon,
+  SlidersIcon,
   TimelineIcon,
   XIcon,
 } from "@/components/icons";
@@ -87,6 +88,15 @@ import {
   tokenizeFormattedSentence,
 } from "@/lib/formatting";
 import { readerFontFamily } from "@/lib/appearance";
+import {
+  DEFAULT_PDF_VIEW_MODE,
+  PROGRAMMATIC_SCROLL_COOLDOWN_MS,
+  isManualScrollTimestamp,
+  readPdfViewMode,
+  shouldSuspendFollow,
+  writePdfViewMode,
+  type PdfViewMode,
+} from "@/lib/pdf-view";
 import { getActiveWord, subscribeActiveWord } from "@/lib/word-highlight";
 import { detectScript, preferredVoiceForScript } from "@/lib/language";
 import {
@@ -1234,15 +1244,36 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [studyOpen, setStudyOpen] = useState(false);
   const [studyTab, setStudyTab] = useState<StudyTab>("recap");
   const [dockSpeedOpen, setDockSpeedOpen] = useState(false);
+  // Document View chrome: layout mode (persisted per document), the slim
+  // header's View-settings popover, Focus / full-reading mode, and the
+  // temporary auto-hidden chrome.
+  const [pdfViewMode, setPdfViewMode] = useState<PdfViewMode>(
+    DEFAULT_PDF_VIEW_MODE,
+  );
+  const [viewSettingsOpen, setViewSettingsOpen] = useState(false);
+  const [focusMode, setFocusMode] = useState(false);
+  const [chromeHidden, setChromeHidden] = useState(false);
   const toastTimerRef = useRef<number | null>(null);
   const selectionTimerRef = useRef<number | null>(null);
   const dockSpeedRef = useRef<HTMLDivElement | null>(null);
   const isUserBrowsingRef = useRef(false);
   const lastReadingActivityRef = useRef(Date.now());
+  const lastProgrammaticScrollAtRef = useRef<number | null>(null);
+  const viewSettingsRef = useRef<HTMLDivElement | null>(null);
 
   const setBrowsing = useCallback((next: boolean) => {
     isUserBrowsingRef.current = next;
     setIsUserBrowsing(next);
+  }, []);
+
+  /**
+   * Stamp the moment the reader scrolls programmatically (auto-follow,
+   * resume, jump). Manual-scroll detection ignores gestures inside the
+   * cooldown window so the browser's own scroll events from a programmatic
+   * scroll can never be misread as "the user scrolled away".
+   */
+  const markProgrammaticScroll = useCallback(() => {
+    lastProgrammaticScrollAtRef.current = Date.now();
   }, []);
 
   const dismissSelection = useCallback(() => {
@@ -1504,6 +1535,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
       ? `${API_URL}${pdfUrl}`
       : pdfUrl
     : null;
+  /**
+   * True when the reader is showing a real PDF page. Only this mode gets the
+   * app-like full-height shell (slim header + internal scroll container +
+   * compact dock); Clean Text View and text "document view" keep window
+   * scrolling.
+   */
+  const pdfDocumentView = mode === "page" && Boolean(pdfSource);
   const toc = useMemo(() => book.toc ?? [], [book.toc]);
   const voiceId = player.voiceId;
 
@@ -1600,6 +1638,63 @@ export function Reader({ book }: { book: DocumentDetail }) {
     const savedAutoScroll = window.localStorage.getItem("shaberu.autoscroll");
     if (savedAutoScroll !== null) setAutoScroll(savedAutoScroll !== "false");
   }, [refreshOffline]);
+
+  // Per-document layout mode (Single Page | Vertical Scroll | Horizontal
+  // Swipe), reset alongside the chrome state whenever a new book opens.
+  useEffect(() => {
+    setPdfViewMode(readPdfViewMode(book.id) ?? DEFAULT_PDF_VIEW_MODE);
+    setViewSettingsOpen(false);
+    setFocusMode(false);
+    setChromeHidden(false);
+  }, [book.id]);
+
+  // View-settings popover: dismiss on outside click / Escape.
+  useEffect(() => {
+    if (!viewSettingsOpen) return undefined;
+    const onPointerDown = (event: MouseEvent | TouchEvent) => {
+      if (
+        viewSettingsRef.current &&
+        !viewSettingsRef.current.contains(event.target as Node)
+      ) {
+        setViewSettingsOpen(false);
+      }
+    };
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setViewSettingsOpen(false);
+    };
+    window.addEventListener("mousedown", onPointerDown);
+    window.addEventListener("touchstart", onPointerDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("mousedown", onPointerDown);
+      window.removeEventListener("touchstart", onPointerDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [viewSettingsOpen]);
+
+  // Focus / full-reading mode: Escape leaves it.
+  useEffect(() => {
+    if (!focusMode) return undefined;
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") setFocusMode(false);
+    };
+    document.addEventListener("keydown", onKey);
+    return () => document.removeEventListener("keydown", onKey);
+  }, [focusMode]);
+
+  // Optional auto-hide: while following audio in Document View, scrolling down
+  // tucks the chrome away; scrolling up reveals it again. Edge taps (rendered
+  // while hidden) and any suspension gesture also reveal it.
+  useEffect(() => {
+    if (!pdfDocumentView || focusMode) return undefined;
+    const handleWheel = (event: WheelEvent) => {
+      if (!autoScroll || isUserBrowsing) return;
+      if (event.deltaY > 6) setChromeHidden(true);
+      else if (event.deltaY < -6) setChromeHidden(false);
+    };
+    window.addEventListener("wheel", handleWheel, { passive: true });
+    return () => window.removeEventListener("wheel", handleWheel);
+  }, [pdfDocumentView, focusMode, autoScroll, isUserBrowsing]);
 
   useEffect(() => {
     // Probe Cloud Neural TTS (bounded, non-blocking) the moment a document
@@ -1767,6 +1862,33 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   }, [player.currentPage, providerActive, isUserBrowsing]);
 
+  // When the audio crosses a page boundary while the reader is paused NEAR
+  // the spoken page, auto-follow re-arms and the view advances/flips to the
+  // spoken page (Single Page / Horizontal Swipe flip; Vertical Scroll
+  // micro-scrolls). A reader who jumped several pages away keeps the Live
+  // Reading pill and stays put. Only a real audio-page change triggers this,
+  // so a nearby pause is never yanked back mid-sentence.
+  const lastAudioPageRef = useRef(activePlaybackPage);
+  useEffect(() => {
+    const previousAudioPage = lastAudioPageRef.current;
+    lastAudioPageRef.current = activePlaybackPage;
+    if (previousAudioPage === activePlaybackPage) return;
+    if (mode !== "page" || !pdfSource || !providerActive || !autoScroll) return;
+    if (!isUserBrowsing) return;
+    if (Math.abs(currentPage - activePlaybackPage) <= 1) {
+      setBrowsing(false);
+    }
+  }, [
+    activePlaybackPage,
+    mode,
+    pdfSource,
+    providerActive,
+    autoScroll,
+    isUserBrowsing,
+    currentPage,
+    setBrowsing,
+  ]);
+
   // Leaving active playback hides the browsing pill and re-arms auto-scroll.
   useEffect(() => {
     if (!playbackActive && isUserBrowsingRef.current) {
@@ -1774,23 +1896,47 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   }, [playbackActive, setBrowsing]);
 
-  // Manual scrolling (wheel, touch, scrollbar drag) during playback suspends
-  // auto-scroll without interrupting the audio.
+  // Manual scrolling (wheel, touch, scrollbar drag) suspends auto-follow
+  // ONLY when it deliberately carries the spoken sentence out of view —
+  // pointer noise (mousemove / pointermove / hover / clicks on empty space)
+  // never disables auto-scroll. In PDF Document View the viewer owns this
+  // decision on its own scroll containers, so this window-level rule covers
+  // Clean Text View and the text document view.
   useEffect(() => {
-    if (!playbackActive) return;
-    const markBrowsing = () => {
-      if (!isUserBrowsingRef.current) setBrowsing(true);
+    if (!playbackActive || pdfDocumentView) return;
+    let timer = 0;
+    const scheduleCheck = (kind: "wheel" | "touchmove" | "scrollbar-drag") => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
+        if (
+          !isManualScrollTimestamp(
+            Date.now(),
+            lastProgrammaticScrollAtRef.current,
+            PROGRAMMATIC_SCROLL_COOLDOWN_MS,
+          )
+        ) {
+          return;
+        }
+        const spoken =
+          globalSentence >= 0
+            ? document.querySelector<HTMLElement>(
+                `[data-sentence-global="${globalSentence}"]`,
+              )
+            : null;
+        if (!spoken) return;
+        const rect = spoken.getBoundingClientRect();
+        const visible = rect.bottom > 8 && rect.top < window.innerHeight - 8;
+        if (shouldSuspendFollow(kind, visible)) setBrowsing(true);
+      }, 140);
     };
     const handleWheel = (event: WheelEvent) => {
       if (event.ctrlKey) return;
       if (Math.abs(event.deltaY) < 1 && Math.abs(event.deltaX) < 1) return;
       const target = event.target;
       if (target instanceof Element && target.closest('[role="dialog"]')) return;
-      markBrowsing();
+      scheduleCheck("wheel");
     };
-    const handleTouchMove = () => {
-      markBrowsing();
-    };
+    const handleTouchMove = () => scheduleCheck("touchmove");
     const handlePointerDown = (event: PointerEvent) => {
       if (event.pointerType !== "mouse") return;
       const target = event.target;
@@ -1811,17 +1957,18 @@ export function Reader({ book }: { book: DocumentDetail }) {
             (target === root ||
               target === document.body ||
               target === document.documentElement);
-      if (nearScrollbar) markBrowsing();
+      if (nearScrollbar) scheduleCheck("scrollbar-drag");
     };
     window.addEventListener("wheel", handleWheel, { passive: true });
     window.addEventListener("touchmove", handleTouchMove, { passive: true });
     document.addEventListener("pointerdown", handlePointerDown, true);
     return () => {
+      window.clearTimeout(timer);
       window.removeEventListener("wheel", handleWheel);
       window.removeEventListener("touchmove", handleTouchMove);
       document.removeEventListener("pointerdown", handlePointerDown, true);
     };
-  }, [playbackActive, setBrowsing]);
+  }, [playbackActive, pdfDocumentView, globalSentence, setBrowsing]);
 
   // Manual navigation while idle still writes sentence-level progress.
   const reportPosition = player.reportPosition;
@@ -1851,8 +1998,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
     const element = document.querySelector<HTMLElement>(
       `[data-sentence-global="${globalSentence}"]`,
     );
-    element?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [autoScroll, globalSentence, isUserBrowsing, mode]);
+    if (element) {
+      markProgrammaticScroll();
+      element.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  }, [autoScroll, globalSentence, isUserBrowsing, mode, markProgrammaticScroll]);
 
   const selectVoice = (next: string) => {
     player.setVoiceId(next);
@@ -1864,10 +2014,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
   };
 
   const toggleAutoScroll = () => {
-    setAutoScroll((previous) => {
-      window.localStorage.setItem("shaberu.autoscroll", String(!previous));
-      return !previous;
-    });
+    const next = !autoScroll;
+    setAutoScroll(next);
+    window.localStorage.setItem("shaberu.autoscroll", String(next));
+    if (next) {
+      // Re-enabling auto-scroll immediately resumes tracking from the active
+      // spoken word and page: the follow effects (viewer micro-scroll in PDF
+      // modes, sentence centering in Clean Text View) do the actual scrolling.
+      setBrowsing(false);
+      markProgrammaticScroll();
+    }
   };
 
   const autoVoiceFor = useCallback(
@@ -1932,6 +2088,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     setCurrentPage(clamped);
     if (mode === "clean") {
       window.setTimeout(() => {
+        markProgrammaticScroll();
         document.getElementById(`page-${clamped}`)?.scrollIntoView({
           behavior: "smooth",
           block: "start",
@@ -1962,27 +2119,15 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   const scrollToActiveReading = useCallback(() => {
     setBrowsing(false);
+    setChromeHidden(false);
     if (!providerActive) return;
     const targetPage = player.currentPage;
     const targetSentence = Math.max(player.currentSentenceIndex ?? 0, 0);
     setCurrentPage(targetPage);
-    const prefersPdf = mode === "page" && Boolean(pdfSource);
-    if (prefersPdf) {
-      let attempts = 0;
-      const scrollToPdf = () => {
-        const element = document.querySelector<HTMLElement>(
-          `[data-pdf-page="${targetPage}"]`,
-        );
-        if (element) {
-          element.scrollIntoView({ behavior: "smooth", block: "center" });
-          return;
-        }
-        if (attempts < 24) {
-          attempts += 1;
-          window.setTimeout(scrollToPdf, 60);
-        }
-      };
-      window.setTimeout(scrollToPdf, 100);
+    markProgrammaticScroll();
+    if (mode === "page" && pdfSource) {
+      // The viewer's own follow effect positions the spoken sentence (and the
+      // page window) once auto-follow re-arms — no DOM scrolling from here.
       return;
     }
     const targetIndex = pages.findIndex((entry) => entry.page === targetPage);
@@ -1997,6 +2142,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             ) ?? document.getElementById(`page-${targetPage}`))
           : document.getElementById(`page-${targetPage}`);
       if (element) {
+        markProgrammaticScroll();
         element.scrollIntoView({
           behavior: "smooth",
           block: mode === "clean" ? "center" : "start",
@@ -2010,6 +2156,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
     };
     window.setTimeout(scrollToSentence, 60);
   }, [
+    markProgrammaticScroll,
     mode,
     pages,
     pdfSource,
@@ -2289,24 +2436,68 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   };
 
-  const handlePdfSelection = (
-    text: string,
-    rect: DOMRect,
-    offsets?: Record<string, unknown>,
-  ) => {
-    setPendingSelection({
-      page: displayPage,
-      text,
-      rect: {
-        left: rect.left,
-        top: rect.top,
-        width: rect.width,
-        height: rect.height,
-        bottom: rect.bottom,
-      },
-      offsets: offsets ?? {},
-    });
-  };
+  const handlePdfSelection = useCallback(
+    (
+      text: string,
+      rect: DOMRect,
+      offsets?: Record<string, unknown>,
+    ) => {
+      setPendingSelection({
+        page: displayPage,
+        text,
+        rect: {
+          left: rect.left,
+          top: rect.top,
+          width: rect.width,
+          height: rect.height,
+          bottom: rect.bottom,
+        },
+        offsets: offsets ?? {},
+      });
+    },
+    [displayPage],
+  );
+
+  /** Canonical page text per page, for the viewer's exact selection offsets. */
+  const pageTextFor = useCallback(
+    (page: number) =>
+      String(pages.find((entry) => entry.page === page)?.text ?? ""),
+    [pages],
+  );
+
+  // Scroll-spy from the viewer: the VISIBLE page only. It never mutates the
+  // audio page, never triggers TTS jumps, and never yanks the left rail —
+  // browsing simply updates which page the viewport shows.
+  const handleVisiblePageChange = useCallback(
+    (page: number) => {
+      setCurrentPage(
+        Math.min(Math.max(page, 1), Math.max(totalPages, pdfPageCount, 1)),
+      );
+    },
+    [totalPages, pdfPageCount],
+  );
+
+  // The viewer detected a deliberate scroll carrying the spoken line out of
+  // view: suspend auto-follow (audio keeps playing) and reveal the chrome.
+  const handleSuspensionChange = useCallback(
+    (suspended: boolean) => {
+      if (!suspended) return;
+      setBrowsing(true);
+      setChromeHidden(false);
+    },
+    [setBrowsing],
+  );
+
+  const changePdfViewMode = useCallback(
+    (next: PdfViewMode) => {
+      setPdfViewMode(next);
+      writePdfViewMode(book.id, next);
+      setViewSettingsOpen(false);
+      // A fresh layout mode re-arms following from the spoken position.
+      setBrowsing(false);
+    },
+    [book.id, setBrowsing],
+  );
 
   const removeHighlight = async (highlightId: string) => {
     setAnnotationError(null);
@@ -2400,18 +2591,31 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   return (
     <div
-      className={`reader min-h-screen bg-black pb-28 sm:pb-24 ${
-        timelineOpen ? "lg:pl-[300px]" : ""
-      } ${studyOpen ? "lg:pr-[340px]" : ""}`}
+      className={`reader bg-black ${
+        pdfDocumentView ? "" : "min-h-screen pb-28 sm:pb-24"
+      } ${timelineOpen ? "lg:pl-[300px]" : ""} ${
+        studyOpen ? "lg:pr-[340px]" : ""
+      } ${focusMode ? "reader-focus" : ""} ${
+        chromeHidden ? "reader-chrome-hidden" : ""
+      }`}
     >
-      <header className="sticky top-0 z-30 border-b border-line bg-black/95">
-        <div className="mx-auto flex max-w-3xl items-center gap-1.5 px-3 py-2.5 sm:gap-2 sm:px-4 sm:py-3">
-          <Link href="/" className="icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10" aria-label="Back to library">
+      {/* ONE slim sticky header (h-11 / ~44px): filename + icons + view-mode
+          segment + auto-scroll + view settings + focus, merged from the old
+          two stacked bars so the PDF fills almost the whole screen. */}
+      <header className="reader-header sticky top-0 z-30 border-b border-line bg-black/95">
+        <div className="mx-auto flex h-11 max-w-3xl items-center gap-0.5 px-2 sm:gap-1 sm:px-4">
+          <Link
+            href="/"
+            className="icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8"
+            aria-label="Back to library"
+          >
             <ChevronLeftIcon className="h-4 w-4" />
           </Link>
           <div className="min-w-0 flex-1 px-1">
-            <p className="truncate font-headline text-[13px] font-semibold sm:text-sm">{title}</p>
-            <p className="truncate font-mono text-[10px] tabular-nums text-white/40 sm:text-[11px]">
+            <p className="truncate font-headline text-[12px] font-semibold sm:text-[13px]">
+              {title}
+            </p>
+            <p className="truncate font-mono text-[9px] tabular-nums text-white/40 sm:text-[10px]">
               {providerActive
                 ? `Timeline · ${formatTimelineClock(elapsedSeconds)} / ${formatTimelineClock(timelineTotalSeconds)}`
                 : `${maxPage} pages`}
@@ -2422,14 +2626,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </p>
           </div>
           {offline && (
-            <span className="hidden shrink-0 items-center gap-1 rounded-full border border-line bg-surface-low px-2.5 py-1 font-mono text-[10px] text-tertiary sm:inline-flex">
+            <span className="hidden shrink-0 items-center gap-1 rounded-full border border-line bg-surface-low px-2 py-0.5 font-mono text-[9px] text-tertiary sm:inline-flex">
               <CheckIcon className="h-3 w-3" />
               Offline cached
             </span>
           )}
           <button
             type="button"
-            className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${
+            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
               timelineOpen ? "border-accent/60 text-accent" : ""
             }`}
             aria-label="Reading timeline"
@@ -2441,7 +2645,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <button
             type="button"
             data-tour="reader-bookmark"
-            className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${currentBookmark ? "text-accent" : ""}`}
+            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+              currentBookmark ? "text-accent" : ""
+            }`}
             aria-label={
               currentBookmark
                 ? `Remove bookmark from page ${displayPage}`
@@ -2451,11 +2657,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
             disabled={bookmarkBusy}
             onClick={() => void toggleBookmark()}
           >
-            <BookmarkIcon filled={Boolean(currentBookmark)} className="h-4 w-4" />
+            <BookmarkIcon
+              filled={Boolean(currentBookmark)}
+              className="h-4 w-4"
+            />
           </button>
           <button
             type="button"
-            className={`icon-button h-11 w-11 shrink-0 sm:h-10 sm:w-10 ${
+            className={`icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8 ${
               studyOpen ? "border-accent/60 text-accent" : ""
             }`}
             aria-label="Study assistant: recap and companion"
@@ -2467,71 +2676,227 @@ export function Reader({ book }: { book: DocumentDetail }) {
           >
             <NotesIcon className="h-4 w-4" />
           </button>
-        </div>
-
-        {/* Sticky view toolbar: keep mode switching, TOC, and auto-scroll
-            reachable from any page deep in the book. */}
-        <div className="border-t border-line/60">
-          <div className="mx-auto max-w-3xl px-4">
-            <div className="flex flex-wrap items-center justify-between gap-2 py-2.5 sm:gap-3 sm:py-3">
-              <div
-                data-tour="reader-view-mode"
-                className="inline-flex max-w-full rounded-xl border border-line p-1"
+          {toc.length > 0 && (
+            <button
+              type="button"
+              className="icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8"
+              aria-label="Open table of contents"
+              onClick={() => setTocOpen(true)}
+            >
+              <ListIcon className="h-4 w-4" />
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={toggleAutoScroll}
+            aria-pressed={autoScroll}
+            aria-label="Auto-scroll"
+            title="Auto-scroll"
+            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+              autoScroll ? "border-accent/60 text-accent" : "text-white/60"
+            }`}
+          >
+            <ArrowDownIcon className="h-4 w-4" />
+          </button>
+          <div
+            data-tour="reader-view-mode"
+            className="hidden shrink-0 items-center rounded-xl border border-line p-0.5 sm:inline-flex"
+            role="group"
+            aria-label="Reading view"
+          >
+            {pdfSource && (
+              <button
+                type="button"
+                onClick={() => setMode("page")}
+                aria-label="Document View"
+                title="Document View"
+                className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                  mode === "page"
+                    ? "bg-accent text-white"
+                    : "text-white/60 hover:text-white"
+                }`}
               >
-                {pdfSource && (
-                  <button
-                    type="button"
-                    onClick={() => setMode("page")}
-                    className={`min-h-10 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:py-1.5 ${
-                      mode === "page" ? "bg-accent text-white" : "text-white/60 hover:text-white"
-                    }`}
-                  >
-                    Document View
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => setMode("clean")}
-                  className={`inline-flex min-h-10 items-center gap-1.5 rounded-lg px-3 py-2 text-xs font-medium transition sm:min-h-0 sm:gap-2 sm:py-1.5 ${
-                    mode === "clean" ? "bg-accent text-white" : "text-white/60 hover:text-white"
-                  }`}
-                >
-                  <BookIcon className="h-3.5 w-3.5 shrink-0" />
-                  <span className="whitespace-nowrap">Clean Text View</span>
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {toc.length > 0 && (
-                  <button
-                    type="button"
-                    onClick={() => setTocOpen(true)}
-                    className="chip hidden sm:inline-flex"
-                    aria-label="Open table of contents"
-                  >
-                    <ListIcon className="h-3.5 w-3.5" />
-                    TOC
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={toggleAutoScroll}
-                  aria-pressed={autoScroll}
-                  className={`chip min-h-11 sm:min-h-0 ${
-                    autoScroll ? "border-accent/60 text-accent" : "text-white/60"
-                  }`}
-                >
-                  <ArrowDownIcon className="h-3.5 w-3.5" />
-                  Auto-scroll
-                </button>
-              </div>
-            </div>
+                Doc
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setMode("clean")}
+              aria-label="Clean Text View"
+              title="Clean Text View"
+              className={`rounded-lg px-2 py-1 text-[11px] font-medium transition ${
+                mode === "clean"
+                  ? "bg-accent text-white"
+                  : "text-white/60 hover:text-white"
+              }`}
+            >
+              Text
+            </button>
           </div>
+          {/* View settings: page layout modes (persisted per document) plus,
+              on mobile, the controls that are inline on desktop. */}
+          <div className="relative shrink-0" ref={viewSettingsRef}>
+            <button
+              type="button"
+              className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+                viewSettingsOpen ? "border-accent/60 text-accent" : ""
+              }`}
+              aria-label="View settings"
+              aria-expanded={viewSettingsOpen}
+              onClick={() => setViewSettingsOpen((open) => !open)}
+            >
+              <SlidersIcon className="h-4 w-4" />
+            </button>
+            {viewSettingsOpen && (
+              <div className="absolute right-0 top-full z-50 mt-1 w-60 rounded-xl border border-line bg-black p-2 shadow-2xl">
+                <p className="px-1.5 pb-1.5 font-mono text-[9px] uppercase tracking-[0.16em] text-white/40">
+                  Page layout
+                </p>
+                <div
+                  className="flex flex-col gap-1"
+                  role="group"
+                  aria-label="PDF layout mode"
+                >
+                  {(
+                    [
+                      {
+                        id: "single",
+                        label: "Single Page",
+                        hint: "One page fitted to the screen",
+                      },
+                      {
+                        id: "vertical",
+                        label: "Vertical Scroll",
+                        hint: "Continuous, windowed PDF",
+                      },
+                      {
+                        id: "swipe",
+                        label: "Horizontal Swipe",
+                        hint: "Side-by-side page track",
+                      },
+                    ] as Array<{ id: PdfViewMode; label: string; hint: string }>
+                  ).map((option) => (
+                    <button
+                      key={option.id}
+                      type="button"
+                      aria-pressed={pdfViewMode === option.id}
+                      onClick={() => changePdfViewMode(option.id)}
+                      className={`rounded-lg border px-2.5 py-1.5 text-left text-[11px] font-medium transition ${
+                        pdfViewMode === option.id
+                          ? "border-accent bg-accent/10 text-accent"
+                          : "border-line text-white/70 hover:border-accent/50 hover:text-white"
+                      }`}
+                    >
+                      {option.label}
+                      <span className="mt-0.5 block text-[9px] font-normal text-white/40">
+                        {option.hint}
+                      </span>
+                    </button>
+                  ))}
+                </div>
+                <div className="sm:hidden">
+                  <div className="mt-2 border-t border-line/60 pt-2">
+                    <p className="px-1.5 pb-1.5 font-mono text-[9px] uppercase tracking-[0.16em] text-white/40">
+                      View
+                    </p>
+                    <div className="flex items-center gap-1 px-1">
+                      {pdfSource && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setMode("page");
+                            setViewSettingsOpen(false);
+                          }}
+                          aria-pressed={mode === "page"}
+                          className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                            mode === "page"
+                              ? "border-accent bg-accent/10 text-accent"
+                              : "border-line text-white/70 hover:text-white"
+                          }`}
+                        >
+                          Document
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMode("clean");
+                          setViewSettingsOpen(false);
+                        }}
+                        aria-pressed={mode === "clean"}
+                        className={`rounded-lg border px-2.5 py-1 text-[11px] font-medium transition ${
+                          mode === "clean"
+                            ? "border-accent bg-accent/10 text-accent"
+                            : "border-line text-white/70 hover:text-white"
+                        }`}
+                      >
+                        Clean text
+                      </button>
+                    </div>
+                  </div>
+                  <div className="mt-2 flex flex-col gap-1 border-t border-line/60 pt-2">
+                    {toc.length > 0 && (
+                      <button
+                        type="button"
+                        className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
+                        onClick={() => {
+                          setTocOpen(true);
+                          setViewSettingsOpen(false);
+                        }}
+                      >
+                        <ListIcon className="h-3.5 w-3.5" />
+                        Table of contents
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
+                      onClick={() => {
+                        void toggleBookmark();
+                        setViewSettingsOpen(false);
+                      }}
+                    >
+                      <BookmarkIcon
+                        filled={Boolean(currentBookmark)}
+                        className="h-3.5 w-3.5"
+                      />
+                      {currentBookmark ? "Remove bookmark" : "Bookmark page"}
+                    </button>
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
+                      onClick={() => {
+                        if (studyOpen) setStudyOpen(false);
+                        else openStudy("recap");
+                        setViewSettingsOpen(false);
+                      }}
+                    >
+                      <NotesIcon className="h-3.5 w-3.5" />
+                      Study assistant
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+          <button
+            type="button"
+            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+              focusMode ? "border-accent/60 text-accent" : ""
+            }`}
+            aria-label={focusMode ? "Exit focus mode" : "Focus mode: full-reading view"}
+            aria-pressed={focusMode}
+            onClick={() => setFocusMode((on) => !on)}
+          >
+            <FocusIcon className="h-4 w-4" />
+          </button>
         </div>
       </header>
 
       <main
-        className="mx-auto max-w-3xl px-4"
+        className={`mx-auto max-w-3xl px-4 ${
+          pdfDocumentView ? "reader-page-main" : ""
+        }`}
         onMouseUp={captureCleanSelection}
         onTouchEnd={captureCleanSelection}
       >
@@ -2646,8 +3011,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
             })}
           </div>
         ) : pdfSource ? (
-          <article className="pb-8 pt-2">
-            <div className="mb-4 flex items-center justify-between">
+          /* Slim shell: a small top gap + tight meta row, then the viewer
+             fills the remaining height (internal scrolling per layout mode). */
+          <article className="flex min-h-0 flex-1 flex-col pb-2 pt-1">
+            <div className="mb-2 flex shrink-0 items-center justify-between">
               <span className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/30">
                 Page <OdometerNumber value={displayPage} /> of{" "}
                 <OdometerNumber value={maxPage} />
@@ -2663,22 +3030,28 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 )}
               </span>
             </div>
-            <PdfViewer
-              url={pdfSource}
-              withAuth={pdfUrl?.startsWith("/") ?? false}
-              pageNumber={displayPage}
-              activeSentence={activePdfSentence}
-              autoScroll={autoScroll && !isUserBrowsing}
-              onPageCount={setPdfPageCount}
-              pageText={pageText}
-              highlights={highlights}
-              searchTerm={
-                activeMatch && activeMatch.page === displayPage
-                  ? searchQuery
-                  : null
-              }
-              onTextSelect={handlePdfSelection}
-            />
+            <div className="min-h-0 flex-1">
+              <PdfViewer
+                url={pdfSource}
+                withAuth={pdfUrl?.startsWith("/") ?? false}
+                pageNumber={displayPage}
+                viewMode={pdfViewMode}
+                documentId={book.id}
+                activeSentence={activePdfSentence}
+                autoScroll={autoScroll && !isUserBrowsing}
+                onPageCount={setPdfPageCount}
+                pageTextFor={pageTextFor}
+                highlights={highlights}
+                searchTerm={
+                  activeMatch && activeMatch.page === displayPage
+                    ? searchQuery
+                    : null
+                }
+                onTextSelect={handlePdfSelection}
+                onVisiblePageChange={handleVisiblePageChange}
+                onSuspensionChange={handleSuspensionChange}
+              />
+            </div>
           </article>
         ) : (
           <article className="pb-8 pt-2">
@@ -2745,16 +3118,47 @@ export function Reader({ book }: { book: DocumentDetail }) {
           transport | flex-1 scrubber + page | speed | more — via display:
           contents on the controls wrapper, so the same nodes interleave
           around the scrubber without duplication. */}
-      <div className="fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
+      {/* Focus-mode exit affordance (the header collapses in focus mode). */}
+      {focusMode && (
+        <button
+          type="button"
+          className="fixed right-2 top-2 z-50 inline-flex h-9 items-center gap-1.5 rounded-full border border-line bg-black/90 px-3 text-[11px] font-medium text-white/70 shadow-2xl transition hover:border-accent/60 hover:text-accent sm:right-3"
+          aria-label="Exit focus mode"
+          onClick={() => setFocusMode(false)}
+        >
+          <FocusIcon className="h-3.5 w-3.5" />
+          Exit focus
+        </button>
+      )}
+      {/* Auto-hidden chrome: tapping either edge strip reveals it again. */}
+      {chromeHidden && !focusMode && (
+        <>
+          <button
+            type="button"
+            aria-label="Show reader controls"
+            className="fixed inset-x-0 top-0 z-40 h-5 cursor-default"
+            onClick={() => setChromeHidden(false)}
+          />
+          <button
+            type="button"
+            aria-label="Show reader controls"
+            className="fixed inset-x-0 bottom-0 z-40 h-5 cursor-default"
+            onClick={() => setChromeHidden(false)}
+          />
+        </>
+      )}
+      <div className="reader-dock fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
         <div
           className={`w-full px-3 sm:px-6 ${
             timelineOpen ? "lg:pl-[300px]" : ""
           } ${studyOpen ? "lg:pr-[340px]" : ""}`}
         >
-          <div className="flex flex-col gap-1.5 sm:h-16 sm:flex-row sm:items-center sm:gap-1.5">
+          {/* Compact dock: ~52px single row on desktop, tight two-tier on
+              mobile (focus mode collapses the mobile scrubber tier). */}
+          <div className="flex flex-col gap-1 sm:h-[52px] sm:flex-row sm:items-center sm:gap-1.5">
             {/* Timeline scrubber + page position: top tier on mobile, inline
                 flex-1 region on desktop (order-5, between transport and speed). */}
-            <div className="order-1 flex min-w-0 items-center gap-2 pt-1.5 sm:order-5 sm:flex-1 sm:pt-0">
+            <div className="reader-dock-scrubber order-1 flex min-w-0 items-center gap-2 pt-1 sm:order-5 sm:flex-1 sm:pt-0">
               <div
                 className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-variant/60"
                 role="progressbar"
@@ -2779,7 +3183,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             {/* Controls: evenly spaced 44px-target row on mobile; dissolves
                 into the desktop row (sm:contents) so avatar/transport/speed/
                 more interleave around the scrubber by order. */}
-            <div className="order-2 flex items-center justify-between gap-1 pb-1 sm:contents">
+            <div className="order-2 flex items-center justify-between gap-1 pb-0.5 sm:contents">
               <VoicePicker
                 selectedId={player.voiceId}
                 onSelect={player.setVoiceId}

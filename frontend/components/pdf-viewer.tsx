@@ -1,13 +1,26 @@
 "use client";
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { Document, Page, pdfjs } from "react-pdf";
 
 import "react-pdf/dist/Page/AnnotationLayer.css";
 import "react-pdf/dist/Page/TextLayer.css";
 
+import { ChevronLeftIcon, ChevronRightIcon } from "@/components/icons";
 import { useAppearance } from "@/components/appearance-provider";
-import { getRequestHeaders } from "@/lib/identity";
+import {
+  MAX_PAGE_WIDTH,
+  computeWindowRange,
+  fitPageWidth,
+  isManualScrollTimestamp,
+  microScrollDelta,
+  pageAtOffset,
+  readingBand,
+  READING_BAND_TOP_FRACTION,
+  shouldSuspendFollow,
+  type PageGeometry,
+  type PdfViewMode,
+} from "@/lib/pdf-view";
 import { pdfThemeClass as resolvePdfThemeClass } from "@/lib/appearance";
 import {
   highlightColorMeta,
@@ -16,6 +29,7 @@ import {
   normalizePageText,
   selectionPageRange,
 } from "@/lib/annotations";
+import { getRequestHeaders } from "@/lib/identity";
 import {
   getActiveWord,
   subscribeActiveWord,
@@ -58,31 +72,21 @@ interface HighlightRect {
   height: number;
 }
 
-interface PdfViewerProps {
-  /** Absolute URL of the PDF (signed Supabase URL or the API proxy). */
-  url: string;
-  /** Send Shaberu identity headers; only needed for the API proxy URL. */
-  withAuth: boolean;
-  pageNumber: number;
-  /** Sentence currently being spoken, or null when paused. */
-  activeSentence: string | null;
-  autoScroll: boolean;
-  onPageCount?: (count: number) => void;
-  /** Canonical page text from the document pages, for exact offsets. */
-  pageText?: string | null;
-  /** Saved highlights for the document; only this page's are rendered. */
-  highlights?: Highlight[];
-  /** Active in-book search term to highlight on the rendered page. */
-  searchTerm?: string | null;
-  /** Called when the reader selects text inside the PDF page. */
-  onTextSelect?: (
-    text: string,
-    rect: DOMRect,
-    offsets?: Record<string, unknown>,
-  ) => void;
+interface PageViewportSize {
+  width: number;
+  height: number;
 }
 
+/** Gap (px) between pages in Vertical Scroll / Horizontal Swipe modes. */
+const PAGE_GAP = 8;
+/** Pages mounted around the visible window (vertical + horizontal buffers). */
+const PAGE_BUFFER = 1;
+/** Cooldown before a gesture may suspend auto-follow (lib constant shared). */
+const SCROLL_COOLDOWN_MS = 600;
+
 const DEFAULT_WIDTH = 680;
+
+const NO_PAGE_TEXT = (): string => "";
 
 function requestPath(url: string): string {
   try {
@@ -259,10 +263,7 @@ function locateTextRange(
     : null;
 }
 
-function normalizedRangeRects(
-  range: Range,
-  frame: DOMRect,
-): HighlightRect[] {
+function normalizedRangeRects(range: Range, frame: DOMRect): HighlightRect[] {
   if (frame.width <= 0 || frame.height <= 0) return [];
   const rects: HighlightRect[] = [];
   const seen = new Set<string>();
@@ -306,67 +307,567 @@ function matchRects(layout: PdfLayout | null, text: string | null | undefined): 
   return [];
 }
 
+/** Build the character-box layout for one page from its text content. */
+function buildLayout(
+  pageSize: { width: number; height: number } | null,
+  textItems: PdfTextItem[],
+): PdfLayout | null {
+  if (!pageSize || textItems.length === 0) return null;
+
+  let normalized = "";
+  const owners: number[] = [];
+  const boxes: HighlightRect[] = [];
+  const charBoxes: HighlightRect[] = [];
+  const charBox = (
+    box: HighlightRect,
+    charIndex: number,
+    charCount: number,
+  ): HighlightRect => {
+    const startFraction = charIndex / Math.max(charCount, 1);
+    const endFraction = (charIndex + 1) / Math.max(charCount, 1);
+    return {
+      left: box.left + box.width * startFraction,
+      top: box.top,
+      width: box.width * (endFraction - startFraction),
+      height: box.height,
+    };
+  };
+
+  textItems.forEach((item, index) => {
+    if (typeof item.str !== "string" || !item.str) return;
+    const transform = item.transform ?? [];
+    const x = transform[4] ?? 0;
+    const y = transform[5] ?? 0;
+    const fontHeight =
+      Math.hypot(transform[2] ?? 0, transform[3] ?? 0) ||
+      Math.abs(transform[3] ?? 10);
+    const box: HighlightRect = {
+      left: (x / pageSize.width) * 100,
+      top: ((pageSize.height - y - fontHeight) / pageSize.height) * 100,
+      width: ((item.width ?? 0) / pageSize.width) * 100,
+      height: ((fontHeight * 1.25) / pageSize.height) * 100,
+    };
+    boxes[index] = box;
+
+    const chars = item.str;
+    for (let charIndex = 0; charIndex < chars.length; charIndex += 1) {
+      const character = chars[charIndex];
+      if (/\s/.test(character)) {
+        if (normalized.endsWith(" ")) continue;
+        normalized += " ";
+      } else {
+        normalized += character;
+      }
+      owners.push(index);
+      charBoxes.push(charBox(box, charIndex, chars.length));
+    }
+    if (!normalized.endsWith(" ")) {
+      normalized += " ";
+      owners.push(index);
+      const endWidth = Math.max(box.width / Math.max(chars.length, 1), 0.01);
+      charBoxes.push({
+        left: box.left + box.width,
+        top: box.top,
+        width: endWidth,
+        height: box.height,
+      });
+    }
+  });
+
+  return {
+    haystack: normalized.toLowerCase(),
+    owners,
+    boxes,
+    charBoxes,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// One PDF page: canvas + text layer + ITS OWN highlight overlay, wrapped in a
+// position:relative frame keyed by `${documentId}-${pageNumber}`. Saved
+// highlights, the search match, the sentence tint and the spoken-word pill all
+// render strictly inside this wrapper, so a stale rect can never survive a
+// page/scale change or stack onto a neighbouring page.
+// ---------------------------------------------------------------------------
+
+interface PdfPageSurfaceProps {
+  documentProxy: PdfDocumentProxy | null;
+  pageNumber: number;
+  pageKey: string;
+  width: number;
+  /** Fixed rendered height (px); omitted lets the page size itself. */
+  height?: number;
+  pdfThemeClass: string;
+  highlights: Highlight[];
+  pageTextFor: (pageNumber: number) => string;
+  searchTerm: string | null;
+  /** Non-null only on the page being narrated — exactly ONE cursor at a time. */
+  activeSentence: string | null;
+  onTextSelect?: (
+    text: string,
+    rect: DOMRect,
+    offsets?: Record<string, unknown>,
+  ) => void;
+}
+
+const PdfPageSurface = memo(function PdfPageSurface({
+  documentProxy,
+  pageNumber,
+  pageKey,
+  width,
+  height,
+  pdfThemeClass,
+  highlights,
+  pageTextFor,
+  searchTerm,
+  activeSentence,
+  onTextSelect,
+}: PdfPageSurfaceProps) {
+  const frameRef = useRef<HTMLDivElement | null>(null);
+  const [textItems, setTextItems] = useState<PdfTextItem[]>([]);
+  const [pageSize, setPageSize] = useState<{
+    width: number;
+    height: number;
+  } | null>(null);
+  const wordPillRef = useRef<HTMLSpanElement | null>(null);
+  const sentenceMapRef = useRef<{
+    start: number;
+    words: Array<[number, number]>;
+  } | null>(null);
+
+  useEffect(() => {
+    if (!documentProxy) {
+      setTextItems([]);
+      return;
+    }
+    let cancelled = false;
+    setTextItems([]);
+    documentProxy
+      .getPage(pageNumber)
+      .then((page) => page.getTextContent())
+      .then((content) => {
+        if (!cancelled) setTextItems(content.items ?? []);
+      })
+      .catch(() => {
+        if (!cancelled) setTextItems([]);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [documentProxy, pageNumber]);
+
+  const layout = useMemo(
+    () => buildLayout(pageSize, textItems),
+    [pageSize, textItems],
+  );
+  const rects = useMemo(
+    () => matchRects(layout, activeSentence),
+    [activeSentence, layout],
+  );
+  const sentenceRects = useMemo(() => clampSentenceRects(rects), [rects]);
+
+  const savedRects = useMemo(() => {
+    const result: Array<{ rect: HighlightRect; color: string; id: string }> = [];
+    const canonicalHaystack = normalizePageText(
+      pageTextFor(pageNumber) ?? "",
+    ).toLowerCase();
+    const layoutMatchesPage =
+      !canonicalHaystack || !layout || canonicalHaystack === layout.haystack;
+    for (const highlight of highlights) {
+      if (highlight.page_number !== pageNumber) continue;
+      const offsets = highlight.offsets ?? {};
+      // Prefer the exact DOM Range rectangles captured when the reader saved
+      // the phrase; fall back to offset-derived item boxes and then legacy
+      // text matching for rows saved before exact geometry was stored.
+      let boxes: HighlightRect[] = storedRects(offsets);
+      if (boxes.length === 0) {
+        const sentenceScoped = highlightSentenceScope(offsets) !== null;
+        const interval = highlightIntervalFromOffsets(offsets);
+        if (
+          !sentenceScoped &&
+          layout &&
+          interval &&
+          layoutMatchesPage &&
+          interval.end <= layout.haystack.length
+        ) {
+          boxes = rectsForRange(layout, interval.start, interval.end);
+        }
+      }
+      if (boxes.length === 0) {
+        boxes = matchRects(layout, highlight.text);
+      }
+      for (const rect of boxes) {
+        result.push({ rect, color: highlight.color, id: highlight.id });
+      }
+    }
+    return result;
+  }, [highlights, layout, pageNumber, pageTextFor]);
+
+  const searchRects = useMemo(
+    () => matchRects(layout, searchTerm),
+    [layout, searchTerm],
+  );
+
+  // Map the active sentence onto this page's layout so the word pill can be
+  // positioned by direct DOM writes (zero React re-renders per word).
+  useEffect(() => {
+    if (layout && activeSentence) {
+      const needle = activeSentence.replace(/\s+/g, " ").trim().toLowerCase();
+      const start = needle ? layout.haystack.indexOf(needle) : -1;
+      if (start >= 0) {
+        const words: Array<[number, number]> = [];
+        const wordRe = /\S+/g;
+        let match: RegExpExecArray | null;
+        while ((match = wordRe.exec(needle)) !== null) {
+          words.push([match.index, match.index + match[0].length]);
+        }
+        sentenceMapRef.current = { start, words };
+        return;
+      }
+    }
+    sentenceMapRef.current = null;
+  }, [layout, activeSentence]);
+
+  useEffect(() => {
+    if (!activeSentence) return;
+    const apply = (position: ActiveWordPosition | null) => {
+      const pill = wordPillRef.current;
+      if (!pill) return;
+      const map = sentenceMapRef.current;
+      let box: HighlightRect | null = null;
+      if (
+        position &&
+        map &&
+        layout &&
+        position.page === pageNumber &&
+        position.wordIndex >= 0 &&
+        position.wordIndex < map.words.length
+      ) {
+        const [wordStart, wordEnd] = map.words[position.wordIndex];
+        const wordRects = rectsForRange(
+          layout,
+          map.start + wordStart,
+          map.start + wordEnd,
+        );
+        if (wordRects.length > 0) box = wordRects[0];
+      }
+      if (!box) {
+        pill.style.opacity = "0";
+        return;
+      }
+      pill.style.left = `${box.left}%`;
+      pill.style.top = `${box.top}%`;
+      pill.style.width = `${box.width}%`;
+      pill.style.height = `${box.height}%`;
+      pill.style.opacity = "1";
+    };
+    apply(getActiveWord());
+    return subscribeActiveWord(apply);
+  }, [layout, pageNumber, activeSentence]);
+
+  const handleMouseUp = useCallback(() => {
+    if (!onTextSelect) return;
+    const selection = window.getSelection();
+    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
+    const text = selection.toString().replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const frame = frameRef.current;
+    if (!frame) return;
+    const anchor = selection.anchorNode;
+    const anchorElement =
+      anchor?.nodeType === Node.TEXT_NODE
+        ? anchor.parentElement
+        : (anchor as Element | null);
+    if (!anchorElement || !frame.contains(anchorElement)) return;
+    const range = selection.getRangeAt(0);
+    const bounds = range.getBoundingClientRect();
+    const frameRect = frame.getBoundingClientRect();
+    const offsets: Record<string, unknown> = {};
+    let selectionRects: HighlightRect[] = [];
+    if (frameRect.width > 0 && frameRect.height > 0) {
+      selectionRects = normalizedRangeRects(range, frameRect);
+      const target: HighlightRect = {
+        left: ((bounds.left - frameRect.left) / frameRect.width) * 100,
+        top: ((bounds.top - frameRect.top) / frameRect.height) * 100,
+        width: (bounds.width / frameRect.width) * 100,
+        height: (bounds.height / frameRect.height) * 100,
+      };
+      const located = locateTextRange(layout, text, target);
+      const pageText = pageTextFor(pageNumber);
+      const canonical = pageText
+        ? selectionPageRange(frame, range, pageText)
+        : null;
+      if (canonical) {
+        offsets.start = canonical.start;
+        offsets.end = canonical.end;
+        offsets.start_offset = canonical.start;
+        offsets.end_offset = canonical.end;
+      } else if (located) {
+        offsets.start = located.start;
+        offsets.end = located.end;
+        offsets.start_offset = located.start;
+        offsets.end_offset = located.end;
+      }
+      if (selectionRects.length === 0 && located) selectionRects = located.rects;
+    }
+    offsets.rects = selectionRects;
+    onTextSelect(text, bounds, offsets);
+  }, [onTextSelect, layout, pageTextFor, pageNumber]);
+
+  const surfaceStyle = useMemo(
+    () =>
+      ({
+        width,
+        ...(height ? { height } : null),
+      }) as React.CSSProperties,
+    [width, height],
+  );
+
+  return (
+    <div
+      ref={frameRef}
+      data-pdf-page={pageNumber}
+      data-pdf-page-key={pageKey}
+      className="pdf-page-frame relative overflow-hidden rounded-xl border border-line shadow-2xl"
+      style={surfaceStyle}
+      onMouseUp={handleMouseUp}
+      onTouchEnd={handleMouseUp}
+    >
+      {/* Theme filters wrap only the rendered PDF page so the highlight
+          overlay below is never inverted or washed out. */}
+      <div className={`relative w-fit ${pdfThemeClass}`}>
+        <Page
+          pageNumber={pageNumber}
+          width={width}
+          renderTextLayer={true}
+          renderAnnotationLayer={false}
+          onLoadSuccess={(page) => {
+            const loaded = page as unknown as {
+              originalWidth?: number;
+              originalHeight?: number;
+              width: number;
+              height: number;
+            };
+            setPageSize({
+              width: loaded.originalWidth ?? loaded.width ?? width,
+              height: loaded.originalHeight ?? loaded.height ?? height ?? width,
+            });
+          }}
+          loading={
+            <div
+              className="animate-pulse bg-white/10"
+              style={{ width, height: height ?? Math.round(width * 1.3) }}
+            />
+          }
+        />
+      </div>
+      <div
+        className="pdf-highlight-layer pointer-events-none absolute inset-0"
+        aria-hidden="true"
+      >
+        {savedRects.map((entry, index) => {
+          const meta = highlightColorMeta(entry.color);
+          return (
+            <span
+              key={`${entry.id}-${index}`}
+              data-pdf-saved-highlight={entry.id}
+              className="pdf-highlight-rect absolute"
+              style={{
+                left: `${entry.rect.left}%`,
+                top: `${entry.rect.top}%`,
+                width: `${entry.rect.width}%`,
+                height: `${entry.rect.height}%`,
+                minWidth: "0.4%",
+                minHeight: "0.6%",
+                backgroundColor: meta.strong,
+                boxShadow: `inset 0 -2px 0 ${meta.accent}`,
+              }}
+            />
+          );
+        })}
+        {searchRects.map((rect, index) => (
+          <span
+            key={`search-${index}`}
+            data-pdf-search-highlight={index === 0 ? "active" : undefined}
+            className="pdf-highlight-rect absolute"
+            style={{
+              left: `${rect.left}%`,
+              top: `${rect.top}%`,
+              width: `${rect.width}%`,
+              height: `${rect.height}%`,
+              minWidth: "0.4%",
+              minHeight: "0.6%",
+              backgroundColor: "rgba(250, 204, 21, 0.46)",
+              boxShadow: "inset 0 -2px 0 rgba(202, 138, 4, 0.95)",
+            }}
+          />
+        ))}
+        {/* Active sentence: a filled translucent tint in the user's cursor
+            color (the Clean-Text-view visual language), with overlapping line
+            boxes clamped so adjacent lines never create double seams. No
+            hollow wireframe borders. */}
+        {activeSentence &&
+          sentenceRects.map((rect, index) => (
+            <span
+              key={`sentence-${index}`}
+              data-pdf-cursor-sentence="true"
+              data-pdf-highlight={index === 0 ? "active" : undefined}
+              className="pdf-cursor-sentence absolute"
+              style={{
+                left: `${rect.left}%`,
+                top: `${rect.top}%`,
+                width: `${rect.width}%`,
+                height: `${rect.height}%`,
+                minWidth: "0.4%",
+                minHeight: "0.6%",
+              }}
+            />
+          ))}
+        {/* Active spoken word: a brighter filled pill positioned by direct
+            DOM writes from the word-highlight subscription. */}
+        {activeSentence && (
+          <span
+            ref={wordPillRef}
+            className="pdf-cursor-word absolute"
+            style={{ left: 0, top: 0, width: 0, height: 0, opacity: 0 }}
+          />
+        )}
+      </div>
+    </div>
+  );
+});
+
+// ---------------------------------------------------------------------------
+// PdfViewer: the three Document View layout modes sharing one document load.
+//
+//   single   — exactly one page fitted to the viewport, Prev/Next + arrows;
+//   vertical — the default true continuous PDF: pre-sized placeholder divs
+//              from measured page dimensions, real canvases mounted only for
+//              the visible window ± buffer (windowed virtualization);
+//   swipe    — horizontal snap track (snap-x snap-mandatory), current ± 1
+//              mounted, edge < / > buttons + ArrowLeft / ArrowRight.
+//
+// Scrolling only ever reports the VISIBLE page (onVisiblePageChange); the
+// audio page (activeSentence / pageNumber) is owned by the reader and is
+// never mutated by scrolling. Every programmatic scroll stamps
+// lastProgrammaticAtRef so the browser's own scroll events from auto-follow
+// can't be misread as "the user scrolled away".
+// ---------------------------------------------------------------------------
+
+export interface PdfViewerProps {
+  /** Absolute URL of the PDF (signed Supabase URL or the API proxy). */
+  url: string;
+  /** Send Shaberu identity headers; only needed for the API proxy URL. */
+  withAuth: boolean;
+  /** Target page: the spoken page while following, the reader's page while browsing. */
+  pageNumber: number;
+  /** Layout mode (persisted per document by the reader). */
+  viewMode: PdfViewMode;
+  /** Document id — page wrappers are keyed `${documentId}-${pageNumber}`. */
+  documentId: string;
+  /** Sentence currently being spoken on ``pageNumber``, else null. */
+  activeSentence: string | null;
+  autoScroll: boolean;
+  onPageCount?: (count: number) => void;
+  /** Canonical page text per page, for exact selection offsets. */
+  pageTextFor?: (pageNumber: number) => string;
+  /** Saved highlights for the document; each surface renders its own page's. */
+  highlights?: Highlight[];
+  /** Active in-book search term to highlight on the rendered page. */
+  searchTerm?: string | null;
+  /** Called when the reader selects text inside a PDF page. */
+  onTextSelect?: (
+    text: string,
+    rect: DOMRect,
+    offsets?: Record<string, unknown>,
+  ) => void;
+  /** Scroll-spy: the page currently scrolled into view (never the audio page). */
+  onVisiblePageChange?: (page: number) => void;
+  /** The user deliberately scrolled the spoken line out of view. */
+  onSuspensionChange?: (suspended: boolean) => void;
+}
+
 export function PdfViewer({
   url,
   withAuth,
   pageNumber,
+  viewMode,
+  documentId,
   activeSentence,
   autoScroll,
   onPageCount,
-  pageText,
+  pageTextFor = NO_PAGE_TEXT,
   highlights = [],
   searchTerm = null,
   onTextSelect,
+  onVisiblePageChange,
+  onSuspensionChange,
 }: PdfViewerProps) {
   const { settings: appearance } = useAppearance();
   const pdfThemeClass = resolvePdfThemeClass(
     appearance.theme,
     appearance.applyThemeToPdf,
   );
-  const containerRef = useRef<HTMLDivElement | null>(null);
-  const highlightRef = useRef<HTMLDivElement | null>(null);
-  // Spoken-word pill driven by direct DOM writes from the word-highlight
-  // pub/sub (zero React re-renders per word), plus a per-sentence map of the
-  // active sentence's haystack offset and word character ranges.
-  const wordPillRef = useRef<HTMLSpanElement | null>(null);
-  const sentenceMapRef = useRef<{
-    start: number;
-    words: Array<[number, number]>;
-  } | null>(null);
+  const dataPdfTheme = appearance.applyThemeToPdf ? appearance.theme : "none";
+
+  const rootRef = useRef<HTMLDivElement | null>(null);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+  const trackRef = useRef<HTMLDivElement | null>(null);
+  const lastProgrammaticAtRef = useRef<number | null>(null);
+  const visiblePageRef = useRef(pageNumber);
+
   const [source, setSource] = useState<ArrayBuffer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [document, setDocument] = useState<PdfDocumentProxy | null>(null);
-  const [pageSize, setPageSize] = useState<{ width: number; height: number } | null>(
-    null,
+  const [documentProxy, setDocumentProxy] = useState<PdfDocumentProxy | null>(null);
+  const [numPages, setNumPages] = useState(0);
+  const [box, setBox] = useState<{ width: number; height: number }>({
+    width: DEFAULT_WIDTH,
+    height: 640,
+  });
+  /** Measured viewport sizes for EVERY page (vertical/swipe) — null until ready. */
+  const [pageSizes, setPageSizes] = useState<PageViewportSize[] | null>(null);
+  /** Target page's size for Single Page mode. */
+  const [singleSize, setSingleSize] = useState<PageViewportSize | null>(null);
+  const [verticalWindow, setVerticalWindow] = useState<{
+    start: number;
+    end: number;
+  } | null>(null);
+  const [swipeWindow, setSwipeWindow] = useState<{
+    start: number;
+    end: number;
+  } | null>(null);
+
+  const file = useMemo(() => (source ? { data: source } : null), [source]);
+
+  const pageKeyFor = useCallback(
+    (page: number) => `${documentId}-${page}`,
+    [documentId],
   );
-  const [textItems, setTextItems] = useState<PdfTextItem[]>([]);
-  const [containerWidth, setContainerWidth] = useState(DEFAULT_WIDTH);
-
-  // Clear the previous page's highlight data as soon as the page turns so a
-  // stale highlight never flashes on the newly rendered page.
-  useEffect(() => {
-    setPageSize(null);
-  }, [pageNumber]);
-
-  useEffect(() => {
-    const element = containerRef.current;
-    if (!element || typeof ResizeObserver === "undefined") return;
-    const observer = new ResizeObserver((entries) => {
-      const width = entries[0]?.contentRect.width;
-      if (width && width > 0) setContainerWidth(width);
-    });
-    observer.observe(element);
-    return () => observer.disconnect();
+  const markProgrammatic = useCallback(() => {
+    lastProgrammaticAtRef.current = Date.now();
   }, []);
 
+  const handleDocLoad = useCallback(
+    (pdf: unknown) => {
+      const loaded = pdf as PdfDocumentProxy;
+      setDocumentProxy(loaded);
+      setNumPages(loaded.numPages);
+      onPageCount?.(loaded.numPages);
+    },
+    [onPageCount],
+  );
+
+  // ---- Source fetch ---------------------------------------------------------
   useEffect(() => {
     let cancelled = false;
     setSource(null);
     setLoading(true);
     setError(null);
-    setTextItems([]);
-    setPageSize(null);
+    setPageSizes(null);
+    setSingleSize(null);
+    setVerticalWindow(null);
+    setSwipeWindow(null);
 
     const options: RequestInit = withAuth
       ? { headers: getRequestHeaders(), cache: "no-store" }
@@ -408,297 +909,482 @@ export function PdfViewer({
     };
   }, [url, withAuth]);
 
+  // ---- Shell measurement -----------------------------------------------------
   useEffect(() => {
-    let cancelled = false;
-    if (!document) {
-      setTextItems([]);
-      return;
-    }
-    setTextItems([]);
-    document
-      .getPage(pageNumber)
-      .then((page) => page.getTextContent())
-      .then((content) => {
-        if (!cancelled) setTextItems(content.items ?? []);
-      })
-      .catch(() => {
-        if (!cancelled) setTextItems([]);
-      });
-    return () => {
-      cancelled = true;
-    };
-  }, [document, pageNumber]);
-
-  const layout = useMemo<PdfLayout | null>(() => {
-    if (!pageSize || textItems.length === 0) return null;
-
-    let normalized = "";
-    const owners: number[] = [];
-    const boxes: HighlightRect[] = [];
-    const charBoxes: HighlightRect[] = [];
-    const charBox = (
-      box: HighlightRect,
-      charIndex: number,
-      charCount: number,
-    ): HighlightRect => {
-      const startFraction = charIndex / Math.max(charCount, 1);
-      const endFraction = (charIndex + 1) / Math.max(charCount, 1);
-      return {
-        left: box.left + box.width * startFraction,
-        top: box.top,
-        width: box.width * (endFraction - startFraction),
-        height: box.height,
-      };
-    };
-
-    textItems.forEach((item, index) => {
-      if (typeof item.str !== "string" || !item.str) return;
-      const transform = item.transform ?? [];
-      const x = transform[4] ?? 0;
-      const y = transform[5] ?? 0;
-      const fontHeight =
-        Math.hypot(transform[2] ?? 0, transform[3] ?? 0) ||
-        Math.abs(transform[3] ?? 10);
-      const box: HighlightRect = {
-        left: (x / pageSize.width) * 100,
-        top: ((pageSize.height - y - fontHeight) / pageSize.height) * 100,
-        width: ((item.width ?? 0) / pageSize.width) * 100,
-        height: ((fontHeight * 1.25) / pageSize.height) * 100,
-      };
-      boxes[index] = box;
-
-      const chars = item.str;
-      for (let charIndex = 0; charIndex < chars.length; charIndex += 1) {
-        const character = chars[charIndex];
-        if (/\s/.test(character)) {
-          if (normalized.endsWith(" ")) continue;
-          normalized += " ";
-        } else {
-          normalized += character;
-        }
-        owners.push(index);
-        charBoxes.push(charBox(box, charIndex, chars.length));
-      }
-      if (!normalized.endsWith(" ")) {
-        normalized += " ";
-        owners.push(index);
-        const endWidth = Math.max(box.width / Math.max(chars.length, 1), 0.01);
-        charBoxes.push({
-          left: box.left + box.width,
-          top: box.top,
-          width: endWidth,
-          height: box.height,
-        });
+    const element = rootRef.current;
+    if (!element || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect;
+      if (rect && rect.width > 0) {
+        setBox({ width: rect.width, height: Math.max(rect.height, 320) });
       }
     });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
 
-    return {
-      haystack: normalized.toLowerCase(),
-      owners,
-      boxes,
-      charBoxes,
-    };
-  }, [pageSize, textItems]);
+  // ---- Page geometry ----------------------------------------------------------
+  // Vertical/Swipe need EVERY page's dimensions up front so placeholders are
+  // pre-sized exactly and the scrollbar never jumps; they are fetched in small
+  // batches to stay inside the worker's memory. Single Page only needs the
+  // target page.
+  const needsAllSizes = viewMode === "vertical" || viewMode === "swipe";
+  useEffect(() => {
+    if (!documentProxy || numPages <= 0) return undefined;
+    if (needsAllSizes) {
+      if (pageSizes) return undefined;
+      let cancelled = false;
+      const sizes: PageViewportSize[] = new Array(numPages);
+      const CHUNK = 24;
+      // US Letter at scale 1 — the placeholder fallback if one page's
+      // viewport cannot be measured, so a single odd page can never wedge
+      // the whole continuous view on its loading state.
+      const FALLBACK_SIZE = { width: 612, height: 792 };
+      const run = async () => {
+        for (let start = 1; start <= numPages; start += CHUNK) {
+          const batch: number[] = [];
+          for (
+            let n = start;
+            n < Math.min(start + CHUNK, numPages + 1);
+            n += 1
+          ) {
+            batch.push(n);
+          }
+          const results = await Promise.all(
+            batch.map(async (n) => {
+              try {
+                const page = await documentProxy.getPage(n);
+                const viewport = page.getViewport({ scale: 1 });
+                if (viewport.width > 0 && viewport.height > 0) {
+                  return { width: viewport.width, height: viewport.height };
+                }
+              } catch {
+                // Fall through to the placeholder size for this page.
+              }
+              return FALLBACK_SIZE;
+            }),
+          );
+          if (cancelled) return;
+          results.forEach((size, index) => {
+            sizes[batch[index] - 1] = size;
+          });
+        }
+        if (!cancelled) setPageSizes(sizes);
+      };
+      void run().catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+    if (viewMode === "single") {
+      let cancelled = false;
+      // Keep the previous page's size until the new one lands so page turns
+      // never flash the skeleton (only the first load does).
+      documentProxy
+        .getPage(Math.min(Math.max(pageNumber, 1), numPages))
+        .then((page) => {
+          if (cancelled) return;
+          const viewport = page.getViewport({ scale: 1 });
+          setSingleSize({ width: viewport.width, height: viewport.height });
+        })
+        .catch(() => undefined);
+      return () => {
+        cancelled = true;
+      };
+    }
+    return undefined;
+  }, [documentProxy, numPages, needsAllSizes, viewMode, pageSizes, pageNumber]);
 
-  const rects = useMemo(
-    () => matchRects(layout, activeSentence),
-    [activeSentence, layout],
+  // Vertical geometry: cumulative tops (with the small page gap) and rendered
+  // heights at the current column width.
+  const verticalPageWidth = useMemo(() => {
+    if (!needsAllSizes || !pageSizes) return DEFAULT_WIDTH;
+    return Math.max(Math.min(box.width - 16, MAX_PAGE_WIDTH), 200);
+  }, [needsAllSizes, pageSizes, box.width]);
+
+  const verticalGeometry = useMemo<PageGeometry[] | null>(() => {
+    if (!needsAllSizes || !pageSizes || pageSizes.length === 0) return null;
+    let top = 0;
+    return pageSizes.map((size) => {
+      const safeWidth = Number(size?.width) || 1;
+      const height = Math.max(
+        Math.round((Number(size?.height) || safeWidth) * (verticalPageWidth / safeWidth)),
+        40,
+      );
+      const entry = { top, height };
+      top += height + PAGE_GAP;
+      return entry;
+    });
+  }, [needsAllSizes, pageSizes, verticalPageWidth]);
+
+  const verticalTotalHeight = useMemo(() => {
+    if (!verticalGeometry || verticalGeometry.length === 0) return 0;
+    const last = verticalGeometry[verticalGeometry.length - 1];
+    return last.top + last.height + PAGE_GAP;
+  }, [verticalGeometry]);
+
+  // Swipe geometry: per-page fitted widths + cumulative offsets.
+  const swipeLayout = useMemo(() => {
+    if (viewMode !== "swipe" || !pageSizes || pageSizes.length === 0) return null;
+    const availableWidth = Math.max(box.width - 24, 200);
+    const availableHeight = Math.max(box.height - 24, 240);
+    const widths = pageSizes.map((size) =>
+      fitPageWidth(size, availableWidth, availableHeight),
+    );
+    const offsets: number[] = [];
+    let offset = 0;
+    for (const width of widths) {
+      offsets.push(offset);
+      offset += width + PAGE_GAP;
+    }
+    return { widths, offsets };
+  }, [viewMode, pageSizes, box.width, box.height]);
+
+  // ---- Visible-page reporting (scroll-spy) ------------------------------------
+  const reportVisiblePage = useCallback(
+    (page: number | null) => {
+      if (page === null || page <= 0) return;
+      if (visiblePageRef.current === page) return;
+      visiblePageRef.current = page;
+      onVisiblePageChange?.(page);
+    },
+    [onVisiblePageChange],
   );
 
-  // Seam-free sentence tint: clamp overlapping line boxes so a multi-line
-  // highlight reads as one clean wash (see clampSentenceRects).
-  const sentenceRects = useMemo(() => clampSentenceRects(rects), [rects]);
-
-  // Map the active sentence onto the page layout: its haystack offset plus the
-  // character range of every word. Recomputed per sentence (cheap), so the
-  // per-word pill update below stays a pure direct-DOM write.
+  // ---- Vertical mode: scroll-spy + mount window -------------------------------
   useEffect(() => {
-    if (layout && activeSentence) {
-      const needle = activeSentence.replace(/\s+/g, " ").trim().toLowerCase();
-      const start = needle ? layout.haystack.indexOf(needle) : -1;
-      if (start >= 0) {
-        const words: Array<[number, number]> = [];
-        const wordRe = /\S+/g;
-        let match: RegExpExecArray | null;
-        while ((match = wordRe.exec(needle)) !== null) {
-          words.push([match.index, match.index + match[0].length]);
-        }
-        sentenceMapRef.current = { start, words };
-        return;
-      }
-    }
-    sentenceMapRef.current = null;
-  }, [layout, activeSentence]);
-
-  // Drive the spoken-word pill straight from the word-highlight pub/sub — the
-  // exact same contract Clean Text View uses for `.reader-word.is-speaking`:
-  // direct DOM style writes on every word tick, zero React re-renders. The pill
-  // lives in the unfiltered highlight layer, so it is never inverted by the PDF
-  // canvas filter and stays legible in both light and dark PDF modes.
-  useEffect(() => {
-    const apply = (position: ActiveWordPosition | null) => {
-      const pill = wordPillRef.current;
-      if (!pill) return;
-      const map = sentenceMapRef.current;
-      let box: HighlightRect | null = null;
-      if (
-        position &&
-        map &&
-        layout &&
-        position.page === pageNumber &&
-        position.wordIndex >= 0 &&
-        position.wordIndex < map.words.length
-      ) {
-        const [wordStart, wordEnd] = map.words[position.wordIndex];
-        const wordRects = rectsForRange(
-          layout,
-          map.start + wordStart,
-          map.start + wordEnd,
-        );
-        if (wordRects.length > 0) box = wordRects[0];
-      }
-      if (!box) {
-        pill.style.opacity = "0";
-        return;
-      }
-      pill.style.left = `${box.left}%`;
-      pill.style.top = `${box.top}%`;
-      pill.style.width = `${box.width}%`;
-      pill.style.height = `${box.height}%`;
-      pill.style.opacity = "1";
+    if (viewMode !== "vertical") return;
+    const container = scrollRef.current;
+    if (!container || !verticalGeometry) return;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const geometry = verticalGeometry;
+      const range = computeWindowRange(
+        container.scrollTop,
+        container.clientHeight,
+        geometry,
+        PAGE_BUFFER,
+      );
+      setVerticalWindow((current) =>
+        range &&
+        (!current || current.start !== range.start || current.end !== range.end)
+          ? range
+          : current,
+      );
+      const probe =
+        container.scrollTop +
+        container.clientHeight * (READING_BAND_TOP_FRACTION + 0.15);
+      reportVisiblePage(pageAtOffset(geometry, probe));
     };
-    apply(getActiveWord());
-    return subscribeActiveWord(apply);
-  }, [layout, pageNumber, activeSentence]);
+    const onScroll = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(update);
+    };
+    update();
+    container.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      container.removeEventListener("scroll", onScroll);
+    };
+  }, [viewMode, verticalGeometry, reportVisiblePage]);
 
-  const savedRects = useMemo(() => {
-    const result: Array<{ rect: HighlightRect; color: string; id: string }> = [];
-    const canonicalHaystack = normalizePageText(pageText ?? "").toLowerCase();
-    const layoutMatchesPage =
-      !canonicalHaystack ||
-      !layout ||
-      canonicalHaystack === layout.haystack;
-    for (const highlight of highlights) {
-      if (highlight.page_number !== pageNumber) continue;
-      const offsets = highlight.offsets ?? {};
-      // Prefer the exact DOM Range rectangles captured when the reader saved
-      // the phrase; fall back to offset-derived item boxes and then legacy
-      // text matching for rows saved before exact geometry was stored.
-      let boxes: HighlightRect[] = storedRects(offsets);
-      if (boxes.length === 0) {
-        const sentenceScoped = highlightSentenceScope(offsets) !== null;
-        const interval = highlightIntervalFromOffsets(offsets);
+  const isSpokenAreaVisible = useCallback(
+    (container: HTMLDivElement) => {
+      const frame = container.querySelector(
+        `[data-pdf-page-key="${pageKeyFor(pageNumber)}"]`,
+      );
+      const spans = frame?.querySelectorAll("[data-pdf-cursor-sentence]");
+      if (spans && spans.length > 0) {
+        const containerRect = container.getBoundingClientRect();
+        let top = Number.POSITIVE_INFINITY;
+        let bottom = Number.NEGATIVE_INFINITY;
+        spans.forEach((element) => {
+          const rect = (element as HTMLElement).getBoundingClientRect();
+          top = Math.min(top, rect.top);
+          bottom = Math.max(bottom, rect.bottom);
+        });
+        return bottom > containerRect.top + 4 && top < containerRect.bottom - 4;
+      }
+      // Sentence not painted (page unmounted / still mounting): fall back to
+      // the target page's own visibility so a deliberate scroll away still
+      // suspends follow without false positives mid-load.
+      const geometry = verticalGeometry?.[pageNumber - 1];
+      if (!geometry) return true;
+      return (
+        geometry.top + geometry.height > container.scrollTop &&
+        geometry.top < container.scrollTop + container.clientHeight
+      );
+    },
+    [pageNumber, pageKeyFor, verticalGeometry],
+  );
+
+  // ---- Vertical mode: gesture suspension (deliberate scrolls only) -----------
+  useEffect(() => {
+    if (viewMode !== "vertical" || !autoScroll) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    let timer = 0;
+    const scheduleCheck = (kind: "wheel" | "touchmove" | "scrollbar-drag") => {
+      window.clearTimeout(timer);
+      timer = window.setTimeout(() => {
         if (
-          !sentenceScoped &&
-          layout &&
-          interval &&
-          layoutMatchesPage &&
-          interval.end <= layout.haystack.length
+          !isManualScrollTimestamp(
+            Date.now(),
+            lastProgrammaticAtRef.current,
+            SCROLL_COOLDOWN_MS,
+          )
         ) {
-          boxes = rectsForRange(layout, interval.start, interval.end);
+          return;
+        }
+        const visible = isSpokenAreaVisible(container);
+        if (shouldSuspendFollow(kind, visible)) onSuspensionChange?.(true);
+      }, 140);
+    };
+    const handleWheel = (event: WheelEvent) => {
+      if (event.ctrlKey) return;
+      if (Math.abs(event.deltaY) < 1 && Math.abs(event.deltaX) < 1) return;
+      scheduleCheck("wheel");
+    };
+    const handleTouchMove = () => scheduleCheck("touchmove");
+    const handlePointerDown = (event: PointerEvent) => {
+      if (event.pointerType !== "mouse") return;
+      const rect = container.getBoundingClientRect();
+      if (event.clientX >= rect.right - 18) scheduleCheck("scrollbar-drag");
+    };
+    container.addEventListener("wheel", handleWheel, { passive: true });
+    container.addEventListener("touchmove", handleTouchMove, { passive: true });
+    container.addEventListener("pointerdown", handlePointerDown, true);
+    return () => {
+      window.clearTimeout(timer);
+      container.removeEventListener("wheel", handleWheel);
+      container.removeEventListener("touchmove", handleTouchMove);
+      container.removeEventListener("pointerdown", handlePointerDown, true);
+    };
+  }, [viewMode, autoScroll, isSpokenAreaVisible, onSuspensionChange]);
+
+  // ---- Vertical mode: auto-follow (page jump + minimal micro-scroll) ----------
+  useEffect(() => {
+    if (viewMode !== "vertical" || !autoScroll || !verticalGeometry) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    let cancelled = false;
+    let timer = 0;
+    let attempts = 0;
+    const targetIndex = Math.min(
+      Math.max(pageNumber - 1, 0),
+      verticalGeometry.length - 1,
+    );
+
+    const tryPosition = () => {
+      if (cancelled) return;
+      const geometry = verticalGeometry;
+      const target = geometry[targetIndex];
+      if (!target) return;
+      const range = computeWindowRange(
+        container.scrollTop,
+        container.clientHeight,
+        geometry,
+        PAGE_BUFFER,
+      );
+      const far =
+        !range || targetIndex < range.start - 1 || targetIndex > range.end + 1;
+      if (far) {
+        const band = readingBand(container.clientHeight);
+        const top = Math.max(target.top - band.top, 0);
+        if (Math.abs(container.scrollTop - top) > 2) {
+          markProgrammatic();
+          container.scrollTo({ top, behavior: "smooth" });
+          attempts = 0;
+          timer = window.setTimeout(tryPosition, 420);
+          return;
         }
       }
-      if (boxes.length === 0) {
-        boxes = matchRects(layout, highlight.text);
+      const frame = container.querySelector(
+        `[data-pdf-page-key="${pageKeyFor(pageNumber)}"]`,
+      );
+      const spans = frame?.querySelectorAll("[data-pdf-cursor-sentence]");
+      if (spans && spans.length > 0) {
+        const containerRect = container.getBoundingClientRect();
+        let lineTop = Number.POSITIVE_INFINITY;
+        let lineBottom = Number.NEGATIVE_INFINITY;
+        spans.forEach((element) => {
+          const rect = (element as HTMLElement).getBoundingClientRect();
+          lineTop = Math.min(lineTop, rect.top);
+          lineBottom = Math.max(lineBottom, rect.bottom);
+        });
+        const delta = microScrollDelta(
+          {
+            top: lineTop - containerRect.top,
+            bottom: lineBottom - containerRect.top,
+          },
+          container.clientHeight,
+        );
+        if (Math.abs(delta) > 2) {
+          markProgrammatic();
+          container.scrollBy({ top: delta, behavior: "smooth" });
+          attempts = 0;
+          timer = window.setTimeout(tryPosition, 380);
+          return;
+        }
+        return; // Comfortably inside the reading band: zero scrolling.
       }
-      for (const rect of boxes) {
-        result.push({ rect, color: highlight.color, id: highlight.id });
+      // Line not painted yet (page mounting): retry a few times, then give up.
+      if (attempts < 16) {
+        attempts += 1;
+        timer = window.setTimeout(tryPosition, 160);
       }
-    }
-    return result;
-  }, [highlights, layout, pageNumber, pageText]);
+    };
 
-  const searchRects = useMemo(
-    () => matchRects(layout, searchTerm),
-    [layout, searchTerm],
+    timer = window.setTimeout(tryPosition, 60);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [
+    viewMode,
+    autoScroll,
+    pageNumber,
+    activeSentence,
+    verticalGeometry,
+    pageKeyFor,
+    markProgrammatic,
+  ]);
+
+  // ---- Swipe mode: scroll-spy + suspension -------------------------------------
+  useEffect(() => {
+    if (viewMode !== "swipe") return;
+    const track = trackRef.current;
+    if (!track || !swipeLayout) return;
+    const { offsets, widths } = swipeLayout;
+    let frame = 0;
+    const update = () => {
+      frame = 0;
+      const left = Math.max(track.scrollLeft, 0);
+      const right = left + track.clientWidth;
+      let start = -1;
+      let end = -1;
+      let visible = 0;
+      const probe = left + track.clientWidth * 0.35;
+      for (let index = 0; index < offsets.length; index += 1) {
+        const itemRight = offsets[index] + widths[index];
+        if (itemRight > left && offsets[index] < right) {
+          if (start === -1) start = index;
+          end = index;
+        }
+        // The page under the probe is the first whose right edge passes it.
+        if (itemRight > probe) {
+          visible = index;
+          break;
+        }
+      }
+      if (start === -1) return;
+      setSwipeWindow((current) =>
+        current &&
+        current.start === Math.max(start - PAGE_BUFFER, 0) &&
+        current.end === Math.min(end + PAGE_BUFFER, offsets.length - 1)
+          ? current
+          : {
+              start: Math.max(start - PAGE_BUFFER, 0),
+              end: Math.min(end + PAGE_BUFFER, offsets.length - 1),
+            },
+      );
+      reportVisiblePage(visible + 1);
+      if (
+        autoScroll &&
+        visible + 1 !== pageNumber &&
+        isManualScrollTimestamp(
+          Date.now(),
+          lastProgrammaticAtRef.current,
+          SCROLL_COOLDOWN_MS,
+        )
+      ) {
+        onSuspensionChange?.(true);
+      }
+    };
+    const onScroll = () => {
+      if (frame) return;
+      frame = window.requestAnimationFrame(update);
+    };
+    update();
+    track.addEventListener("scroll", onScroll, { passive: true });
+    return () => {
+      if (frame) window.cancelAnimationFrame(frame);
+      track.removeEventListener("scroll", onScroll);
+    };
+  }, [viewMode, swipeLayout, autoScroll, pageNumber, reportVisiblePage, onSuspensionChange]);
+
+  // ---- Swipe mode: follow the spoken page --------------------------------------
+  useEffect(() => {
+    if (viewMode !== "swipe" || !autoScroll || !swipeLayout) return;
+    const track = trackRef.current;
+    if (!track) return;
+    const index = Math.min(
+      Math.max(pageNumber - 1, 0),
+      swipeLayout.offsets.length - 1,
+    );
+    const targetLeft = swipeLayout.offsets[index];
+    if (targetLeft === undefined) return;
+    if (Math.abs(track.scrollLeft - targetLeft) > 4) {
+      markProgrammatic();
+      track.scrollTo({ left: targetLeft, behavior: "smooth" });
+    }
+  }, [viewMode, autoScroll, pageNumber, swipeLayout, markProgrammatic]);
+
+  // ---- Navigation (Single Page + Swipe edge buttons / arrow keys) --------------
+  const navigateToPage = useCallback(
+    (next: number) => {
+      const clamped = Math.min(Math.max(next, 1), Math.max(numPages, 1));
+      markProgrammatic();
+      if (viewMode === "swipe" && swipeLayout && trackRef.current) {
+        const targetLeft = swipeLayout.offsets[clamped - 1];
+        if (targetLeft !== undefined) {
+          trackRef.current.scrollTo({ left: targetLeft, behavior: "smooth" });
+        }
+      }
+      reportVisiblePage(clamped);
+      onSuspensionChange?.(true);
+    },
+    [
+      numPages,
+      viewMode,
+      swipeLayout,
+      markProgrammatic,
+      reportVisiblePage,
+      onSuspensionChange,
+    ],
   );
 
-  // Bring the matched search passage into view once the page's text layout is
-  // ready and the highlight rectangles exist.
+  const handleNavKeyDown = useCallback(
+    (event: React.KeyboardEvent<HTMLDivElement>) => {
+      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+      const target = event.target;
+      if (
+        target instanceof HTMLElement &&
+        (target.tagName === "INPUT" ||
+          target.tagName === "TEXTAREA" ||
+          target.tagName === "SELECT" ||
+          target.isContentEditable)
+      ) {
+        return;
+      }
+      event.preventDefault();
+      navigateToPage(pageNumber + (event.key === "ArrowRight" ? 1 : -1));
+    },
+    [navigateToPage, pageNumber],
+  );
+
+  // ---- Search match into view ---------------------------------------------------
   useEffect(() => {
-    if (searchRects.length === 0) return;
+    if (!searchTerm) return;
     const frame = window.requestAnimationFrame(() => {
-      const target = containerRef.current?.querySelector<HTMLElement>(
+      const target = rootRef.current?.querySelector<HTMLElement>(
         '[data-pdf-search-highlight="active"]',
       );
       target?.scrollIntoView({ behavior: "smooth", block: "center" });
     });
     return () => window.cancelAnimationFrame(frame);
-  }, [searchRects]);
-
-  // Keep the spoken line centered on the rendered page.
-  useEffect(() => {
-    if (!autoScroll || rects.length === 0) return;
-    const active = highlightRef.current?.querySelector<HTMLElement>(
-      '[data-pdf-highlight="active"]',
-    );
-    active?.scrollIntoView({ behavior: "smooth", block: "center" });
-  }, [rects, autoScroll]);
-
-  // Auto-page-turn: when playback advances to a new PDF page, render that page
-  // (the ``pageNumber`` prop drives react-pdf) and bring the viewport smoothly
-  // to it. The active-sentence effect above then centers the highlight.
-  useEffect(() => {
-    if (!autoScroll) return;
-    const frame = window.requestAnimationFrame(() => {
-      containerRef.current?.scrollIntoView({ behavior: "smooth", block: "center" });
-    });
-    return () => window.cancelAnimationFrame(frame);
-  }, [pageNumber, autoScroll]);
-
-  const pageWidth = Math.max(Math.min(containerWidth, 760) - 4, 280);
-  const file = useMemo(() => (source ? { data: source } : null), [source]);
-
-  const handleMouseUp = () => {
-    if (!onTextSelect) return;
-    const selection = window.getSelection();
-    if (!selection || selection.isCollapsed || selection.rangeCount === 0) return;
-    const text = selection.toString().replace(/\s+/g, " ").trim();
-    if (!text) return;
-    const container = containerRef.current;
-    if (!container) return;
-    const anchor = selection.anchorNode;
-    const anchorElement =
-      anchor?.nodeType === Node.TEXT_NODE
-        ? anchor.parentElement
-        : (anchor as Element | null);
-    if (!anchorElement || !container.contains(anchorElement)) return;
-    const range = selection.getRangeAt(0);
-    const bounds = range.getBoundingClientRect();
-    const frame =
-      container.querySelector<HTMLElement>(".pdf-page-frame") ??
-      container.firstElementChild;
-    const frameRect = frame?.getBoundingClientRect();
-    const offsets: Record<string, unknown> = {};
-    let rects: HighlightRect[] = [];
-    if (frameRect && frameRect.width > 0 && frameRect.height > 0) {
-      rects = normalizedRangeRects(range, frameRect);
-      const target: HighlightRect = {
-        left: ((bounds.left - frameRect.left) / frameRect.width) * 100,
-        top: ((bounds.top - frameRect.top) / frameRect.height) * 100,
-        width: (bounds.width / frameRect.width) * 100,
-        height: (bounds.height / frameRect.height) * 100,
-      };
-      const located = locateTextRange(layout, text, target);
-      const canonical = pageText
-        ? selectionPageRange(container, range, pageText)
-        : null;
-      if (canonical) {
-        offsets.start = canonical.start;
-        offsets.end = canonical.end;
-        offsets.start_offset = canonical.start;
-        offsets.end_offset = canonical.end;
-      } else if (located) {
-        offsets.start = located.start;
-        offsets.end = located.end;
-        offsets.start_offset = located.start;
-        offsets.end_offset = located.end;
-      }
-      if (rects.length === 0 && located) rects = located.rects;
-    }
-    offsets.rects = rects;
-    onTextSelect(text, bounds, offsets);
-  };
+  }, [searchTerm, pageNumber, viewMode]);
 
   if (error) {
     return (
@@ -708,140 +1394,270 @@ export function PdfViewer({
     );
   }
 
+  const renderLoading = (message: string) => (
+    <div className="flex h-full w-full flex-col items-center justify-center gap-3">
+      <span className="h-6 w-6 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+      <p className="font-mono text-[10px] uppercase tracking-[0.18em] text-white/40">
+        {message}
+      </p>
+    </div>
+  );
+
+  const edgeButtons =
+    numPages > 1 && viewMode !== "vertical" ? (
+      <>
+        <button
+          type="button"
+          className="pdf-mode-nav absolute left-1 top-1/2 z-10 -translate-y-1/2 sm:left-2"
+          aria-label="Previous page"
+          disabled={pageNumber <= 1}
+          onClick={() => navigateToPage(pageNumber - 1)}
+        >
+          <ChevronLeftIcon className="h-4 w-4" />
+        </button>
+        <button
+          type="button"
+          className="pdf-mode-nav absolute right-1 top-1/2 z-10 -translate-y-1/2 sm:right-2"
+          aria-label="Next page"
+          disabled={pageNumber >= numPages}
+          onClick={() => navigateToPage(pageNumber + 1)}
+        >
+          <ChevronRightIcon className="h-4 w-4" />
+        </button>
+      </>
+    ) : null;
+
+  // ---- Single Page mode ---------------------------------------------------------
+  if (viewMode === "single") {
+    const size = singleSize;
+    const pageWidth = size
+      ? fitPageWidth(
+          size,
+          Math.max(box.width - 16, 200),
+          Math.max(box.height - 16, 240),
+        )
+      : Math.max(Math.min(box.width - 16, MAX_PAGE_WIDTH), 240);
+    const pageHeight = size
+      ? Math.round(pageWidth * (size.height / size.width))
+      : Math.round(pageWidth * 1.3);
+    return (
+      <div
+        ref={rootRef}
+        data-pdf-theme={dataPdfTheme}
+        className="relative h-full w-full outline-none"
+        onKeyDown={handleNavKeyDown}
+        tabIndex={0}
+        role="group"
+        aria-label={`PDF page ${pageNumber}${numPages ? ` of ${numPages}` : ""}`}
+      >
+        {loading || !source ? (
+          <div className="flex h-full w-full items-center justify-center px-2">
+            <span
+              className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
+              style={{
+                width: Math.min(pageWidth, box.width - 32),
+                height: Math.min(pageHeight, box.height - 32),
+              }}
+            />
+          </div>
+        ) : (
+          <Document
+            file={file}
+            onLoadSuccess={handleDocLoad}
+            onLoadError={() => setError("Could not render this PDF.")}
+            loading={null}
+          >
+            <div className="flex h-full w-full items-center justify-center px-2">
+              {documentProxy && singleSize ? (
+                <PdfPageSurface
+                  documentProxy={documentProxy}
+                  pageNumber={Math.min(Math.max(pageNumber, 1), Math.max(numPages, 1))}
+                  pageKey={pageKeyFor(pageNumber)}
+                  width={pageWidth}
+                  pdfThemeClass={pdfThemeClass}
+                  highlights={highlights}
+                  pageTextFor={pageTextFor}
+                  searchTerm={searchTerm}
+                  activeSentence={activeSentence}
+                  onTextSelect={onTextSelect}
+                />
+              ) : (
+                <span
+                  className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
+                  style={{
+                    width: Math.min(pageWidth, box.width - 32),
+                    height: Math.min(pageHeight, box.height - 32),
+                  }}
+                />
+              )}
+            </div>
+          </Document>
+        )}
+        {edgeButtons}
+      </div>
+    );
+  }
+
+  // ---- Vertical Scroll mode (default, windowed continuous PDF) -------------------
+  if (viewMode === "vertical") {
+    return (
+      <div
+        ref={rootRef}
+        data-pdf-theme={dataPdfTheme}
+        className="relative h-full w-full"
+      >
+        {loading || !source ? (
+          renderLoading("Loading PDF…")
+        ) : (
+          <Document
+            file={file}
+            onLoadSuccess={handleDocLoad}
+            onLoadError={() => setError("Could not render this PDF.")}
+            loading={null}
+          >
+            <div
+              ref={scrollRef}
+              className="reader-pdf-scroll h-full w-full overflow-y-auto overflow-x-hidden overscroll-contain px-2 pt-2"
+              style={{ WebkitOverflowScrolling: "touch" }}
+            >
+              {verticalGeometry ? (
+                <div
+                  className="relative mx-auto w-full"
+                  style={{
+                    height: verticalTotalHeight,
+                    maxWidth: MAX_PAGE_WIDTH,
+                  }}
+                >
+                  {verticalGeometry.map((geometry, index) => {
+                    const page = index + 1;
+                    const mounted =
+                      verticalWindow !== null &&
+                      index >= verticalWindow.start &&
+                      index <= verticalWindow.end;
+                    return (
+                      <div
+                        key={pageKeyFor(page)}
+                        aria-hidden={mounted ? undefined : "true"}
+                        className="absolute left-1/2 -translate-x-1/2"
+                        style={{
+                          top: geometry.top,
+                          width: verticalPageWidth,
+                          height: geometry.height,
+                        }}
+                      >
+                        {mounted && documentProxy ? (
+                          <PdfPageSurface
+                            documentProxy={documentProxy}
+                            pageNumber={page}
+                            pageKey={pageKeyFor(page)}
+                            width={verticalPageWidth}
+                            height={geometry.height}
+                            pdfThemeClass={pdfThemeClass}
+                            highlights={highlights}
+                            pageTextFor={pageTextFor}
+                            searchTerm={searchTerm}
+                            activeSentence={
+                              activeSentence && page === pageNumber
+                                ? activeSentence
+                                : null
+                            }
+                            onTextSelect={onTextSelect}
+                          />
+                        ) : null}
+                      </div>
+                    );
+                  })}
+                </div>
+              ) : (
+                renderLoading("Preparing continuous view…")
+              )}
+            </div>
+          </Document>
+        )}
+      </div>
+    );
+  }
+
+  // ---- Horizontal Swipe mode ------------------------------------------------------
   return (
     <div
-      ref={containerRef}
-      data-pdf-page={pageNumber}
-      onMouseUp={handleMouseUp}
-      onTouchEnd={handleMouseUp}
-      className="mx-auto w-full max-w-3xl"
+      ref={rootRef}
+      data-pdf-theme={dataPdfTheme}
+      className="relative h-full w-full outline-none"
+      onKeyDown={handleNavKeyDown}
+      tabIndex={0}
+      role="group"
+      aria-label={`PDF page ${pageNumber}${numPages ? ` of ${numPages}` : ""}`}
     >
       {loading || !source ? (
-        <div
-          className={`mx-auto flex items-center justify-center rounded-xl border border-line bg-white/[0.03] ${pdfThemeClass}`}
-          style={{ width: pageWidth, height: Math.round(pageWidth * 1.3) }}
-        >
-          <span className="h-6 w-6 animate-spin rounded-full border-2 border-white/30 border-t-white" />
-        </div>
+        renderLoading("Loading PDF…")
       ) : (
         <Document
           file={file}
-          onLoadSuccess={(pdf) => {
-            const loaded = pdf as unknown as PdfDocumentProxy;
-            setDocument(loaded);
-            onPageCount?.(loaded.numPages);
-          }}
+          onLoadSuccess={handleDocLoad}
           onLoadError={() => setError("Could not render this PDF.")}
-          loading={<span className="text-xs text-white/50">Loading PDF…</span>}
+          loading={null}
         >
-          <div
-            data-pdf-theme={
-              appearance.applyThemeToPdf ? appearance.theme : "none"
-            }
-            className="pdf-page-frame relative mx-auto w-fit overflow-hidden rounded-xl border border-line shadow-2xl"
-          >
-            {/* Theme filters wrap only the rendered PDF page so the
-                highlight overlay below is never inverted or washed out. */}
-            <div className={`relative w-fit ${pdfThemeClass}`}>
-              <Page
-                pageNumber={pageNumber}
-                width={pageWidth}
-                renderTextLayer={true}
-                renderAnnotationLayer={false}
-                onLoadSuccess={(page) => {
-                  const loaded = page as unknown as {
-                    originalWidth?: number;
-                    originalHeight?: number;
-                    width: number;
-                    height: number;
-                  };
-                  setPageSize({
-                    width: loaded.originalWidth ?? loaded.width,
-                    height: loaded.originalHeight ?? loaded.height,
-                  });
-                }}
-                loading={
-                  <div
-                    className="animate-pulse bg-white/10"
-                    style={{ width: pageWidth, height: Math.round(pageWidth * 1.3) }}
-                  />
-                }
-              />
-            </div>
+          {!swipeLayout ? (
+            renderLoading("Preparing pages…")
+          ) : (
             <div
-              ref={highlightRef}
-              className="pdf-highlight-layer pointer-events-none absolute inset-0"
-              aria-hidden="true"
+              ref={trackRef}
+              className="reader-pdf-track flex h-full w-full snap-x snap-mandatory items-center overflow-x-auto overflow-y-hidden overscroll-x-contain"
+              style={{ WebkitOverflowScrolling: "touch" }}
             >
-              {savedRects.map((entry, index) => {
-                const meta = highlightColorMeta(entry.color);
+              {swipeLayout.widths.map((width, index) => {
+                const page = index + 1;
+                const mounted =
+                  swipeWindow !== null &&
+                  index >= swipeWindow.start &&
+                  index <= swipeWindow.end;
+                const size = pageSizes?.[index];
+                const placeholderHeight = size
+                  ? Math.round(width * (size.height / size.width))
+                  : Math.round(width * 1.3);
                 return (
-                  <span
-                    key={`${entry.id}-${index}`}
-                    data-pdf-saved-highlight={entry.id}
-                    className="pdf-highlight-rect absolute"
+                  <div
+                    key={pageKeyFor(page)}
+                    className="flex h-full shrink-0 snap-start items-center justify-center"
                     style={{
-                      left: `${entry.rect.left}%`,
-                      top: `${entry.rect.top}%`,
-                      width: `${entry.rect.width}%`,
-                      height: `${entry.rect.height}%`,
-                      minWidth: "0.4%",
-                      minHeight: "0.6%",
-                      backgroundColor: meta.strong,
-                      boxShadow: `inset 0 -2px 0 ${meta.accent}`,
+                      width,
+                      marginRight:
+                        index < swipeLayout.widths.length - 1 ? PAGE_GAP : 0,
                     }}
-                  />
+                  >
+                    {mounted && documentProxy ? (
+                      <PdfPageSurface
+                        documentProxy={documentProxy}
+                        pageNumber={page}
+                        pageKey={pageKeyFor(page)}
+                        width={width}
+                        pdfThemeClass={pdfThemeClass}
+                        highlights={highlights}
+                        pageTextFor={pageTextFor}
+                        searchTerm={searchTerm}
+                        activeSentence={
+                          activeSentence && page === pageNumber
+                            ? activeSentence
+                            : null
+                        }
+                        onTextSelect={onTextSelect}
+                      />
+                    ) : (
+                      <div
+                        aria-hidden="true"
+                        className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
+                        style={{ width, height: placeholderHeight }}
+                      />
+                    )}
+                  </div>
                 );
               })}
-              {searchRects.map((rect, index) => (
-                <span
-                  key={`search-${index}`}
-                  data-pdf-search-highlight={index === 0 ? "active" : undefined}
-                  className="pdf-highlight-rect absolute"
-                  style={{
-                    left: `${rect.left}%`,
-                    top: `${rect.top}%`,
-                    width: `${rect.width}%`,
-                    height: `${rect.height}%`,
-                    minWidth: "0.4%",
-                    minHeight: "0.6%",
-                    backgroundColor: "rgba(250, 204, 21, 0.46)",
-                    boxShadow: "inset 0 -2px 0 rgba(202, 138, 4, 0.95)",
-                  }}
-                />
-              ))}
-              {/* Active sentence: a filled translucent tint in the user's
-                  cursor color (same visual language as Clean Text View), with
-                  overlapping line boxes clamped so there are no double seams.
-                  No hollow wireframe border. */}
-              {sentenceRects.map((rect, index) => (
-                <span
-                  key={index}
-                  data-pdf-highlight={index === 0 ? "active" : undefined}
-                  className="pdf-cursor-sentence absolute"
-                  style={{
-                    left: `${rect.left}%`,
-                    top: `${rect.top}%`,
-                    width: `${rect.width}%`,
-                    height: `${rect.height}%`,
-                    minWidth: "0.4%",
-                    minHeight: "0.6%",
-                  }}
-                />
-              ))}
-              {/* Active spoken word: a brighter filled pill positioned over the
-                  exact word by direct DOM writes from the word-highlight
-                  subscription (zero React re-renders per word). */}
-              <span
-                ref={wordPillRef}
-                className="pdf-cursor-word absolute"
-                aria-hidden="true"
-                style={{ left: 0, top: 0, width: 0, height: 0, opacity: 0 }}
-              />
             </div>
-          </div>
+          )}
         </Document>
       )}
+      {edgeButtons}
     </div>
   );
 }
