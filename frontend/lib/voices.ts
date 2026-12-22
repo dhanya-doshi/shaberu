@@ -1,4 +1,5 @@
 import type { VoicePreset } from "./types";
+import { deriveKittenGender } from "./kitten-voices";
 
 /**
  * The curated, copyright-clean Shaberu voice catalog.
@@ -147,7 +148,16 @@ export const VOICE_CATEGORIES = [
   "French",
   "Spanish",
   "Device voices",
+  "KittenTTS Local",
 ] as const;
+
+/** Engine family for the downloadable KittenTTS 0.8 Nano local pack. */
+export const KITTEN_ENGINE = "kitten" as const;
+
+/** True when a preset belongs to the KittenTTS local voice pack. */
+export function isKittenPreset(voice: VoicePreset | null | undefined): boolean {
+  return voice?.engine === KITTEN_ENGINE;
+}
 
 export const LANGUAGE_LABELS: Record<string, string> = {
   "en-US": "American English",
@@ -185,6 +195,37 @@ function kokoroVoice(
     license: VOICE_LICENSE,
     // Every Kokoro-82M v1.0 catalog voice is G2P-covered in-browser by uccharan.
     kokoro_support: "full",
+  };
+}
+
+/**
+ * Build one KittenTTS 0.8 Nano catalog preset. Gender comes from the explicit
+ * voice-id map (never guessed), and `voice_id` is the exact name the SDK
+ * expects (`voice: "Bella"`). KittenTTS is English-only, so these presets are
+ * routed to the local pack engine and fall back to Browser TTS for non-English
+ * scripts or when the pack is unavailable.
+ */
+function kittenVoice(
+  preset: Omit<VoicePreset, "engine" | "license" | "gender"> & {
+    gender?: string;
+  },
+): VoicePreset {
+  const gender = deriveKittenGender(preset.voice_id);
+  if (
+    preset.gender !== undefined &&
+    normalizeVoiceGender(preset.gender) !== gender
+  ) {
+    throw new Error(
+      `Voice "${preset.id}" declares gender "${preset.gender}" but ${preset.voice_id} is ${gender}.`,
+    );
+  }
+  return {
+    ...preset,
+    gender: gender === "female" ? "Female" : "Male",
+    engine: KITTEN_ENGINE,
+    license: VOICE_LICENSE,
+    // English-only fallback locales for Browser TTS routing + previews.
+    web_speech_locales: ["en-US", "en"],
   };
 }
 
@@ -418,6 +459,97 @@ export const SHABERU_VOICE_CATALOG: VoicePreset[] = [
     kokoro_support: "device",
     web_speech_locales: ["zh-HK", "zh"],
   },
+  // -- KittenTTS 0.8 Nano local pack (optional ~25 MB download) --------------
+  // Apache-2.0 neural voices synthesized entirely on-device in a Web Worker.
+  // English only; every other script routes to Browser TTS.
+  kittenVoice({
+    id: "kitten-bella",
+    name: "Bella",
+    language: "en-US",
+    gender: "Female",
+    voice_id: "Bella",
+    description:
+      "Local KittenTTS narrator — warm American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Warm",
+  }),
+  kittenVoice({
+    id: "kitten-luna",
+    name: "Luna",
+    language: "en-US",
+    gender: "Female",
+    voice_id: "Luna",
+    description:
+      "Local KittenTTS narrator — soft, gentle American English, ~25 MB download.",
+    category: "KittenTTS Local",
+    style: "Gentle",
+  }),
+  kittenVoice({
+    id: "kitten-rosie",
+    name: "Rosie",
+    language: "en-US",
+    gender: "Female",
+    voice_id: "Rosie",
+    description:
+      "Local KittenTTS narrator — bright American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Bright",
+  }),
+  kittenVoice({
+    id: "kitten-kiki",
+    name: "Kiki",
+    language: "en-US",
+    gender: "Female",
+    voice_id: "Kiki",
+    description:
+      "Local KittenTTS narrator — lively American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Playful",
+  }),
+  kittenVoice({
+    id: "kitten-jasper",
+    name: "Jasper",
+    language: "en-US",
+    gender: "Male",
+    voice_id: "Jasper",
+    description:
+      "Local KittenTTS narrator — calm American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Calm",
+  }),
+  kittenVoice({
+    id: "kitten-bruno",
+    name: "Bruno",
+    language: "en-US",
+    gender: "Male",
+    voice_id: "Bruno",
+    description:
+      "Local KittenTTS narrator — deep American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Deep",
+  }),
+  kittenVoice({
+    id: "kitten-hugo",
+    name: "Hugo",
+    language: "en-US",
+    gender: "Male",
+    voice_id: "Hugo",
+    description:
+      "Local KittenTTS narrator — rich American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Measured",
+  }),
+  kittenVoice({
+    id: "kitten-leo",
+    name: "Leo",
+    language: "en-US",
+    gender: "Male",
+    voice_id: "Leo",
+    description:
+      "Local KittenTTS narrator — friendly American English, ~25 MB one-time download.",
+    category: "KittenTTS Local",
+    style: "Friendly",
+  }),
 ];
 
 /** The default narrator: the highest-graded American English Kokoro voice. */

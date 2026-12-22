@@ -13,6 +13,20 @@ import { isMobileTtsDevice } from "./tts-device";
 import { pickWebSpeechLocale } from "./web-speech";
 import { stripMarkdownForSpeech } from "./formatting";
 import {
+  KittenTtsError,
+  cancelKittenSynthesis,
+  describeKittenBadge,
+  ensureKittenTts,
+  getKittenStatus,
+  noteKittenNonEnglishRouting,
+  noteKittenPackMissing,
+  refreshKittenPackInstalled,
+  routeKittenSentence,
+  synthesizeKittenSentence,
+  type KittenSpeech,
+  type KittenTtsStatus,
+} from "./kitten-tts";
+import {
   estimateSentenceDurationMs,
   makeProportionalWordBoundaries,
 } from "./words";
@@ -83,7 +97,7 @@ export interface LocalTtsStatus {
   localTripped: boolean;
 }
 
-export type LocalSpeechEngine = "kokoro" | "device" | "cloud";
+export type LocalSpeechEngine = "kokoro" | "kitten" | "device" | "cloud";
 
 export const ENGINE_LABEL_CLOUD_ACTIVE = "Cloud Neural · Active";
 export const ENGINE_LABEL_LOCAL_DESKTOP = "Local Neural · Desktop";
@@ -145,6 +159,10 @@ export function describeLocalTtsBadge(
     deviceVoice?: boolean;
     localWasmOptIn?: boolean;
     mobile?: boolean;
+    /** True when the selected catalog voice belongs to the KittenTTS pack. */
+    kittenVoice?: boolean;
+    /** Live KittenTTS pack state (defaults to the store snapshot). */
+    kittenStatus?: KittenTtsStatus;
   } = {},
 ): LocalTtsEngineBadge {
   const mobile = options.mobile ?? isMobileTtsDevice();
@@ -165,6 +183,20 @@ export function describeLocalTtsBadge(
   }
   if (options.deviceVoice) {
     return browserInstant("Device voice uses the browser's Web Speech engine.");
+  }
+  if (options.kittenVoice) {
+    // KittenTTS voices are narrated by the local pack engine (or Browser TTS
+    // when the pack is missing/tripped/non-English); Cloud Kokoro cannot
+    // speak kitten voice ids, so the pack badge wins over the cloud badge.
+    const kitten = describeKittenBadge(options.kittenStatus ?? getKittenStatus());
+    return {
+      kind: kitten.kind,
+      label: kitten.label,
+      detail: kitten.detail,
+      reason: kitten.reason,
+      percent: kitten.percent,
+      loadingText: kitten.loadingText,
+    };
   }
   if (cloud.configured && cloud.reachable) {
     if (status.fallbackReason) {
@@ -297,7 +329,8 @@ export interface LocalDeviceSpeech {
 export type LocalSpeech =
   | LocalKokoroSpeech
   | CloudKokoroSpeech
-  | LocalDeviceSpeech;
+  | LocalDeviceSpeech
+  | KittenSpeech;
 
 export type LocalTtsErrorCode =
   | "unknown-voice"
@@ -808,6 +841,9 @@ function requestSynthesis(
  * the worker ignores stale results by request id.
  */
 export function cancelPendingSynthesis(): void {
+  // The KittenTTS store serializes its own requests; cancelling it here keeps
+  // skip/seek/new-track teardown uniform across every local engine.
+  cancelKittenSynthesis();
   if (pending.size === 0) return;
   const instance = worker;
   const error = new LocalTtsError("cancelled", "Synthesis was cancelled.");
@@ -827,7 +863,9 @@ export function resolveSentenceEngine(
   preset: VoicePreset | null,
 ): LocalSpeechEngine {
   if (!preset) return "device";
-  return preset.engine === "kokoro" ? "kokoro" : "device";
+  if (preset.engine === "kokoro") return "kokoro";
+  if (preset.engine === "kitten") return "kitten";
+  return "device";
 }
 
 function deviceSpeech(
@@ -884,6 +922,80 @@ export function deviceSpeechForPlayback(
   const preset = findVoice(voiceId) ?? findVoice(DEFAULT_SHABERU_VOICE_ID);
   if (!preset) return null;
   return deviceSpeech(text, preset, speed);
+}
+
+// ---------------------------------------------------------------------------
+// KittenTTS 0.8 Nano local pack (singleton worker, ~25 MB one-time download)
+// ---------------------------------------------------------------------------
+
+/**
+ * Narrate one sentence with a KittenTTS catalog voice.
+ *
+ * Routing rules (all fallbacks are instant Browser TTS, never a hang):
+ * - Non-Latin scripts bypass KittenTTS entirely (the pack is `en-us` only)
+ *   with a subtle badge reason.
+ * - A missing pack never auto-downloads mid-read: playback stays on Browser
+ *   TTS and the Local Pack section offers "Download & Enable".
+ * - The session circuit-breaker (warm-up slower-than-realtime, repeated
+ *   synthesis failures) skips the engine with the exact reason + Retry.
+ * - Otherwise the engine initializes from the verified Cache API copy and
+ *   synthesizes transferable 24 kHz PCM (no WAV, no Blob URLs).
+ */
+async function kittenSpeechForPlayback(
+  text: string,
+  preset: VoicePreset,
+  speed: number,
+): Promise<LocalSpeech> {
+  const spoken = speechText(text);
+  // Probe the Cache API first (cheap, cached): the routing decision must see
+  // the real install state, not a stale idle snapshot.
+  await refreshKittenPackInstalled();
+  const route = routeKittenSentence(spoken, getKittenStatus());
+  if (route === "non-english") {
+    noteKittenNonEnglishRouting();
+    return deviceSpeech(text, preset, speed);
+  }
+  if (route === "not-installed") {
+    noteKittenPackMissing();
+    return deviceSpeech(text, preset, speed);
+  }
+  if (route === "tripped" || route === "error") {
+    // The exact reason already lives in the KittenTTS status store and is
+    // surfaced by the picker badge + "Retry KittenTTS" button.
+    return deviceSpeech(text, preset, speed);
+  }
+
+  try {
+    if (!getKittenStatus().packInstalled) {
+      noteKittenPackMissing();
+      return deviceSpeech(text, preset, speed);
+    }
+    if (getKittenStatus().state !== "ready") {
+      // Cache-backed init only (allowDownload=false): a vanished cache must
+      // never trigger a surprise multi-MB download mid-read.
+      await ensureKittenTts();
+    }
+    const current = getKittenStatus();
+    if (current.state !== "ready" || current.tripped) {
+      noteFallback(
+        current.fallbackReason ?? current.error ?? "KittenTTS unavailable.",
+      );
+      return deviceSpeech(text, preset, speed);
+    }
+    return await synthesizeKittenSentence(spoken, preset.voice_id);
+  } catch (cause) {
+    // A cancelled (skipped/seeked) request is not an engine failure: let the
+    // stale caller discard it without flagging a browser-TTS fallback.
+    if (cause instanceof KittenTtsError && cause.code === "cancelled") {
+      return deviceSpeech(text, preset, speed);
+    }
+    const reason =
+      cause instanceof KittenTtsError
+        ? `${cause.code}: ${cause.message}`
+        : errorReason(cause);
+    noteFallback(reason || "KittenTTS synthesis failed.");
+    return deviceSpeech(text, preset, speed);
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -1259,6 +1371,11 @@ export async function synthesizeForPlayback(
   if (getPreferDeviceEngine()) {
     // Explicit opt-in only: never triggered automatically.
     return deviceSpeech(text, preset, speed);
+  }
+  if (resolveSentenceEngine(preset) === "kitten") {
+    // KittenTTS local pack voices: routed through the singleton kitten worker
+    // with clean Browser-TTS fallbacks (non-English, missing pack, breaker).
+    return kittenSpeechForPlayback(text, preset, speed);
   }
   if (resolveSentenceEngine(preset) !== "kokoro") {
     // Device-only catalog voices (Cantonese zh-HK, Indian English en-IN) use

@@ -316,6 +316,24 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    English `en-IN`) are badged **Browser TTS** in the picker grid and are the
    only other browser-TTS paths.
 
+   **KittenTTS local pack (optional, desktop + mobile):** the eight
+   Apache-2.0 `KittenML/kitten-tts-nano-0.8` voices live under the picker
+   category `KittenTTS Local` with a `KittenTTS` chip on each card. A
+   collapsible **Local Neural Pack** card (`KittenLocalPackCard` in
+   `components/kitten-local-pack.tsx`) auto-expands once per device (first
+   picker open, dismissible with *Skip for now (use Browser TTS)*) and then
+   stays reachable from the same row: one-time ~25 MB download with a live
+   0→100% bar (`Downloading ~25 MB… N%`), preferred male/female voice selects,
+   voice chips, `Retry KittenTTS` with the exact per-session fallback reason,
+   and *Remove Downloaded Model* (two-tap confirm). Engine badges:
+   `KittenTTS Local · Active` when the pack narrates, `Browser TTS · Instant`
+   (+ reason) when the pack is missing or tripped by the warm-up timing test
+   (slower than real-time) — KittenTTS is `en-us` only, so Japanese,
+   Devanagari, and Han text routes to Browser TTS with a subtle English-only
+   note. Playback rides the gapless Web Audio queue
+   (`lib/gapless-engine.ts`): raw 24 kHz `Float32Array` PCM, prefetch of the
+   next sentence, speed via `playbackRate` — no WAV blobs, no Blob URLs.
+
 The header carries: back, title + mono timeline meta, `Offline cached` pill,
 timeline toggle, bookmark, study assistant, TOC, voice studio, more. The
 header is sticky and includes a second pinned row with the **Document View /
@@ -346,7 +364,8 @@ scrolling back to the top.
 | `RecapBody` / `RecapPanel` | `components/recap-panel.tsx` | Grounded recap body / legacy modal |
 | `CompanionChatPanel` / `CompanionDrawer` | `components/companion-drawer.tsx` | Grounded chat body / legacy drawer |
 | `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio: category pills in a `HorizontalScrollStrip`, Auto-Detect Language `Toggle`, honest cloning-status badge (from `GET /api/voices/clone/status`), WAV/MP3/M4A reference clip with local audition, and a cloned-voice list with delete |
-| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices, gender-matched preview, live engine badge (`Cloud Neural · Active`, `Local Neural · Desktop`, `Loading neural model... N%`, `Warming up...`, `Browser TTS · Instant` + reason), explicit opt-in Fast Native Voice `Toggle` (off by default), explicit desktop-only **Local Browser Kokoro WASM** `Toggle` (off by default, disabled on mobile with `Desktop only — heavy on mobile`) |
+| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices and a **KittenTTS** chip on the eight local-pack voices (preview auditions the local engine once installed, disabled with an honest title before), gender-matched preview, live engine badge (`Cloud Neural · Active`, `Local Neural · Desktop`, `KittenTTS Local · Active`, `Downloading ~25 MB… N%`, `Loading neural model... N%`, `Warming up...`, `Browser TTS · Instant` + reason), explicit opt-in Fast Native Voice `Toggle` (off by default), explicit desktop-only **Local Browser Kokoro WASM** `Toggle` (off by default, disabled on mobile with `Desktop only — heavy on mobile`), and the collapsible **Local Neural Pack** card |
+| `KittenLocalPackCard` | `components/kitten-local-pack.tsx` | KittenTTS 0.8 Nano pack lifecycle inside Choose a voice: auto-expands once per device (dismissible), `Download & Enable (~25 MB)` with live progress bar, `Skip for now (use Browser TTS)`, preferred male/female voice selects (persisted to `shaberu.preferred_male_voice_id` / `shaberu.preferred_female_voice_id`), eight voice chips that select the matching catalog preset, `Retry KittenTTS` with the exact per-session fallback reason, and two-tap *Remove Downloaded Model* |
 | `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |

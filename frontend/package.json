@@ -16,9 +16,11 @@
     "test": "vitest run"
   },
   "dependencies": {
+    "@biwills/kittentts": "^1.0.0",
     "@supabase/supabase-js": "^2.120.0",
     "kokoro-js": "^1.2.1",
     "next": "^15.5.29",
+    "onnxruntime-web": "1.27.0",
     "pdfjs-dist": "^6.5.438",
     "react": "19.1.0",
     "react-dom": "19.1.0",
