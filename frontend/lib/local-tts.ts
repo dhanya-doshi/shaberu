@@ -73,6 +73,14 @@ export interface LocalTtsStatus {
   cloud: CloudTtsSnapshot;
   /** True once Cloud Neural actually returned narration audio. */
   cloudProducedAudio: boolean;
+  /**
+   * Session circuit-breaker: set the moment a local Kokoro-82M synthesis
+   * times out on this device. While true, playback skips the local WASM
+   * engine entirely and narrates with instant Browser TTS instead of paying
+   * the (e.g. 18s) timeout on every single sentence. Cleared only by an
+   * explicit ``retryLocalKokoro()`` (the popover's "Retry Neural" button).
+   */
+  localTripped: boolean;
 }
 
 export type LocalSpeechEngine = "kokoro" | "device" | "cloud";
@@ -364,6 +372,7 @@ let status: LocalTtsStatus = {
   fallbackReason: null,
   cloud: emptyCloudSnapshot(),
   cloudProducedAudio: false,
+  localTripped: false,
 };
 const listeners = new Set<() => void>();
 const pending = new Map<number, PendingRequest>();
@@ -425,6 +434,27 @@ function noteKokoroSuccess(): void {
 /** True while at least one Kokoro synthesis request is in flight. */
 export function isLocalTtsBuffering(): boolean {
   return inFlightSynthesis > 0;
+}
+
+/** True while the local-neural session circuit-breaker is tripped. */
+export function isLocalKokoroTripped(): boolean {
+  return status.localTripped;
+}
+
+/**
+ * Clear the local-neural session circuit-breaker — the "Retry Neural" button
+ * inside the Choose-a-voice popover. Resets the paused state so the next
+ * sentence attempts local Kokoro again, and kicks a fresh engine load if the
+ * worker was torn down. The timeout that tripped the breaker is deliberately
+ * NOT retried automatically: a device that genuinely stalls would otherwise
+ * re-freeze playback on every sentence. The user opts back in with one tap.
+ */
+export function retryLocalKokoro(): void {
+  if (!status.localTripped && status.state !== "error") return;
+  setStatus({ localTripped: false, fallbackReason: null, error: null });
+  if (status.state === "idle" || status.state === "error") {
+    void ensureLocalTts().catch(() => undefined);
+  }
 }
 
 /** `crossOriginIsolated` for timeout diagnostics (false when headers are absent). */
@@ -709,10 +739,18 @@ function requestSynthesis(
       console.error(
         `[shaberu] Kokoro-82M synthesis timed out after ${elapsedMs}ms ` +
           `(device=${status.device ?? "unknown"}, dtype=${KOKORO_DTYPE}, ` +
-          `crossOriginIsolated=${getCrossOriginIsolated()}); ` +
-          `falling back to browser TTS.`,
+          `crossOriginIsolated=${getCrossOriginIsolated()}, ` +
+          `sentenceLen=${text.length}); ` +
+          `falling back to browser TTS and tripping the local-neural ` +
+          `circuit-breaker for the rest of this session.`,
         error,
       );
+      // Trip the session circuit-breaker. One timeout on this device is enough
+      // evidence that local Kokoro will stall again, so playback skips it for
+      // the remainder of the session instead of re-paying the full timeout
+      // budget on every single sentence. The popover's "Retry Neural" button
+      // (retryLocalKokoro) is the only way to clear it.
+      if (!status.localTripped) setStatus({ localTripped: true });
       finish(() => reject(error));
     }, timeoutMs);
     const clearTimer = () => {
@@ -1248,7 +1286,10 @@ export async function synthesizeForPlayback(
   }
 
   // 2. Local Browser Kokoro WASM: explicit desktop-only opt-in, never mobile.
-  if (isLocalWasmEnabled()) {
+  //    Skipped entirely once the session circuit-breaker has tripped (a prior
+  //    synthesis-timeout on this device), so playback narrates instantly with
+  //    Browser TTS instead of stalling on the timeout budget every sentence.
+  if (isLocalWasmEnabled() && !status.localTripped) {
     if (
       status.state === "idle" ||
       status.state === "loading" ||

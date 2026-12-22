@@ -516,6 +516,30 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   transition: background-color 120ms ease, box-shadow 120ms ease;
 }
 
+/* Active-reading cursor in Document (PDF) View — mirrors Clean Text View:
+   a translucent sentence tint (the user's cursor color at the same soft alpha
+   as `.reader-sentence-active`) plus a brighter spoken-word pill. Both live in
+   `.pdf-highlight-layer`, which sits OUTSIDE the filtered PDF canvas, so the
+   tint is never inverted/washed out by the page filter and the text underneath
+   stays razor-sharp. Corner radius matches the theme: soft pill for Black &
+   Blue / Warm, 2px sharp for the Editorial themes. */
+.pdf-cursor-sentence {
+  background-color: var(--reader-cursor-soft);
+  border-radius: 9999px;
+}
+
+.pdf-cursor-word {
+  background-color: color-mix(in srgb, var(--reader-cursor) 46%, transparent);
+  border-radius: 9999px;
+  pointer-events: none;
+  transition: opacity 90ms linear;
+}
+
+html[data-theme^="editorial"] .pdf-cursor-sentence,
+html[data-theme^="editorial"] .pdf-cursor-word {
+  border-radius: 2px;
+}
+
 @layer components {
   .card {
     @apply rounded-2xl border border-line bg-black;
@@ -1319,8 +1343,11 @@ html[data-theme="editorial-dark"] {
   --accent-secondary-ink: #ffffff;
   --accent-success: #15803d;
   --accent-danger: #ef4444;
-  --index-bar-bg: #f2efe9;
-  --index-bar-fg: #111110;
+  /* Cohesive DARK index strip in Editorial Dark (not a cream inverse): a
+     #1B1B19 card-tone bar with warm off-white mono type never flashes stark
+     white against the #111110 sidebar. Editorial Light keeps its #111111 bar. */
+  --index-bar-bg: #1b1b19;
+  --index-bar-fg: #f2efe9;
   --font-display: var(--font-editorial-display), "Space Grotesk", "Inter",
     ui-sans-serif, system-ui, sans-serif;
   --font-body: var(--font-editorial-body), "Inter", ui-sans-serif, system-ui,
@@ -1401,9 +1428,23 @@ html[data-theme^="editorial"] :is(.chip, .library-tabs, .library-tab,
   border-radius: var(--radius-control);
 }
 
-/* Voice avatar disc stays a clean circle in both editorial modes. */
+/* Editorial: the voice avatar becomes a crisp flat monogram chip — square
+   corners, a solid cobalt fill, sharp border, and the glossy gradient orb
+   removed — so no circle ever sits inside the square dock/trigger frame.
+   Black & Blue / Warm keep the circular glossy orb completely untouched. */
 html[data-theme^="editorial"] .voice-avatar-frame {
-  border-radius: 9999px;
+  border-radius: var(--radius-control);
+  border: 1.5px solid var(--border-strong);
+}
+
+/* Flatten the inline avatar SVG: solid cobalt plate, gloss/orb group hidden,
+   white monogram stays legible on cobalt in both editorial modes. */
+html[data-theme^="editorial"] .voice-avatar-frame svg > rect {
+  fill: var(--accent-secondary);
+}
+
+html[data-theme^="editorial"] .voice-avatar-frame svg > g {
+  display: none;
 }
 
 /* ---- Crisp borders ------------------------------------------------- */
@@ -1527,6 +1568,22 @@ html[data-theme^="editorial"] .reader > div.fixed.inset-x-0.bottom-0 .bg-surface
 /* Speed pill in the dock reads as a crisp mono control. */
 html[data-theme^="editorial"] .reader > div.fixed.inset-x-0.bottom-0 button.rounded-full.border {
   border-radius: var(--radius-control);
+}
+
+/* The dock's Play/Pause is a crisp square editorial block, not a circle:
+   yellow fill, dark on-accent icon, 1.5px border, hard offset shadow, and a
+   tactile press-down. The voice-avatar trigger beside it is squared by the
+   rule above, so no circle sits inside the square dock. Black & Blue / Warm
+   keep the round play button. */
+html[data-theme^="editorial"] .reader > div.fixed.inset-x-0.bottom-0 button.bg-accent.rounded-full {
+  border-radius: var(--radius-control);
+  border: 1.5px solid var(--accent-primary-ink);
+  box-shadow: 2px 2px 0 var(--shadow-hard);
+}
+
+html[data-theme^="editorial"] .reader > div.fixed.inset-x-0.bottom-0 button.bg-accent.rounded-full:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 transparent;
 }
 
 /* ---- Library tabs: solid filled active tab ------------------------ */
@@ -1663,8 +1720,11 @@ html[data-theme^="editorial"] .timeline-header h2 {
   color: var(--index-bar-fg);
   font-family: var(--font-mono);
   text-transform: uppercase;
-  letter-spacing: 0.08em;
-  font-size: 0.72rem;
+  /* Tight tracking + a touch smaller so the default "FULL DOCUMENT · PAGES"
+     title fits the 300px sidebar beside the Stage chip and close button
+     instead of truncating mid-word. Longer chapter titles still ellipsize. */
+  letter-spacing: 0.03em;
+  font-size: 0.7rem;
 }
 
 html[data-theme^="editorial"] .timeline-header span {
@@ -1676,6 +1736,26 @@ html[data-theme^="editorial"] .timeline-header span {
 html[data-theme^="editorial"] .timeline-header .icon-button {
   border-color: var(--index-bar-fg);
   color: var(--index-bar-fg);
+}
+
+/* Editorial Dark: the Stage chip + close button get matching dark bordered
+   surfaces (#111110 / #F2EFE9 text, #262623 hover) so nothing reads as a
+   bright inverse against the dark strip. Editorial Light keeps its crisp
+   light-on-dark chip. Declared after the shared rules to win the tie. */
+html[data-theme="editorial-dark"] .timeline-header span {
+  background: #111110;
+  border-color: #46453f;
+  color: #f2efe9;
+}
+
+html[data-theme="editorial-dark"] .timeline-header .icon-button {
+  border-color: #46453f;
+  color: #f2efe9;
+}
+
+html[data-theme="editorial-dark"] .timeline-header .icon-button:hover {
+  background: #262623;
+  border-color: #f2efe9;
 }
 
 /* ---- Reader Clean Text View --------------------------------------- */
@@ -1870,6 +1950,30 @@ html[data-theme^="editorial"] .editorial-tag {
   border-radius: var(--radius-control);
   padding: 0.2rem 0.5rem;
   box-shadow: 2px 2px 0 var(--shadow-hard);
+}
+
+/* ---- Accent-surface ink enforcement --------------------------------
+ * Every solid #FFD000 accent surface carries crisp dark matte ink — never
+ * white/off-white on yellow. Declared AFTER the contrast floors with the
+ * specificity of the most specific selector in the list (`.queue-play.is-active`
+ * = 0,2,0 → 0,3,1 with the html prefix), so it outranks any `text-white/*`
+ * opacity utility riding on the same element — e.g. the Clean Text View
+ * `.page-eyebrow` badge carries `text-white/30`, and the active view-mode /
+ * voice pills carry `text-white`. Cobalt fills pair with `--accent-secondary-ink`
+ * (#FFFFFF); success/danger tokens keep their own on-color ink (>= 4.5:1). */
+html[data-theme^="editorial"] :is(
+    .page-eyebrow,
+    .editorial-tag,
+    .mini-doc-format,
+    .library-tab-badge,
+    .add-confirm-button,
+    .queue-play.is-active
+  ) {
+  color: var(--accent-primary-ink);
+}
+
+html[data-theme^="editorial"] .bg-accent.text-white {
+  color: var(--accent-primary-ink);
 }
 
 /* ---- PDF theme filters (canvas only; overlay stays unfiltered) ---- */

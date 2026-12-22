@@ -359,7 +359,8 @@ async function synthesizeClause(
 }
 
 /**
- * Synthesize one utterance as ~15–22 word clauses and concatenate the PCM.
+ * Synthesize one utterance as short clauses (~10–14 words) and concatenate the
+ * PCM.
  *
  * Splitting long sentences keeps every ``generate_from_ids`` call small and
  * fast: a single huge tensor is the usual cause of a synthesis hang/timeout,
@@ -392,7 +393,11 @@ async function synthesize(
     ? Math.min(Math.max(speed, 0.5), 2)
     : 1;
 
-  const clauses = splitIntoSpeechClauses(text);
+  // Local WASM inference is the timeout-prone path, so clause chunks stay
+  // short (~10–14 words) to keep every generate_from_ids tensor small and the
+  // first audio fast. The shared chunker default (22) still serves callers
+  // that are not latency-sensitive.
+  const clauses = splitIntoSpeechClauses(text, { maxWords: 14 });
   if (clauses.length === 0) {
     throw new Error(
       `No phonemes were produced for Kokoro voice "${kokoroVoice}".`,
