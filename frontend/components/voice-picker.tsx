@@ -13,8 +13,14 @@ import { createPortal } from "react-dom";
 
 import { CheckIcon, SparklesIcon, XIcon } from "@/components/icons";
 import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
+import { KittenLocalPackCard } from "@/components/kitten-local-pack";
 import { Toggle } from "@/components/toggle";
 import { VoiceAvatar } from "@/components/voice-avatar";
+import {
+  getKittenStatus,
+  previewKittenVoice,
+  subscribeKittenTts,
+} from "@/lib/kitten-tts";
 import {
   LOCAL_WASM_MOBILE_NOTE,
   describeLocalTtsBadge,
@@ -85,6 +91,22 @@ function useLocalTtsStatus() {
   );
 }
 
+function useKittenStatus() {
+  return useSyncExternalStore(
+    subscribeKittenTts,
+    getKittenStatus,
+    getKittenStatus,
+  );
+}
+
+/** Audition a KittenTTS catalog voice through the local pack engine. */
+function previewKittenPresetVoice(voice: VoicePreset): void {
+  void previewKittenVoice(voice.voice_id).catch(() => {
+    // Preview failures are silent: the engine may have been torn down right
+    // before the tap; the pack card surfaces any real problem.
+  });
+}
+
 interface VoicePickerPopoverProps {
   anchorRef: React.RefObject<HTMLElement | null>;
   selectedId: string;
@@ -124,6 +146,7 @@ function VoicePickerPopover({
   const [showEngineDetail, setShowEngineDetail] = useState(false);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const ttsStatus = useLocalTtsStatus();
+  const kittenStatus = useKittenStatus();
 
   useLayoutEffect(() => {
     setMounted(true);
@@ -136,6 +159,8 @@ function VoicePickerPopover({
     deviceVoice: selectedVoice?.engine === "web-speech",
     localWasmOptIn: mobile ? false : localWasmOptIn,
     mobile,
+    kittenVoice: selectedVoice?.engine === "kitten",
+    kittenStatus,
   });
 
   const categories = useMemo(() => {
@@ -354,6 +379,13 @@ function VoicePickerPopover({
             </button>
           </div>
         )}
+        {/* Optional ~25 MB KittenTTS 0.8 Nano local pack: one-time download,
+            preferred male/female voices, retry/remove lifecycle. Auto-expands
+            once per device; always reachable from this row. */}
+        <KittenLocalPackCard
+          selectedVoiceId={selectedId}
+          onSelectVoice={onSelect}
+        />
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
             const active = gender === pill.id;
@@ -402,12 +434,16 @@ function VoicePickerPopover({
       <div className="hide-scrollbar grid min-h-0 flex-1 grid-cols-1 content-start gap-1.5 overflow-y-auto px-3.5 pb-3.5 sm:grid-cols-2">
         {filtered.map((voice) => {
           const active = voice.id === selectedId;
+          const kittenVoice = voice.engine === "kitten";
           // Device-only voices (Cantonese zh-HK, Indian English en-IN, and any
           // locale without in-browser Kokoro G2P) are narrated by the browser's
           // Web Speech engine — say so honestly on the card. Japanese/Mandarin/
           // Hindi do have local Kokoro G2P, so they stay Kokoro-badged.
+          // KittenTTS voices get their own honest chip (local pack engine).
           const deviceOnly =
-            voice.engine === "web-speech" || voice.kokoro_support === "device";
+            !kittenVoice &&
+            (voice.engine === "web-speech" ||
+              voice.kokoro_support === "device");
           return (
             <div
               key={voice.id}
@@ -434,6 +470,18 @@ function VoicePickerPopover({
                         Browser TTS
                       </span>
                     )}
+                    {kittenVoice && (
+                      <span
+                        title={`KittenTTS 0.8 Nano local pack (~25 MB, Apache-2.0, English only)${
+                          kittenStatus.state === "ready"
+                            ? ""
+                            : " — not installed yet"
+                        }`}
+                        className="shrink-0 rounded-full border border-accent/40 bg-accent/10 px-1.5 py-px font-mono text-[8px] uppercase tracking-wide text-accent"
+                      >
+                        KittenTTS
+                      </span>
+                    )}
                   </span>
                   <span className="mt-0.5 block font-label text-[9px] leading-snug text-white/45">
                     {isFemaleVoice(voice) ? "Female" : "Male"} ·{" "}
@@ -444,15 +492,35 @@ function VoicePickerPopover({
                   <CheckIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
                 )}
               </button>
-              <button
-                type="button"
-                aria-label={`Preview ${voice.name}`}
-                title={`Preview ${voice.name}`}
-                onClick={() => previewVoice(voice)}
-                className={`shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none ${FOCUS_RING}`}
-              >
-                ▶
-              </button>
+              {kittenVoice ? (
+                // KittenTTS previews audition the real local engine; until
+                // the pack is installed there is nothing honest to play, so
+                // the button says why instead of faking a Web Speech voice.
+                <button
+                  type="button"
+                  aria-label={`Preview ${voice.name}`}
+                  title={
+                    kittenStatus.state === "ready"
+                      ? `Preview ${voice.name} (local KittenTTS engine)`
+                      : "Install the local pack (Local Neural Pack) to preview"
+                  }
+                  disabled={kittenStatus.state !== "ready"}
+                  onClick={() => previewKittenPresetVoice(voice)}
+                  className={`shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none disabled:cursor-not-allowed disabled:opacity-40 disabled:hover:border-line disabled:hover:text-white/55 ${FOCUS_RING}`}
+                >
+                  ▶
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  aria-label={`Preview ${voice.name}`}
+                  title={`Preview ${voice.name}`}
+                  onClick={() => previewVoice(voice)}
+                  className={`shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none ${FOCUS_RING}`}
+                >
+                  ▶
+                </button>
+              )}
             </div>
           );
         })}
@@ -535,6 +603,7 @@ export function VoicePicker({
   const [mobileDevice, setMobileDevice] = useState(false);
   const buttonRef = useRef<HTMLButtonElement | null>(null);
   const ttsStatus = useLocalTtsStatus();
+  const kittenStatus = useKittenStatus();
   const selected =
     voices.find((voice) => voice.id === selectedId) ?? voices[0];
 
@@ -568,6 +637,8 @@ export function VoicePicker({
     deviceVoice: selected?.engine === "web-speech",
     localWasmOptIn: mobileDevice ? false : localWasmOptIn,
     mobile: mobileDevice,
+    kittenVoice: selected?.engine === "kitten",
+    kittenStatus,
   });
   const triggerStatusText =
     engineBadge.kind === "loading" && engineBadge.loadingText

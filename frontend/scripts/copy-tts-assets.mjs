@@ -1,12 +1,17 @@
 #!/usr/bin/env node
 /**
- * Copy the local runtime assets needed by the in-browser Kokoro-82M worker
+ * Copy the local runtime assets needed by the in-browser speech workers
  * into `public/`:
  *
- * - `public/onnx/` — ONNX Runtime Web's WASM loader + binary, taken from the
- *   exact `onnxruntime-web` package instance that `@huggingface/transformers`
- *   resolves. Both files always come from the same package version and the
- *   target directory is rebuilt from scratch so two versions can never mix.
+ * - `public/onnx/` — ONNX Runtime Web's WASM loader + binary for the Kokoro-82M
+ *   worker, taken from the exact `onnxruntime-web` package instance that
+ *   `@huggingface/transformers` resolves. Both files always come from the same
+ *   package version and the target directory is rebuilt from scratch so two
+ *   versions can never mix.
+ * - `public/onnx-kitten/` — the wasm binary for the KittenTTS worker, taken
+ *   from the `onnxruntime-web` instance that `@biwills/kittentts` resolves
+ *   (validated against the SDK's peer pin). The worker bundles the ORT Web
+ *   JS module itself; only the binary is served from here.
  * - `public/uccharan/` — the uccharan WASM core, plus the language data packs
  *   used by the catalog voices (validated against the installed package's own
  *   SHA-256 + size table before copying). The Japanese pack (`ja.ucd`) is not
@@ -22,7 +27,6 @@ import {
   readFileSync,
   rmSync,
   copyFileSync,
-  realpathSync,
   statSync,
 } from "node:fs";
 import { createRequire } from "node:module";
@@ -83,47 +87,106 @@ function recreateDir(dirPath) {
   mkdirSync(dirPath, { recursive: true });
 }
 
-// --- ONNX Runtime Web -------------------------------------------------------
-const ortDir = resolvePackageDir("onnxruntime-web");
-const transformersDir = resolvePackageDir("@huggingface/transformers");
-const requireFromTransformers = createRequire(
-  path.join(transformersDir, "package.json"),
-);
-const transformersOrtDir = resolvePackageDir(
-  "onnxruntime-web",
-  requireFromTransformers,
-);
-const realOrtDir = realpathSync(ortDir);
-const realTransformersOrtDir = realpathSync(transformersOrtDir);
-if (realOrtDir !== realTransformersOrtDir) {
-  throw new Error(
-    `Mixed onnxruntime-web installs detected: transformers resolves ${transformersOrtDir}, expected ${ortDir}. Deduplicate onnxruntime-web before building.`,
-  );
-}
-
-const ortPackage = readJson(path.join(ortDir, "package.json"));
-const ortDistDir = path.join(ortDir, "dist");
-const ortMjsName = "ort-wasm-simd-threaded.jsep.mjs";
-const ortWasmName = "ort-wasm-simd-threaded.jsep.wasm";
-const ortMjsPath = path.join(ortDistDir, ortMjsName);
-const ortWasmPath = path.join(ortDistDir, ortWasmName);
-assertFile(ortMjsPath, "ONNX Runtime Web loader");
-assertFile(ortWasmPath, "ONNX Runtime Web WASM binary");
-assertWasmMagic(ortWasmPath, "ONNX Runtime Web WASM binary");
-
-// The loader and binary must be the pair that belongs to this package build.
-const ortMjsSource = readFileSync(ortMjsPath, "utf8");
-if (!ortMjsSource.includes(ortWasmName)) {
-  throw new Error(
-    `${ortMjsName} does not reference ${ortWasmName}; refusing to mix ONNX Runtime Web files.`,
-  );
-}
-
 const publicDir = path.join(frontendRoot, "public");
-const onnxTargetDir = path.join(publicDir, "onnx");
-recreateDir(onnxTargetDir);
-copyFileSync(ortMjsPath, path.join(onnxTargetDir, ortMjsName));
-copyFileSync(ortWasmPath, path.join(onnxTargetDir, ortWasmName));
+
+/**
+ * Two speech engines resolve their own `onnxruntime-web` build, and the
+ * versions are allowed to differ (npm nests whichever copy a consumer pins):
+ *
+ * - `@huggingface/transformers` (Kokoro-82M worker) → `public/onnx/`:
+ *   the `ort-wasm-simd-threaded.jsep.mjs` loader + `.wasm` pair.
+ * - `@biwills/kittentts` (KittenTTS worker, exact peer pin) →
+ *   `public/onnx-kitten/`: the `ort.wasm.bundle.min.mjs` API module (what the
+ *   `onnxruntime-web/wasm` subpath resolves to in a browser) + the
+ *   `ort-wasm-simd-threaded.wasm` binary it fetches from its own directory.
+ *
+ * Each copy is validated against the package the consuming engine resolves,
+ * so the loader/binary pair can never mix versions.
+ */
+function resolveConsumerDir(consumerSpecifier) {
+  return resolvePackageDir(consumerSpecifier);
+}
+
+function resolveOrtDirFrom(consumerSpecifier) {
+  let consumerDir;
+  try {
+    consumerDir = resolveConsumerDir(consumerSpecifier);
+  } catch (cause) {
+    // ESM-only packages expose no require main; their exports map still
+    // publishes ./package.json, which resolves to the same directory.
+    if (!String(cause).includes("ERR_PACKAGE_PATH_NOT_EXPORTED")) throw cause;
+    consumerDir = resolvePackageDir(`${consumerSpecifier}/package.json`);
+  }
+  const requireFromConsumer = createRequire(
+    path.join(consumerDir, "package.json"),
+  );
+  return {
+    consumerDir,
+    ortDir: resolvePackageDir("onnxruntime-web", requireFromConsumer),
+  };
+}
+
+// --- ONNX Runtime Web for the Kokoro worker (transformers-resolved) ---------
+{
+  const { ortDir } = resolveOrtDirFrom("@huggingface/transformers");
+  const ortPackage = readJson(path.join(ortDir, "package.json"));
+  const ortDistDir = path.join(ortDir, "dist");
+  const ortMjsName = "ort-wasm-simd-threaded.jsep.mjs";
+  const ortWasmName = "ort-wasm-simd-threaded.jsep.wasm";
+  const ortMjsPath = path.join(ortDistDir, ortMjsName);
+  const ortWasmPath = path.join(ortDistDir, ortWasmName);
+  assertFile(ortMjsPath, "ONNX Runtime Web loader");
+  assertFile(ortWasmPath, "ONNX Runtime Web WASM binary");
+  assertWasmMagic(ortWasmPath, "ONNX Runtime Web WASM binary");
+
+  // The loader and binary must be the pair that belongs to this package build.
+  const ortMjsSource = readFileSync(ortMjsPath, "utf8");
+  if (!ortMjsSource.includes(ortWasmName)) {
+    throw new Error(
+      `${ortMjsName} does not reference ${ortWasmName}; refusing to mix ONNX Runtime Web files.`,
+    );
+  }
+
+  const onnxTargetDir = path.join(publicDir, "onnx");
+  recreateDir(onnxTargetDir);
+  copyFileSync(ortMjsPath, path.join(onnxTargetDir, ortMjsName));
+  copyFileSync(ortWasmPath, path.join(onnxTargetDir, ortWasmName));
+  console.log(
+    `[shaberu] Kokoro ONNX assets: onnxruntime-web ${ortPackage.version} -> public/onnx (${ortMjsName}, ${ortWasmName}).`,
+  );
+}
+
+// --- ONNX Runtime Web binary for the KittenTTS worker (SDK peer pin) --------
+{
+  const { consumerDir, ortDir } = resolveOrtDirFrom("@biwills/kittentts");
+  const ortPackage = readJson(path.join(ortDir, "package.json"));
+  const kittenPackage = readJson(
+    path.join(consumerDir, "package.json"),
+  );
+  const pinnedPeer = kittenPackage.peerDependencies?.["onnxruntime-web"];
+  if (pinnedPeer && ortPackage.version !== pinnedPeer) {
+    throw new Error(
+      `onnxruntime-web ${ortPackage.version} resolved for @biwills/kittentts does not satisfy its peer pin ${pinnedPeer}. Re-run npm install to deduplicate.`,
+    );
+  }
+
+  // The KittenTTS worker bundles the ORT Web JS module itself (a static
+  // `import("onnxruntime-web/wasm")` that Turbopack compiles into the worker
+  // chunk); only the wasm binary is fetched at runtime, from
+  // `env.wasm.wasmPaths = { wasm: "/onnx-kitten/ort-wasm-simd-threaded.wasm" }`.
+  const ortDistDir = path.join(ortDir, "dist");
+  const kittenWasmName = "ort-wasm-simd-threaded.wasm";
+  const kittenWasmPath = path.join(ortDistDir, kittenWasmName);
+  assertFile(kittenWasmPath, "KittenTTS ONNX Runtime Web WASM binary");
+  assertWasmMagic(kittenWasmPath, "KittenTTS ONNX Runtime Web WASM binary");
+
+  const kittenTargetDir = path.join(publicDir, "onnx-kitten");
+  recreateDir(kittenTargetDir);
+  copyFileSync(kittenWasmPath, path.join(kittenTargetDir, kittenWasmName));
+  console.log(
+    `[shaberu] KittenTTS ONNX assets: onnxruntime-web ${ortPackage.version} -> public/onnx-kitten (${kittenWasmName}).`,
+  );
+}
 
 // --- uccharan G2P -----------------------------------------------------------
 const uccharanDir = resolvePackageDir("uccharan");
@@ -188,5 +251,5 @@ for (const name of uccharanPacks) {
 }
 
 console.log(
-  `[shaberu] TTS assets ready: onnxruntime-web ${ortPackage.version} -> public/onnx (${ortMjsName}, ${ortWasmName}); uccharan ${uccharanPackage.version} -> public/uccharan (${uccharanPacks.length} packs).`,
+  `[shaberu] TTS assets ready: uccharan ${uccharanPackage.version} -> public/uccharan (${uccharanPacks.length} packs).`,
 );

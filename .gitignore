@@ -13,6 +13,7 @@ pnpm-debug.log*
 # Generated TTS runtime assets (copied from installed packages by
 # frontend/scripts/copy-tts-assets.mjs on install/dev/build).
 frontend/public/onnx/
+frontend/public/onnx-kitten/
 frontend/public/uccharan/
 
 # Python
