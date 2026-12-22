@@ -21,6 +21,7 @@ import {
   getLocalTtsStatus,
   getLocalWasmOptIn,
   getPreferDeviceEngine,
+  retryLocalKokoro,
   setLocalWasmOptIn,
   setPreferDeviceEngine,
   subscribeLocalTts,
@@ -332,6 +333,27 @@ function VoicePickerPopover({
             </p>
           )}
         </div>
+        {/* Session circuit-breaker: a local Kokoro timeout pauses the neural
+            engine for the rest of the session so playback never re-pays the
+            (e.g. 18s) stall on every sentence. One tap opts back in. */}
+        {ttsStatus.localTripped && localWasmOptIn && !mobile && (
+          <div className="rounded-xl border border-ochre/40 bg-ochre/10 px-3 py-2">
+            <p
+              role="status"
+              className="font-mono text-[9px] leading-snug text-ochre"
+            >
+              Local neural paused after a synthesis timeout — Browser TTS is
+              narrating for the rest of this session.
+            </p>
+            <button
+              type="button"
+              onClick={() => retryLocalKokoro()}
+              className={`mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-full border border-ochre/50 px-2.5 py-1 font-label text-[10px] font-semibold text-ochre transition hover:bg-ochre/10 motion-reduce:transition-none ${FOCUS_RING}`}
+            >
+              Retry Neural
+            </button>
+          </div>
+        )}
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
             const active = gender === pill.id;
