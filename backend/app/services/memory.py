@@ -23,6 +23,7 @@ from typing import Any
 
 from google import genai
 from google.genai import types
+from supabase import Client, create_client
 
 from app.config import get_settings
 from app.services.highlights import (
@@ -31,7 +32,6 @@ from app.services.highlights import (
 )
 from app.services.identity import Identity
 from app.services.parser import ParsedDocument, render_pdf_cover
-from supabase import Client, create_client
 
 logger = logging.getLogger(__name__)
 

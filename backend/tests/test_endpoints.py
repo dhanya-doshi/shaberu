@@ -7,12 +7,13 @@ from types import SimpleNamespace
 
 import fitz
 import pytest
+from docx import Document as DocxDocument
+from fastapi.testclient import TestClient
+
 from app import config
 from app.main import app
 from app.services import parser
 from app.services.memory import get_memory_service
-from docx import Document as DocxDocument
-from fastapi.testclient import TestClient
 
 client = TestClient(app)
 

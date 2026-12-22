@@ -7,12 +7,13 @@ from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 import pytest
+from fastapi.testclient import TestClient
+
 from app.config import Settings, get_settings
 from app.main import app
 from app.routers import support as support_router
 from app.schemas import SupportReportRequest
 from app.services.support import IssueReporter, ReportRateLimiter
-from fastapi.testclient import TestClient
 
 
 @pytest.fixture

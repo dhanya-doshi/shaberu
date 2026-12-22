@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import fitz
 import pytest
+
 from app.services import parser
 from app.services.autoskip import (
     AutoSkipSettings,

@@ -7,11 +7,12 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
+
 from app.main import app
 from app.routers import documents as documents_router
 from app.services import memory
 from app.services.memory import MemoryService
-from fastapi.testclient import TestClient
 
 
 @pytest.fixture

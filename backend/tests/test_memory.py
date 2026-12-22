@@ -10,6 +10,8 @@ from typing import Any
 
 import fitz
 import pytest
+from fastapi.testclient import TestClient
+
 from app.main import app
 from app.routers import documents as documents_router
 from app.services import memory
@@ -22,7 +24,6 @@ from app.services.memory import (
     chunk_text,
 )
 from app.services.parser import Page, ParsedDocument
-from fastapi.testclient import TestClient
 
 EMBEDDING_DIMS = 768
 GUEST_A = "11111111-1111-4111-8111-111111111111"

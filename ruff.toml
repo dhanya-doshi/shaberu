@@ -1,0 +1,28 @@
+# Ruff configuration for the Shaberu repository.
+#
+# WHY THIS FILE EXISTS
+# -------------------
+# The backend CI lints with `ruff check backend` from the repository root,
+# while local development frequently runs `ruff check .` from inside
+# `backend/`. Ruff's isort classification is working-directory sensitive: it
+# resolves first-party packages against the project root's `src`, and falls
+# back to a built-in package list for third-party detection. Two backend
+# packages therefore landed in different sections depending on where ruff ran:
+#
+#   * `app` lives in `backend/app`, so from the repo root it is NOT found in
+#     `src` and got folded into the third-party section, while from `backend/`
+#     it is correctly first-party.
+#   * `supabase` is not in ruff's built-in third-party list, so a root
+#     invocation treated it as unknown (first-party) even though it is a
+#     normal installed dependency.
+#
+# The two invocations therefore expected *conflicting* import orderings for the
+# same files, and a fix validated locally could still fail CI (and vice
+# versa). Pinning the classification here makes it — and the canonical import
+# order — identical no matter where ruff is invoked from, across ruff versions.
+#
+# Keep new backend modules importing `app.*` (first-party) and add any newly
+# unrecognized dependency to `known-third-party` below.
+[lint.isort]
+known-first-party = ["app"]
+known-third-party = ["supabase"]
