@@ -25,13 +25,14 @@ import {
   type LocalDeviceSpeech,
   cancelPendingSynthesis,
 } from "@/lib/local-tts";
-import { unlockAudioOnGesture } from "@/lib/audio-unlock";
+import { getUnlockedContextSampleRate, unlockAudioOnGesture } from "@/lib/audio-unlock";
 import {
-  GaplessAudioEngine,
-  createGaplessContext,
-  type GaplessAudioContext,
-} from "@/lib/gapless-engine";
-import type { KittenSpeech } from "@/lib/kitten-tts";
+  KITTEN_MODEL_SPEED,
+  cancelKittenAutoRetry,
+  refreshKittenAutoRetry,
+  resetKittenRetryStreak,
+} from "@/lib/kitten-tts";
+import { pcmToWavBlob } from "@/lib/pcm-wav";
 import {
   cancelWebSpeech,
   createWebSpeechUtterance,
@@ -40,7 +41,7 @@ import {
   resumeWebSpeech,
   startWebSpeechWatchdog,
 } from "@/lib/web-speech";
-import { DEFAULT_SHABERU_VOICE_ID, findVoice, isKnownVoice } from "@/lib/voices";
+import { DEFAULT_SHABERU_VOICE_ID, isKnownVoice } from "@/lib/voices";
 import { applyAutoSkip, readAutoSkipOverrides } from "@/lib/annotations";
 import { moveQueueItemToIndex } from "@/lib/queue";
 import { clearPrebufferedAudio, selectVoice } from "@/lib/voice-hot-swap";
@@ -94,25 +95,10 @@ export const LOOKAHEAD_SENTENCES = 2;
 /** Minimum spacing between localStorage/API progress writes. */
 const POSITION_WRITE_INTERVAL_MS = 1500;
 
-/** A sentence prepared for playback: Kokoro/cloud audio, device speech, or
- * raw KittenTTS PCM for the gapless Web Audio queue. */
+/** A sentence prepared for playback: Kokoro/cloud/KittenTTS audio or device speech. */
 type PrimedSentence =
   | { kind: "audio"; boundaries: WordBoundary[] }
-  | { kind: "device"; speech: LocalDeviceSpeech }
-  | { kind: "kitten"; speech: KittenSpeech };
-
-/**
- * KittenTTS playback rig: the gapless AudioBuffer scheduler plus the master
- * gain the sleep timer fades. PCM never touches a Blob URL or <audio>
- * element; speed changes ride `playbackRate` without re-synthesis.
- */
-interface KittenAudioRig {
-  engine: GaplessAudioEngine;
-  /** Master gain (sleep-timer fades); null when Web Audio lacks createGain. */
-  gain: GainNode | null;
-  /** Routed context (sources connect through the master gain). */
-  context: GaplessAudioContext;
-}
+  | { kind: "device"; speech: LocalDeviceSpeech };
 
 /** State of the sentence currently narrated by the Web Speech engine. */
 interface ActiveSpeech {
@@ -285,18 +271,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const speechEndResolveRef = useRef<(() => void) | null>(null);
   const speechArmResolveRef = useRef<(() => void) | null>(null);
   const speechWordTimerRef = useRef<number | null>(null);
-  /** KittenTTS gapless Web Audio rig (lazy: created on the first kitten sentence). */
-  const kittenRigRef = useRef<KittenAudioRig | null>(null);
-  /** Queue cursor of the sentence the kitten engine is narrating (-1 when none). */
-  const kittenActiveIndexRef = useRef(-1);
-  /** True while the listener paused a kitten sentence mid-way (resumable). */
-  const kittenPausedRef = useRef(false);
-  /** Resolves when the narrated kitten sentence ends (or is cancelled). */
-  const kittenEndResolveRef = useRef<(() => void) | null>(null);
-  const kittenEndIndexRef = useRef(-1);
-  const kittenWordTimerRef = useRef<number | null>(null);
-  const kittenBoundariesRef = useRef(new Map<number, WordBoundary[]>());
-  const kittenPushedRef = useRef(new Set<number>());
+  /** Dedupe set for the one-shot KittenTTS audio-path diagnostic log. */
+  const kittenDiagnosticRef = useRef(new Set<string>());
   const activeDocumentRef = useRef<PlaybackDocument | null>(null);
   const positionRef = useRef({ page: 1, sentence: 0 });
   const currentPageRef = useRef(1);
@@ -455,9 +431,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     if (!audio || !queueModeRef.current) return;
     // Device-engine sentences track their word cursor with a dedicated timer.
     if (activeSpeechRef.current) return;
-    // KittenTTS sentences ride the gapless Web Audio engine and track their
-    // word cursor from the AudioContext clock instead.
-    if (kittenActiveIndexRef.current >= 0) return;
     const boundaries = boundariesForAudio(audio);
     const next = findActiveWordIndex(boundaries, audio.currentTime * 1000);
     if (next !== activeWordIndexRef.current) {
@@ -493,211 +466,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     clearActiveWord();
     cancelWebSpeech();
   }, [stopSpeechWordTimer]);
-
-  // -- KittenTTS gapless Web Audio playback ---------------------------------
-
-  const stopKittenWordTimer = useCallback(() => {
-    if (kittenWordTimerRef.current !== null) {
-      window.clearInterval(kittenWordTimerRef.current);
-      kittenWordTimerRef.current = null;
-    }
-  }, []);
-
-  /**
-   * Advance the word cursor for a KittenTTS sentence from the AudioContext
-   * clock. Boundaries live in 1.0× media time; the engine's wall-clock offset
-   * is scaled by the live `playbackRate` so the highlight tracks speed
-   * changes without re-synthesis.
-   */
-  const startKittenWordTimer = useCallback(() => {
-    stopKittenWordTimer();
-    kittenWordTimerRef.current = window.setInterval(() => {
-      const rig = kittenRigRef.current;
-      const cursor = kittenActiveIndexRef.current;
-      if (!rig || cursor < 0) return;
-      const position = rig.engine.position();
-      if (!position || position.index !== cursor) return;
-      const boundaries = kittenBoundariesRef.current.get(cursor);
-      if (!boundaries || boundaries.length === 0) return;
-      const mediaMs = position.offsetSec * rig.engine.getRate() * 1000;
-      const last = boundaries[boundaries.length - 1];
-      const totalMs = Math.max(last.offset_ms + last.duration_ms, 1);
-      const next = findActiveWordIndex(
-        boundaries,
-        Math.min(mediaMs, totalMs),
-      );
-      if (next !== activeWordIndexRef.current) {
-        activeWordIndexRef.current = next;
-        if (next >= 0) {
-          publishActiveWord({
-            page: currentPageRef.current,
-            sentence: currentSentenceIndexRef.current,
-            wordIndex: next,
-          });
-        } else {
-          clearActiveWord();
-        }
-      }
-    }, 200);
-  }, [stopKittenWordTimer]);
-
-  /**
-   * Lazily create the shared KittenTTS audio rig: one AudioContext, one
-   * master gain (for sleep-timer fades), and the gapless scheduler that
-   * turns transferable PCM into back-to-back AudioBuffers.
-   */
-  const ensureKittenRig = useCallback((): KittenAudioRig | null => {
-    if (kittenRigRef.current) return kittenRigRef.current;
-    const context = createGaplessContext();
-    if (!context) return null;
-    let gain: GainNode | null = null;
-    try {
-      const full = context as unknown as AudioContext;
-      if (typeof full.createGain === "function") {
-        gain = full.createGain();
-        gain.connect(full.destination);
-      }
-    } catch {
-      gain = null;
-    }
-    // Route every scheduled source through the master gain when available.
-    const routed: GaplessAudioContext = gain
-      ? {
-          get currentTime() {
-            return context.currentTime;
-          },
-          get state() {
-            return context.state;
-          },
-          destination: gain,
-          createBuffer: (channels, length, sampleRate) =>
-            context.createBuffer(channels, length, sampleRate),
-          createBufferSource: () => context.createBufferSource(),
-          resume: () => context.resume(),
-        }
-      : context;
-    const engine = new GaplessAudioEngine(routed, {
-      onSentenceEnd: (index) => {
-        if (kittenEndIndexRef.current !== index) return;
-        const resolve = kittenEndResolveRef.current;
-        kittenEndResolveRef.current = null;
-        kittenEndIndexRef.current = -1;
-        resolve?.();
-      },
-    });
-    const rig: KittenAudioRig = { engine, gain, context: routed };
-    kittenRigRef.current = rig;
-    return rig;
-  }, []);
-
-  /**
-   * Create/resume the KittenTTS AudioContext inside a user gesture — the
-   * same mobile-unlock insurance `unlockAudioOnGesture` + `primeSpeechSynthesis`
-   * give the element and Web Speech paths. No-op unless the current voice
-   * belongs to the local pack, so non-KittenTTS listeners never pay for a
-   * context.
-   */
-  const primeKittenContext = useCallback((voiceId?: string) => {
-    const effective = voiceId?.trim() || voiceRef.current;
-    if (findVoice(effective)?.engine !== "kitten") return;
-    const rig = ensureKittenRig();
-    if (!rig) return;
-    try {
-      if (rig.context.state === "suspended") {
-        void rig.context.resume().catch(() => undefined);
-      }
-    } catch {
-      // State probing can throw in exotic builds; start() resumes anyway.
-    }
-  }, [ensureKittenRig]);
-
-  /** Cache one synthesized kitten sentence (PCM → AudioBuffer) for the queue. */
-  const pushKittenSentence = useCallback(
-    (index: number, speech: KittenSpeech) => {
-      const rig = kittenRigRef.current;
-      if (!rig) return;
-      rig.engine.push(index, speech.audio, speech.sampleRate);
-      kittenPushedRef.current.add(index);
-      kittenBoundariesRef.current.set(index, speech.wordBoundaries);
-    },
-    [],
-  );
-
-  /**
-   * Stop all kitten playback and resolve any pending sentence wait. Called on
-   * skip/seek/new-track/voice hot-swap/stop; cancelling is not a failure and
-   * records no fallback reason.
-   */
-  const cancelKittenPlayback = useCallback(() => {
-    kittenEndResolveRef.current?.();
-    kittenEndResolveRef.current = null;
-    kittenEndIndexRef.current = -1;
-    stopKittenWordTimer();
-    kittenActiveIndexRef.current = -1;
-    kittenPausedRef.current = false;
-    kittenPushedRef.current.clear();
-    kittenBoundariesRef.current.clear();
-    const rig = kittenRigRef.current;
-    if (rig) {
-      rig.engine.invalidate();
-      if (rig.gain) {
-        try {
-          rig.gain.gain.value = 1;
-        } catch {
-          // Gain automation races are harmless.
-        }
-      }
-    }
-  }, [stopKittenWordTimer]);
-
-  /** Sleep-timer fade for a kitten sentence: ramp the master gain, then pause. */
-  const fadeOutAndPauseKitten = useCallback(() => {
-    const rig = kittenRigRef.current;
-    if (!rig) return;
-    const gain = rig.gain;
-    const finishPause = () => {
-      if (gain) {
-        try {
-          gain.gain.value = 1;
-        } catch {
-          // Ignore automation races.
-        }
-      }
-      rig.engine.pause();
-      kittenPausedRef.current = true;
-      stopKittenWordTimer();
-      userPausedRef.current = true;
-      isPlayingRef.current = false;
-      setPlaying(false);
-    };
-    if (!gain || !rig.engine.isPlaying()) {
-      finishPause();
-      return;
-    }
-    const initial = gain.gain.value || 1;
-    const startedAt = Date.now();
-    const timer = window.setInterval(() => {
-      if (!rig.engine.isPlaying()) {
-        window.clearInterval(timer);
-        try {
-          gain.gain.value = initial;
-        } catch {
-          // Ignore automation races.
-        }
-        return;
-      }
-      const progress = Math.min((Date.now() - startedAt) / SLEEP_FADE_MS, 1);
-      try {
-        gain.gain.value = Math.max(0, Math.min(1, initial * (1 - progress)));
-      } catch {
-        // Ignore automation races.
-      }
-      if (progress >= 1) {
-        window.clearInterval(timer);
-        finishPause();
-      }
-    }, 50);
-  }, [stopKittenWordTimer]);
 
   /**
    * Advance the word cursor for a device-narrated sentence. The Web Speech
@@ -835,12 +603,10 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     speechArmResolveRef.current?.();
     speechArmResolveRef.current = null;
     cancelSpeech();
-    // Stop the gapless KittenTTS engine and resolve its pending sentence wait.
-    cancelKittenPlayback();
     // Drop queued/in-flight synthesis so stale sentences never play after
     // skip/seek/new-track.
     cancelPendingSynthesis();
-  }, [cancelSpeech, cancelKittenPlayback]);
+  }, [cancelSpeech]);
 
   const attachGuards = useCallback((audio: HTMLAudioElement) => {
     // A new src, loadedmetadata, canplay, or play can each reset playbackRate
@@ -967,9 +733,13 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
    * Prepare one sentence for playback.
    *
    * Kokoro voices are synthesized in the Web Worker and primed onto an audio
-   * element (gapless pre-buffering + pitch-preserving playback speed). When
-   * the engine is still downloading, or the voice is device-only, the native
-   * Web Speech engine narrates the sentence instead.
+   * element (gapless pre-buffering + pitch-preserving playback speed).
+   * KittenTTS returns raw mono PCM, which is wrapped in a 16-bit WAV blob at
+   * the model's own sample rate and primed onto the exact same element path —
+   * so speed changes time-stretch with pitch preserved instead of resampling
+   * the buffer (the old "chipmunk" pitch bug). When the engine is still
+   * downloading, or the voice is device-only, the native Web Speech engine
+   * narrates the sentence instead.
    */
   const primeAudio = useCallback(
     async (
@@ -989,13 +759,18 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         return { kind: "device", speech };
       }
 
-      if (speech.kind === "kitten") {
-        // Raw transferable 24 kHz PCM: no WAV encoding, no Blob URL. The
-        // gapless Web Audio engine turns it into back-to-back AudioBuffers.
-        return { kind: "kitten", speech };
-      }
+      // KittenTTS: clamp/encode the model-rate mono PCM into a canonical WAV
+      // container, then share the HTMLAudioElement path below. The model
+      // always runs at 1.0x (no double-speeding); speed is applied once by the
+      // element with pitch preservation enabled.
+      const isKitten = speech.kind === "kitten";
+      const blob = isKitten
+        ? pcmToWavBlob(speech.audio, speech.sampleRate)
+        : speech.blob;
+      const boundariesInput = speech.wordBoundaries;
+      const durationMs = speech.durationMs;
 
-      const url = URL.createObjectURL(speech.blob);
+      const url = URL.createObjectURL(blob);
       const isActive = audio === audioRef.current;
       const previous = isActive ? activeUrlRef.current : spareUrlRef.current;
       if (isActive) activeUrlRef.current = url;
@@ -1004,8 +779,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       const spoken = stripMarkdownForSpeech(item.text) || item.text;
       const boundaries = normalizeWordBoundaries(
         spoken,
-        speech.wordBoundaries,
-        speech.durationMs,
+        boundariesInput,
+        durationMs,
       );
       audioSentenceRef.current.set(audio, spoken);
       audioBoundariesRef.current.set(audio, boundaries);
@@ -1020,6 +795,20 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       // Re-assert the user's speed on every sentence so playback stays at the
       // chosen rate across sentence transitions.
       applyPlaybackSpeed(audio, playbackSpeedRef.current);
+      if (isKitten) {
+        const key = `${voice}@${speech.sampleRate}`;
+        if (!kittenDiagnosticRef.current.has(key)) {
+          kittenDiagnosticRef.current.add(key);
+          console.debug("[shaberu] KittenTTS audio path", {
+            voiceId: voice,
+            modelSampleRate: speech.sampleRate,
+            audioContextSampleRate: getUnlockedContextSampleRate(),
+            modelSpeedArg: KITTEN_MODEL_SPEED,
+            elementPlaybackRate: audio.playbackRate,
+            preservesPitch: audio.preservesPitch,
+          });
+        }
+      }
       if (previous && previous !== url) URL.revokeObjectURL(previous);
       return { kind: "audio", boundaries };
     },
@@ -1107,6 +896,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const expireSleepTimer = useCallback(() => {
     const audio = audioRef.current;
+    cancelKittenAutoRetry();
     clearSleepTimerState();
     if (audio && !audio.paused) {
       fadeOutAndPause(audio);
@@ -1119,19 +909,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       userPausedRef.current = true;
       isPlayingRef.current = false;
       setPlaying(false);
-    } else if (
-      kittenActiveIndexRef.current >= 0 &&
-      kittenRigRef.current?.engine.isPlaying()
-    ) {
-      // KittenTTS sentence: fade the master gain, then pause the buffer.
-      fadeOutAndPauseKitten();
     }
-  }, [
-    clearSleepTimerState,
-    fadeOutAndPause,
-    fadeOutAndPauseKitten,
-    stopSpeechWordTimer,
-  ]);
+  }, [clearSleepTimerState, fadeOutAndPause, stopSpeechWordTimer]);
 
   const setSleepTimer = useCallback(
     (option: SleepTimerOptionId) => {
@@ -1289,72 +1068,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     [startSpeechWordTimer, stopSpeechWordTimer],
   );
 
-  /**
-   * Narrate one KittenTTS sentence through the gapless Web Audio engine.
-   * Resolves when the sentence ends naturally, is resumed after a pause, or
-   * is cancelled/stale — playback never hangs and ``playing`` stays stable.
-   *
-   * Gapless continuation: when the next sentence was already pre-buffered
-   * (pushed while this one played), the engine has it scheduled
-   * back-to-back, so this simply waits for its own end instead of restarting
-   * the clock. A missing/rate-changed sentence restarts from its offset at
-   * the live `playbackRate` — never re-synthesized.
-   */
-  const playKittenSentence = useCallback(
-    async (
-      cursor: number,
-      speech: KittenSpeech,
-      startOffsetSec = 0,
-    ): Promise<boolean> => {
-      const rig = ensureKittenRig();
-      if (!rig) {
-        // Web Audio unavailable: the caller narrates this sentence with the
-        // device engine instead of silently skipping it.
-        return false;
-      }
-      if (!kittenPushedRef.current.has(cursor)) {
-        pushKittenSentence(cursor, speech);
-      }
-      kittenActiveIndexRef.current = cursor;
-      kittenPausedRef.current = false;
-
-      const position = rig.engine.position();
-      const alreadySounding =
-        rig.engine.isPlaying() &&
-        position !== null &&
-        position.index === cursor &&
-        startOffsetSec === 0;
-      if (!alreadySounding) {
-        rig.engine.start(cursor, startOffsetSec);
-      }
-
-      isPlayingRef.current = true;
-      userPausedRef.current = false;
-      setPlaying(true);
-      startKittenWordTimer();
-
-      await new Promise<void>((resolve) => {
-        kittenEndIndexRef.current = cursor;
-        kittenEndResolveRef.current = resolve;
-      });
-      // Skip/seek/new-track resolve this promise early via cancelPending;
-      // the run's own token checks then exit the stale loop. On a natural
-      // end, release the word cursor so the next (possibly different-engine)
-      // sentence tracks highlighting normally.
-      stopKittenWordTimer();
-      if (kittenActiveIndexRef.current === cursor) {
-        kittenActiveIndexRef.current = -1;
-      }
-      return true;
-    },
-    [
-      ensureKittenRig,
-      pushKittenSentence,
-      startKittenWordTimer,
-      stopKittenWordTimer,
-    ],
-  );
-
   const runQueue = useCallback(
     async (
       items: PlaybackQueueItem[],
@@ -1390,14 +1103,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         nextIndex: number,
         prebuffered: PrimedSentence | null,
       ) => {
-        if (prebuffered !== null && prebuffered.kind === "kitten") {
-          // Cache the pre-buffered PCM now so the gapless engine can schedule
-          // it back-to-back the moment the current sentence ends.
-          pushKittenSentence(nextIndex, prebuffered.speech);
-          activePrimedIndexRef.current = nextIndex;
-          primedRef.current = prebuffered;
-          return;
-        }
         if (prebuffered !== null && prebuffered.kind === "audio") {
           // Promote the pre-buffered element: the next sentence starts with
           // the same speed and no synthesis gap.
@@ -1508,89 +1213,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
               prebufferPromise === null
                 ? null
                 : await prebufferPromise;
-            if (token !== playbackTokenRef.current) return;
-            applyPrebuffered(nextIndex, prebuffered);
-            cursor = nextIndex;
-            continue;
-          }
-
-          if (primed.kind === "kitten") {
-            // KittenTTS sentence: the gapless Web Audio engine schedules the
-            // raw 24 kHz PCM; no audio element, no Blob URL involved.
-            setLoading(false);
-            if (!shouldAutoplay) {
-              // Stay paused on this exact sentence; pressing Play arms it and
-              // the queue loop continues so later sentences still auto-advance.
-              userPausedRef.current = true;
-              await waitForSpeechArm();
-              if (token !== playbackTokenRef.current) return;
-              userPausedRef.current = false;
-            }
-            shouldAutoplay = true;
-
-            let startOffsetSec = 0;
-            if (
-              cursor === startIndex &&
-              typeof startWordIndex === "number" &&
-              startWordIndex > 0
-            ) {
-              startOffsetSec =
-                resolveWordStartMs(
-                  primed.speech.wordBoundaries,
-                  startWordIndex,
-                  stripMarkdownForSpeech(item.text) || item.text,
-                  primed.speech.durationMs,
-                ) / 1000;
-            }
-
-            const prebufferPromise = primeNext(cursor);
-            const played = await playKittenSentence(
-              cursor,
-              primed.speech,
-              startOffsetSec,
-            );
-            if (token !== playbackTokenRef.current) return;
-            if (!played) {
-              // No Web Audio at all: never skip a sentence silently —
-              // narrate it with the device engine and surface the reason.
-              reportPlaybackFallback(
-                "Web Audio is unavailable; browser TTS narration.",
-              );
-              const fallback = isWebSpeechSupported()
-                ? deviceSpeechForPlayback(
-                    item.text,
-                    voices[cursor] ?? "",
-                    playbackSpeedRef.current,
-                  )
-                : null;
-              if (!fallback) {
-                isPlayingRef.current = false;
-                setPlaying(false);
-                throw new Error(
-                  "Neither Web Audio nor Web Speech is available for KittenTTS narration.",
-                );
-              }
-              await playSpeechSentence(item, fallback, token);
-              if (token !== playbackTokenRef.current) return;
-              const fallbackNext = resolveNaturalEndAdvance(
-                items,
-                cursor,
-                token,
-                playbackTokenRef.current,
-              );
-              if (fallbackNext === null) break;
-              cursor = fallbackNext;
-              continue;
-            }
-            const nextIndex = resolveNaturalEndAdvance(
-              items,
-              cursor,
-              token,
-              playbackTokenRef.current,
-            );
-            if (nextIndex === null) break;
-            const prebuffered =
-              prebufferPromise === null ? null : await prebufferPromise;
             if (token !== playbackTokenRef.current) return;
             applyPrebuffered(nextIndex, prebuffered);
             cursor = nextIndex;
@@ -1725,10 +1347,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       clearSleepTimerState,
       getAudio,
       getSpare,
-      playKittenSentence,
       playSpeechSentence,
       primeAudio,
-      pushKittenSentence,
       remember,
       resetActiveWord,
       seekAudioToWord,
@@ -1744,15 +1364,16 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     setRateState(next);
     if (audioRef.current) applyPlaybackSpeed(audioRef.current, next);
     if (spareRef.current) applyPlaybackSpeed(spareRef.current, next);
-    // KittenTTS: re-time the AudioBuffer schedule at the new playbackRate —
-    // the current sentence restarts from its offset, nothing is re-synthesized.
-    kittenRigRef.current?.engine.setRate(next);
   }, []);
 
   const setVoiceId = useCallback(
     (next: string) => {
       const clean = next.trim();
       if (!clean || clean === voiceRef.current) return;
+
+      // Changing voice resets the KittenTTS retry streak and cancels pending
+      // retry timers (a retry belongs to the voice that timed out).
+      resetKittenRetryStreak();
 
       // Update the active voice reference/state/localStorage immediately so a
       // hot-swap never waits for synthesis or a re-render.
@@ -1815,7 +1436,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       // browsers mute speechSynthesis until a real user gesture touches it).
       unlockAudioOnGesture();
       primeSpeechSynthesis();
-      primeKittenContext(track.voiceId);
       const items = buildPlaybackQueue(
         track.pages,
         track.startPage,
@@ -1881,7 +1501,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         track.startWordIndex,
       );
     },
-    [applyMediaSession, cancelPending, primeKittenContext, runQueue],
+    [applyMediaSession, cancelPending, runQueue],
   );
 
   const playQueueEntry = useCallback(
@@ -2044,6 +1664,19 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     setActiveQueueEntryId(null);
   }, [updateQueue]);
 
+  // KittenTTS auto-retry lifecycle: sync the persisted opt-in preference once
+  // on mount and cancel pending retry timers whenever the tab is hidden (the
+  // listener left; nothing should recycle the worker in the background).
+  useEffect(() => {
+    refreshKittenAutoRetry();
+    const onVisibilityChange = () => {
+      if (document.visibilityState === "hidden") cancelKittenAutoRetry();
+    };
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () =>
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+  }, []);
+
   useEffect(() => {
     playQueueEntryRef.current = playQueueEntry;
   }, [playQueueEntry]);
@@ -2069,7 +1702,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const playText = useCallback(
     async (text: string, options?: PlayTextOptions) => {
       unlockAudioOnGesture();
-      primeKittenContext(options?.voiceId);
       const sentences = flattenParagraphs(buildParagraphs(text));
       if (!sentences.length) return;
 
@@ -2104,7 +1736,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
       await runQueue(items, voices, token, 0, true);
     },
-    [applyMediaSession, cancelPending, primeKittenContext, runQueue],
+    [applyMediaSession, cancelPending, runQueue],
   );
 
   const playBlob = useCallback(
@@ -2184,6 +1816,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   );
 
   const pause = useCallback(() => {
+    // Pausing is a clear "stop trying for now" signal: cancel any pending
+    // KittenTTS auto-retry timer until the listener presses Play again.
+    cancelKittenAutoRetry();
     userPausedRef.current = true;
     isPlayingRef.current = false;
     clearActiveWord();
@@ -2198,39 +1833,15 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       flushPositionNow();
       return;
     }
-    // Pause a kitten sentence mid-way: the gapless engine remembers the
-    // exact buffer offset and resume() restarts from it (no re-synthesis).
-    const kittenRig = kittenRigRef.current;
-    if (
-      kittenActiveIndexRef.current >= 0 &&
-      kittenRig &&
-      kittenRig.engine.isPlaying() &&
-      !speechArmResolveRef.current
-    ) {
-      kittenRig.engine.pause();
-      kittenPausedRef.current = true;
-      stopKittenWordTimer();
-      setPlaying(false);
-      remember(positionRef.current.page, positionRef.current.sentence);
-      flushPositionNow();
-      return;
-    }
     const audio = getAudio();
     if (audio.src && !audio.paused) audio.pause();
     else setPlaying(false);
     remember(positionRef.current.page, positionRef.current.sentence);
     flushPositionNow();
-  }, [
-    flushPositionNow,
-    getAudio,
-    remember,
-    stopSpeechWordTimer,
-    stopKittenWordTimer,
-  ]);
+  }, [flushPositionNow, getAudio, remember, stopSpeechWordTimer]);
 
   const resume = useCallback(() => {
     unlockAudioOnGesture();
-    primeKittenContext();
     // 0. Pressing Play after the queue finished naturally restarts cleanly
     // from the first readable sentence instead of replaying the last one.
     if (completedRef.current && queueRef.current) {
@@ -2264,21 +1875,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       setPlaying(true);
       return;
     }
-    // 1b. Resume a kitten sentence paused mid-buffer (exact offset kept).
-    const kittenRig = kittenRigRef.current;
-    if (
-      kittenPausedRef.current &&
-      kittenRig &&
-      kittenActiveIndexRef.current >= 0
-    ) {
-      kittenPausedRef.current = false;
-      userPausedRef.current = false;
-      kittenRig.engine.resume();
-      startKittenWordTimer();
-      isPlayingRef.current = true;
-      setPlaying(true);
-      return;
-    }
     // 2. Arm a device sentence the queue is paused on.
     const arm = speechArmResolveRef.current;
     if (arm) {
@@ -2300,17 +1896,14 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   }, [
     cancelPending,
     getAudio,
-    primeKittenContext,
     runQueue,
     startSpeechWordTimer,
-    startKittenWordTimer,
   ]);
 
   const toggle = useCallback(() => {
     // Runs synchronously inside the user's click/tap: unlock audio for the
     // element/synthesis work that follows the async pipeline.
     unlockAudioOnGesture();
-    primeKittenContext();
     if (activeSpeechRef.current) {
       const paused =
         typeof window !== "undefined" &&
@@ -2330,23 +1923,11 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       resume();
       return;
     }
-    // Kitten sentence: toggle the gapless engine between pause and resume.
-    if (kittenPausedRef.current) {
-      resume();
-      return;
-    }
-    if (
-      kittenActiveIndexRef.current >= 0 &&
-      kittenRigRef.current?.engine.isPlaying()
-    ) {
-      pause();
-      return;
-    }
     const audio = getAudio();
     if (!audio.src) return;
     if (audio.paused) resume();
     else pause();
-  }, [getAudio, pause, primeKittenContext, resume]);
+  }, [getAudio, pause, resume]);
 
   const jumpSentence = useCallback(
     (delta: number) => {
@@ -2381,26 +1962,6 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const skip = useCallback(
     (seconds: number) => {
-      // Kitten sentence: seek inside the current AudioBuffer; past either
-      // bound, jump to the neighbouring sentence like the element path does.
-      const kittenRig = kittenRigRef.current;
-      if (
-        kittenActiveIndexRef.current >= 0 &&
-        kittenRig &&
-        kittenRig.engine.isPlaying()
-      ) {
-        const position = kittenRig.engine.position();
-        if (position && position.index === kittenActiveIndexRef.current) {
-          const target = position.offsetSec + seconds;
-          if (target >= 0 && target < position.durationSec) {
-            kittenRig.engine.seek(position.index, target);
-            return;
-          }
-          jumpSentence(seconds > 0 ? 1 : -1);
-          return;
-        }
-      }
-
       const audio = getAudio();
       if (!audio.src) return;
 

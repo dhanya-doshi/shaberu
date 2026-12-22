@@ -13,6 +13,7 @@ import {
   XIcon,
 } from "@/components/icons";
 import { useOnboarding } from "@/components/onboarding";
+import { KittenAutoRetryToggle } from "@/components/kitten-auto-retry-toggle";
 import { ReportIssueButton } from "@/components/report-issue";
 import { Toggle } from "@/components/toggle";
 import {
@@ -510,6 +511,20 @@ export function AppearanceSettingsPanel({
           >
             Restore default auto-skip
           </button>
+        </div>
+      </section>
+
+      <section aria-label="KittenTTS Auto-Retry" className="border-t border-line pt-4">
+        <h3 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45">
+          Local Neural Voice
+        </h3>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-white/45">
+          KittenTTS 0.8 Nano runs on this device. If a cold load or synthesis
+          times out, optionally retry automatically (up to 3 times with 1s, 2s,
+          and 4s backoff) while Browser TTS narrates in the meantime.
+        </p>
+        <div className="mt-2.5 rounded-xl border border-line bg-white/[0.02] px-3 py-2">
+          <KittenAutoRetryToggle />
         </div>
       </section>
 

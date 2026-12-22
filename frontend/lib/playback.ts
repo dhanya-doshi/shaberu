@@ -12,6 +12,7 @@ export interface SpeedableAudio {
   playbackRate: number;
   preservesPitch?: boolean;
   webkitPreservesPitch?: boolean;
+  mozPreservesPitch?: boolean;
 }
 
 export interface StringStorage {
@@ -64,9 +65,17 @@ export function applyPlaybackSpeed(
   const next = clampPlaybackSpeed(speed);
   audio.defaultPlaybackRate = next;
   audio.playbackRate = next;
+  // Pitch-preserving speed is what keeps KittenTTS/Kokoro narrators from
+  // sounding high-pitched at 1.25x-2.00x: the element resamples with time
+  // stretching instead of a turntable-style pitch shift. Set every vendor
+  // prefix explicitly (mobile Safari / Firefox safety) — the standard flag
+  // defaults to true, but some engines still honor the prefixed ones.
   audio.preservesPitch = true;
   if ("webkitPreservesPitch" in audio) {
     audio.webkitPreservesPitch = true;
+  }
+  if ("mozPreservesPitch" in audio) {
+    audio.mozPreservesPitch = true;
   }
   return next;
 }

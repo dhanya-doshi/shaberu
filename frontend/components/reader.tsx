@@ -109,11 +109,14 @@ import {
   type PlaybackPageSentences,
 } from "@/lib/playback";
 import {
-  countPageWords,
-  estimatePageSeconds,
-  formatTimelineClock,
-  type TimelineTocEntry,
-} from "@/lib/timeline";
+  computeReadingTimeline,
+  elapsedSecondsForPosition,
+  formatReadingClock,
+  fractionForPosition,
+  positionForFraction,
+  type ReadingPosition,
+} from "@/lib/reading-time";
+import { type TimelineTocEntry } from "@/lib/timeline";
 import { sliceSegmentsForWord, tokenizeSentence } from "@/lib/words";
 import {
   USAGE_HEARTBEAT_INTERVAL_MS,
@@ -1177,6 +1180,21 @@ function LiveReadingPhrase({
   );
 }
 
+/** Tiny tabular clock leaf so playback re-renders only swap the digits. */
+const DockClock = memo(function DockClock({
+  seconds,
+  className = "",
+}: {
+  seconds: number;
+  className?: string;
+}) {
+  return (
+    <span className={`font-mono tabular-nums ${className}`}>
+      {formatReadingClock(seconds)}
+    </span>
+  );
+});
+
 export function Reader({ book }: { book: DocumentDetail }) {
   const player = usePlayback();
   const playTrack = player.playTrack;
@@ -1244,6 +1262,17 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [studyOpen, setStudyOpen] = useState(false);
   const [studyTab, setStudyTab] = useState<StudyTab>("recap");
   const [dockSpeedOpen, setDockSpeedOpen] = useState(false);
+  const [scrubPreview, setScrubPreview] = useState<
+    (ReadingPosition & { fraction: number }) | null
+  >(null);
+  const [isScrubbing, setIsScrubbing] = useState(false);
+  const scrubTrackRef = useRef<HTMLDivElement | null>(null);
+  const isScrubbingRef = useRef(false);
+  const scrubPreviewRef = useRef<
+    (ReadingPosition & { fraction: number }) | null
+  >(null);
+  const scrubKeyTimerRef = useRef<number | null>(null);
+  const scrubClearTimerRef = useRef<number | null>(null);
   // Document View chrome: layout mode (persisted per document), the slim
   // header's View-settings popover, Focus / full-reading mode, and the
   // temporary auto-hidden chrome.
@@ -1568,58 +1597,72 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
     return entries;
   }, [toc, pages]);
-  // Estimated clock at the start of each page, from word counts at the
-  // default listening pace; feeds timeline nodes and the dock scrubber.
-  const timelinePageClocks = useMemo(() => {
-    const clocks: number[] = [];
-    let running = 0;
-    for (const entry of pageSentenceLists) {
-      clocks.push(running);
-      const words = entry.sentences.reduce(
-        (sum, sentence) => sum + countPageWords(sentence),
-        0,
-      );
-      running += estimatePageSeconds(words);
+  // Dynamic, speed-adjusted reading timeline. Auto-Skip blanked sentences
+  // contribute zero words, and changing speed recomputes every clock instantly.
+  const readingTimeline = useMemo(
+    () =>
+      computeReadingTimeline(
+        playbackPageLists.map((entry) => ({
+          page: entry.page,
+          sentences: entry.sentences,
+        })),
+        { speed: player.rate },
+      ),
+    [playbackPageLists, player.rate],
+  );
+  const timelinePageClocks = useMemo(
+    () => readingTimeline.pages.map((entry) => entry.startSeconds),
+    [readingTimeline],
+  );
+  const timelinePageClocksByPage = useMemo(() => {
+    const clocks: Record<number, number> = {};
+    for (const entry of readingTimeline.pages) {
+      clocks[entry.page] = entry.startSeconds;
     }
     return clocks;
-  }, [pageSentenceLists]);
-  const timelineTotalSeconds = useMemo(() => {
-    const lastPage = pageSentenceLists[pageSentenceLists.length - 1];
-    const lastClock = timelinePageClocks[timelinePageClocks.length - 1] ?? 0;
-    if (!lastPage) return 0;
-    const words = lastPage.sentences.reduce(
-      (sum, sentence) => sum + countPageWords(sentence),
-      0,
-    );
-    return lastClock + estimatePageSeconds(words);
-  }, [pageSentenceLists, timelinePageClocks]);
-  const totalSentences = useMemo(
-    () => pageSentenceLists.reduce((sum, entry) => sum + entry.sentences.length, 0),
-    [pageSentenceLists],
-  );
+  }, [readingTimeline]);
+  const timelineTotalSeconds = readingTimeline.totalSeconds;
   const timelineActivePage =
     providerActive && playbackPageIndex >= 0 && spokenSentence >= 0
       ? (pages[playbackPageIndex]?.page ?? -1)
       : -1;
-  const readingFraction =
-    totalSentences > 0
-      ? Math.min(
-          Math.max(
-            providerActive && globalSentence >= 0
-              ? globalSentence / totalSentences
-              : resumePage > 0
-                ? ((sentenceOffsets[
-                    Math.min(Math.max(resumePage, 1), Math.max(totalPages, 1)) - 1
-                  ] ?? 0) +
-                    resume.sentence) /
-                  totalSentences
-                : 0,
-            0,
-          ),
-          1,
-        )
-      : 0;
-  const elapsedSeconds = Math.round(timelineTotalSeconds * readingFraction);
+  const resumeTimelinePageIndex = useMemo(() => {
+    const target = resumePage > 0 ? resumePage : 1;
+    const index = pages.findIndex((entry) => entry.page === target);
+    if (index >= 0) return index;
+    return Math.min(
+      Math.max(target - 1, 0),
+      Math.max(readingTimeline.pages.length - 1, 0),
+    );
+  }, [pages, readingTimeline.pages.length, resumePage]);
+  const liveTimelinePageIndex =
+    providerActive && playbackPageIndex >= 0 && spokenSentence >= 0
+      ? playbackPageIndex
+      : resumeTimelinePageIndex;
+  const liveTimelineSentenceIndex =
+    providerActive && playbackPageIndex >= 0 && spokenSentence >= 0
+      ? spokenSentence
+      : resume.sentence;
+  const liveReadingFraction = fractionForPosition(
+    readingTimeline,
+    liveTimelinePageIndex,
+    liveTimelineSentenceIndex,
+  );
+  const liveElapsedSeconds = elapsedSecondsForPosition(
+    readingTimeline,
+    liveTimelinePageIndex,
+    liveTimelineSentenceIndex,
+  );
+  const displayedFraction = scrubPreview
+    ? scrubPreview.fraction
+    : liveReadingFraction;
+  const displayedElapsedSeconds = scrubPreview
+    ? scrubPreview.seconds
+    : liveElapsedSeconds;
+  const elapsedSeconds = Math.round(displayedElapsedSeconds);
+  const displayedPreviewPage = scrubPreview
+    ? scrubPreview.page
+    : displayPage;
 
   const refreshOffline = useCallback(async () => {
     try {
@@ -2115,6 +2158,239 @@ export function Reader({ book }: { book: DocumentDetail }) {
       return;
     }
     reportPosition(book.id, clamped, startSentenceFor(clamped));
+  };
+
+  const seekToReadingPosition = useCallback(
+    (position: ReadingPosition) => {
+      setError(null);
+      setCurrentPage(position.page);
+      setBrowsing(false);
+      const targetPageIndex = pages.findIndex(
+        (entry) => entry.page === position.page,
+      );
+      const safeIndex =
+        targetPageIndex >= 0 ? targetPageIndex : Math.max(position.pageIndex, 0);
+      // Document View (text) and Clean Text View both scroll to the target;
+      // the PDF viewer follows its own `pageNumber` prop.
+      if (!(mode === "page" && pdfSource)) {
+        const globalTarget =
+          (sentenceOffsets[safeIndex] ?? 0) + position.sentenceIndex;
+        window.setTimeout(() => {
+          const element =
+            mode === "clean"
+              ? (document.querySelector<HTMLElement>(
+                  `[data-sentence-global="${globalTarget}"]`,
+                ) ?? document.getElementById(`page-${position.page}`))
+              : document.getElementById(`page-${position.page}`);
+          if (!element) return;
+          markProgrammaticScroll();
+          element.scrollIntoView({
+            behavior: "smooth",
+            block: mode === "clean" ? "center" : "start",
+          });
+        }, 60);
+      }
+      if (providerActive || player.playing) {
+        // Resume only when already playing; otherwise prime the new sentence
+        // while staying paused.
+        void startBookPlayback(
+          position.page,
+          position.sentenceIndex,
+          player.playing,
+        ).catch((cause) => {
+          setError(errorMessage(cause));
+        });
+        return;
+      }
+      reportPosition(book.id, position.page, position.sentenceIndex);
+    },
+    [
+      book.id,
+      markProgrammaticScroll,
+      mode,
+      pages,
+      pdfSource,
+      player.playing,
+      providerActive,
+      reportPosition,
+      sentenceOffsets,
+      setBrowsing,
+      startBookPlayback,
+    ],
+  );
+
+  const clearScrubTimers = useCallback(() => {
+    if (scrubKeyTimerRef.current !== null) {
+      window.clearTimeout(scrubKeyTimerRef.current);
+      scrubKeyTimerRef.current = null;
+    }
+    if (scrubClearTimerRef.current !== null) {
+      window.clearTimeout(scrubClearTimerRef.current);
+      scrubClearTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => () => clearScrubTimers(), [clearScrubTimers]);
+
+  const storeScrubPreview = useCallback(
+    (fraction: number) => {
+      const position = positionForFraction(readingTimeline, fraction);
+      const preview = { ...position, fraction };
+      scrubPreviewRef.current = preview;
+      setScrubPreview(preview);
+    },
+    [readingTimeline],
+  );
+
+  const scrubFromClientX = useCallback(
+    (clientX: number) => {
+      const rect = scrubTrackRef.current?.getBoundingClientRect();
+      if (!rect || rect.width <= 0) return;
+      const fraction = Math.min(
+        Math.max((clientX - rect.left) / rect.width, 0),
+        1,
+      );
+      storeScrubPreview(fraction);
+    },
+    [storeScrubPreview],
+  );
+
+  const endScrub = useCallback(
+    (commit: boolean) => {
+      if (!isScrubbingRef.current) return;
+      isScrubbingRef.current = false;
+      setIsScrubbing(false);
+      if (scrubKeyTimerRef.current !== null) {
+        window.clearTimeout(scrubKeyTimerRef.current);
+        scrubKeyTimerRef.current = null;
+      }
+      const preview = scrubPreviewRef.current;
+      if (!commit || !preview) {
+        scrubPreviewRef.current = null;
+        setScrubPreview(null);
+        return;
+      }
+      seekToReadingPosition({
+        pageIndex: preview.pageIndex,
+        sentenceIndex: preview.sentenceIndex,
+        page: preview.page,
+        seconds: preview.seconds,
+      });
+      // Keep the preview pinned briefly so the bar doesn't snap backwards
+      // before the provider publishes the seeked position.
+      if (scrubClearTimerRef.current !== null) {
+        window.clearTimeout(scrubClearTimerRef.current);
+      }
+      scrubClearTimerRef.current = window.setTimeout(() => {
+        scrubPreviewRef.current = null;
+        setScrubPreview(null);
+        scrubClearTimerRef.current = null;
+      }, 500);
+    },
+    [seekToReadingPosition],
+  );
+
+  const handleScrubPointerDown = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (readingTimeline.pages.length === 0) return;
+    if (event.pointerType === "mouse" && event.button !== 0) return;
+    event.preventDefault();
+    event.currentTarget.focus({ preventScroll: true });
+    try {
+      event.currentTarget.setPointerCapture(event.pointerId);
+    } catch {
+      // Pointer capture can be unavailable in older embedded webviews.
+    }
+    if (scrubKeyTimerRef.current !== null) {
+      window.clearTimeout(scrubKeyTimerRef.current);
+      scrubKeyTimerRef.current = null;
+    }
+    if (scrubClearTimerRef.current !== null) {
+      window.clearTimeout(scrubClearTimerRef.current);
+      scrubClearTimerRef.current = null;
+    }
+    isScrubbingRef.current = true;
+    setIsScrubbing(true);
+    scrubFromClientX(event.clientX);
+  };
+
+  const handleScrubPointerMove = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (!isScrubbingRef.current) return;
+    scrubFromClientX(event.clientX);
+  };
+
+  const handleScrubPointerUp = (
+    event: React.PointerEvent<HTMLDivElement>,
+  ) => {
+    if (!isScrubbingRef.current) return;
+    try {
+      if (event.currentTarget.hasPointerCapture(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+    } catch {
+      // Ignore capture release failures; endScrub still commits.
+    }
+    endScrub(true);
+  };
+
+  const handleScrubPointerCancel = () => {
+    if (!isScrubbingRef.current) return;
+    endScrub(false);
+  };
+
+  const handleScrubKeyDown = (
+    event: React.KeyboardEvent<HTMLDivElement>,
+  ) => {
+    if (readingTimeline.pages.length === 0) return;
+    const current = scrubPreviewRef.current?.fraction ?? liveReadingFraction;
+    const step = event.shiftKey ? 0.05 : 0.01;
+    let next: number;
+    switch (event.key) {
+      case "ArrowRight":
+      case "ArrowUp":
+        next = current + step;
+        break;
+      case "ArrowLeft":
+      case "ArrowDown":
+        next = current - step;
+        break;
+      case "Home":
+        next = 0;
+        break;
+      case "End":
+        next = 1;
+        break;
+      default:
+        return;
+    }
+    event.preventDefault();
+    storeScrubPreview(Math.min(Math.max(next, 0), 1));
+    // Debounce keyboard commits so a held key doesn't rebuild TTS per repeat.
+    if (scrubKeyTimerRef.current !== null) {
+      window.clearTimeout(scrubKeyTimerRef.current);
+    }
+    scrubKeyTimerRef.current = window.setTimeout(() => {
+      scrubKeyTimerRef.current = null;
+      const pending = scrubPreviewRef.current;
+      if (!pending) return;
+      seekToReadingPosition({
+        pageIndex: pending.pageIndex,
+        sentenceIndex: pending.sentenceIndex,
+        page: pending.page,
+        seconds: pending.seconds,
+      });
+      if (scrubClearTimerRef.current !== null) {
+        window.clearTimeout(scrubClearTimerRef.current);
+      }
+      scrubClearTimerRef.current = window.setTimeout(() => {
+        scrubPreviewRef.current = null;
+        setScrubPreview(null);
+        scrubClearTimerRef.current = null;
+      }, 500);
+    }, 140);
   };
 
   const scrollToActiveReading = useCallback(() => {
@@ -2617,7 +2893,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </p>
             <p className="truncate font-mono text-[9px] tabular-nums text-white/40 sm:text-[10px]">
               {providerActive
-                ? `Timeline · ${formatTimelineClock(elapsedSeconds)} / ${formatTimelineClock(timelineTotalSeconds)}`
+                ? `Timeline · ${formatReadingClock(elapsedSeconds)} / ${formatReadingClock(timelineTotalSeconds)}`
                 : `${maxPage} pages`}
               {" · "}
               {mode === "clean"
@@ -2986,7 +3262,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 >
                   <p className="page-eyebrow mb-2 font-mono text-[10px] uppercase tracking-[0.18em] text-white/30">
                     Page {entry.page} · Timeline{" "}
-                    {formatTimelineClock(timelinePageClocks[index] ?? 0)}
+                    {formatReadingClock(timelinePageClocks[index] ?? 0)}
                   </p>
                   <PageParagraphs
                     page={entry.page}
@@ -3157,24 +3433,87 @@ export function Reader({ book }: { book: DocumentDetail }) {
               mobile (focus mode collapses the mobile scrubber tier). */}
           <div className="flex flex-col gap-1 sm:h-[52px] sm:flex-row sm:items-center sm:gap-1.5">
             {/* Timeline scrubber + page position: top tier on mobile, inline
-                flex-1 region on desktop (order-5, between transport and speed). */}
-            <div className="reader-dock-scrubber order-1 flex min-w-0 items-center gap-2 pt-1 sm:order-5 sm:flex-1 sm:pt-0">
-              <div
-                className="h-1.5 min-w-0 flex-1 overflow-hidden rounded-full bg-surface-variant/60"
-                role="progressbar"
-                aria-valuemin={0}
-                aria-valuemax={100}
-                aria-valuenow={Math.round(readingFraction * 100)}
-                aria-label="Reading progress"
-              >
+                flex-1 region on desktop (order-5, between transport and speed).
+                Pointer-captured drag + keyboard slider (Arrow/Home/End). */}
+            <div
+              className="reader-dock-scrubber order-1 flex min-w-0 items-center gap-1.5 pt-1 sm:order-5 sm:flex-1 sm:gap-2 sm:pt-0"
+              data-scrubbing={isScrubbing ? "true" : undefined}
+            >
+              <DockClock
+                seconds={elapsedSeconds}
+                className="shrink-0 text-[10px] text-white/45 sm:text-[11px]"
+              />
+              <div className="relative min-w-0 flex-1">
                 <div
-                  className="h-full w-full rounded-full bg-accent transition-transform duration-500"
-                  style={{
-                    transform: `scaleX(${readingFraction})`,
-                    transformOrigin: "left",
-                  }}
-                />
+                  ref={scrubTrackRef}
+                  role="slider"
+                  tabIndex={readingTimeline.pages.length > 0 ? 0 : -1}
+                  aria-label="Reading position"
+                  aria-valuemin={0}
+                  aria-valuemax={100}
+                  aria-valuenow={Math.round(displayedFraction * 100)}
+                  aria-valuetext={`${formatReadingClock(elapsedSeconds)} · Page ${displayedPreviewPage}`}
+                  aria-disabled={readingTimeline.pages.length === 0}
+                  onPointerDown={handleScrubPointerDown}
+                  onPointerMove={handleScrubPointerMove}
+                  onPointerUp={handleScrubPointerUp}
+                  onPointerCancel={handleScrubPointerCancel}
+                  onLostPointerCapture={handleScrubPointerCancel}
+                  onKeyDown={handleScrubKeyDown}
+                  className="group relative flex h-7 min-w-0 cursor-pointer touch-none select-none items-center rounded-full outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                >
+                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-variant/60">
+                    <div
+                      className={`h-full w-full rounded-full bg-accent ${
+                        isScrubbing || scrubPreview
+                          ? ""
+                          : "transition-transform duration-500 motion-reduce:transition-none"
+                      }`}
+                      style={{
+                        transform: `scaleX(${displayedFraction})`,
+                        transformOrigin: "left",
+                      }}
+                    />
+                  </div>
+                  <span
+                    aria-hidden="true"
+                    className={`scrub-thumb pointer-events-none absolute top-1/2 h-2.5 w-2.5 rounded-full border border-white/40 bg-accent shadow-glow ${
+                      isScrubbing
+                        ? "scale-125"
+                        : "opacity-70 group-hover:opacity-100 group-focus-visible:opacity-100"
+                    }`}
+                    style={{
+                      left: `${displayedFraction * 100}%`,
+                      transform: "translate(-50%, -50%)",
+                    }}
+                  />
+                </div>
+                {scrubPreview && (
+                  <div
+                    aria-hidden="true"
+                    className="pointer-events-none absolute bottom-full z-50 mb-1 whitespace-nowrap rounded-full border border-accent/50 bg-black/95 px-2.5 py-1 font-mono text-[10px] tabular-nums text-white shadow-dock"
+                    style={{
+                      left: `${scrubPreview.fraction * 100}%`,
+                      transform:
+                        scrubPreview.fraction < 0.15
+                          ? "translateX(-15%)"
+                          : scrubPreview.fraction > 0.85
+                            ? "translateX(-85%)"
+                            : "translateX(-50%)",
+                    }}
+                  >
+                    <span className="text-accent">
+                      {formatReadingClock(scrubPreview.seconds)}
+                    </span>{" "}
+                    / {formatReadingClock(timelineTotalSeconds)} · Page{" "}
+                    {scrubPreview.page}
+                  </div>
+                )}
               </div>
+              <DockClock
+                seconds={Math.round(timelineTotalSeconds)}
+                className="shrink-0 text-[10px] text-white/45 sm:text-[11px]"
+              />
               <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-white/45 sm:text-[11px]">
                 Page <OdometerNumber value={displayPage} />/<OdometerNumber value={maxPage} />
               </span>
@@ -3356,6 +3695,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
         open={tocOpen}
         entries={toc}
         currentPage={currentPage}
+        pageStartSeconds={timelinePageClocksByPage}
+        totalSeconds={timelineTotalSeconds}
         onClose={() => setTocOpen(false)}
         onSelect={(target) => goToPage(target)}
       />
@@ -3370,7 +3711,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <TimelineTree
             toc={timelineToc}
             pages={timelinePages}
-            pageClocks={timelinePageClocks}
+            timeline={readingTimeline}
             bookmarks={bookmarks}
             highlights={highlights}
             currentPage={displayPage}
@@ -3402,7 +3743,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <TimelineTree
               toc={timelineToc}
               pages={timelinePages}
-              pageClocks={timelinePageClocks}
+              timeline={readingTimeline}
               bookmarks={bookmarks}
               highlights={highlights}
               currentPage={displayPage}

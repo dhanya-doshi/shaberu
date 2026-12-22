@@ -8,7 +8,9 @@ import { HoldToConfirmButton } from "@/components/hold-to-confirm-button";
 import { CheckIcon, ListIcon, XIcon } from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
 import { errorMessage } from "@/lib/api";
+import { durationSecondsFromWords } from "@/lib/reading-time";
 import { readingModeLabel, type ReadingMode } from "@/lib/reading-modes";
+import { formatListeningDuration } from "@/lib/timeline";
 import type { DocumentSummary } from "@/lib/types";
 
 function formatShort(source: string): string {
@@ -78,6 +80,13 @@ function DocumentCardBase({
     player.queue.some((entry) => entry.documentId === docId);
   const isPdf = document.source_type === "pdf";
   const glyphLabel = (document.first_heading ?? "").trim() || document.title;
+  // Dynamic duration badge: word count at the listener's current speed.
+  const durationLabel =
+    (document.word_count ?? 0) > 0
+      ? formatListeningDuration(
+          durationSecondsFromWords(document.word_count ?? 0, player.rate),
+        )
+      : null;
 
   const addToQueue = () => {
     if (!docId) return;
@@ -173,6 +182,7 @@ function DocumentCardBase({
             <DocumentCover
               document={document}
               pdfUrl={docId ? `/api/documents/${docId}/pdf` : null}
+              durationLabel={durationLabel}
               className="document-cover"
             />
           ) : (
@@ -285,6 +295,7 @@ function DocumentCardBase({
       <span className="document-tile-meta" aria-hidden="true">
         {formatShort(document.source_type)}
         {document.total_pages ? ` · ${document.total_pages} PGS` : ""}
+        {durationLabel ? ` · ${durationLabel}` : ""}
       </span>
 
       {renameOpen && (

@@ -19,6 +19,8 @@ interface DocumentCoverProps {
   pdfUrl?: string | null;
   excerpt?: string | null;
   className?: string;
+  /** Speed-adjusted listening duration shown as a cover badge (e.g. "12m"). */
+  durationLabel?: string | null;
 }
 
 type CoverStage = "server" | "pdf" | "fallback";
@@ -34,6 +36,7 @@ export function DocumentCover({
   pdfUrl = null,
   excerpt = null,
   className = "",
+  durationLabel = null,
 }: DocumentCoverProps) {
   const docId = document.id || document.document_id || "";
   const serverCoverUrl = resolveCoverUrl(document.cover_url);
@@ -163,6 +166,14 @@ export function DocumentCover({
       )}
       {stage === "server" && !serverSrc && (
         <span className="sr-only">Loading cover for {document.title}</span>
+      )}
+      {durationLabel && (
+        <span
+          className="document-cover-badge font-mono tabular-nums"
+          aria-label={`Estimated listening time ${durationLabel} at current speed`}
+        >
+          {durationLabel}
+        </span>
       )}
     </div>
   );

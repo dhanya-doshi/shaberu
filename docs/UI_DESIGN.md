@@ -287,9 +287,20 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    current position with refresh + listen) and **Companion**
    (`CompanionChatPanel` from `companion-drawer.tsx`, grounded Q&A). Sidebar
    on desktop, bottom sheet on mobile.
-4. **Thumb-zone audio dock:** progress scrubber with mono estimated
+4. **Thumb-zone audio dock:** **interactive** timeline scrubber with mono
    elapsed/total clocks, speed pill, play / pause, voice selector, page turns,
-   and More (offline download + sleep timer live in the More drawer). The dock
+   and More (offline download + sleep timer live in the More drawer). The
+   scrubber is a real `role="slider"` (pointer-capture drag on touch/mouse +
+   Arrow/Home/End/Shift-step keyboard support, `aria-valuenow`/`aria-valuetext`,
+   focus-visible ring) with a floating preview pill (`MM:SS · Page N`) above the
+   thumb while dragging; releasing seeks both Document View and Clean Text View
+   to the mapped page/sentence and resumes only if already playing. Clocks are
+   small `font-mono tabular-nums` leaf components. All durations (dock clocks,
+   timeline page/sentence timestamps, TOC rows, library/cover duration badge,
+   Continue-listening remaining time) come from `frontend/lib/reading-time.ts`
+   at `BASE_READING_WPM = 170 × playbackSpeed`, recomputed instantly when speed
+   or Auto-Skip overrides change (skipped sentences count 0 words); never
+   store upload-time estimates. The dock
    is a **two-tier full-width dock on mobile** (<640px): the timeline scrubber
    spans the top edge-to-edge, with the transport row (avatar · prev/play/next ·
    speed · more) evenly spaced beneath it on 44px touch targets and
@@ -330,9 +341,19 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    (+ reason) when the pack is missing or tripped by the warm-up timing test
    (slower than real-time) — KittenTTS is `en-us` only, so Japanese,
    Devanagari, and Han text routes to Browser TTS with a subtle English-only
-   note. Playback rides the gapless Web Audio queue
-   (`lib/gapless-engine.ts`): raw 24 kHz `Float32Array` PCM, prefetch of the
-   next sentence, speed via `playbackRate` — no WAV blobs, no Blob URLs.
+   note. An explicit opt-in `Toggle` (**Auto-retry KittenTTS on timeout**,
+   default off, persisted under `shaberu_kittentts_auto_retry`) lives both in
+   this picker and in Settings. When enabled, a synthesis timeout schedules up
+   to 3 bounded retries with 1s → 2s → 4s backoff, recycles the worker, and
+   shows live `Retrying KittenTTS (N/3)…` status while Browser TTS keeps
+   narrating; pending timers cancel on pause, voice change, tab hidden, and
+   toggling off. After 3 failures it stops with an honest fallback reason and
+   keeps manual `Retry KittenTTS`. Synthesis requests the model at speed 1.0;
+   the returned mono PCM is encoded as a 16-bit WAV Blob (`lib/pcm-wav.ts`) at
+   the exact model `sampleRate` and played through an `HTMLAudioElement` with
+   `preservesPitch` enabled, so playback speed is applied once by the element
+   (`applyPlaybackSpeed`) without resampling pitch. Blob URLs are revoked on
+   end/seek/cancel/eviction.
 
 The header carries: back, title + mono timeline meta, `Offline cached` pill,
 timeline toggle, bookmark, study assistant, TOC, voice studio, more. The
@@ -355,8 +376,8 @@ scrolling back to the top.
 
 | Component | File | Role |
 | :-- | :-- | :-- |
-| `DocumentCard` | `components/document-card.tsx` | 4-signal library card + mode tagging menu |
-| `DepthCarousel` | `components/depth-carousel.tsx` | Recently viewed 3D carousel |
+| `DocumentCard` | `components/document-card.tsx` | 4-signal library card + mode tagging menu + speed-aware duration badge/meta |
+| `DepthCarousel` | `components/depth-carousel.tsx` | Recently viewed 3D carousel + duration badge/caption |
 | `LibraryTabs` | `components/library-tabs.tsx` | Segmented pill nav |
 | `MiniPlayer` | `components/mini-player.tsx` | Persistent bottom dock outside `/read/` |
 | `TimelineTree` | `components/timeline-tree.tsx` | 3-stage reading timeline carousel |
@@ -366,7 +387,8 @@ scrolling back to the top.
 | `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio: category pills in a `HorizontalScrollStrip`, Auto-Detect Language `Toggle`, honest cloning-status badge (from `GET /api/voices/clone/status`), WAV/MP3/M4A reference clip with local audition, and a cloned-voice list with delete |
 | `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices and a **KittenTTS** chip on the eight local-pack voices (preview auditions the local engine once installed, disabled with an honest title before), gender-matched preview, live engine badge (`Cloud Neural · Active`, `Local Neural · Desktop`, `KittenTTS Local · Active`, `Downloading ~25 MB… N%`, `Loading neural model... N%`, `Warming up...`, `Browser TTS · Instant` + reason), explicit opt-in Fast Native Voice `Toggle` (off by default), explicit desktop-only **Local Browser Kokoro WASM** `Toggle` (off by default, disabled on mobile with `Desktop only — heavy on mobile`), and the collapsible **Local Neural Pack** card |
 | `KittenLocalPackCard` | `components/kitten-local-pack.tsx` | KittenTTS 0.8 Nano pack lifecycle inside Choose a voice: auto-expands once per device (dismissible), `Download & Enable (~25 MB)` with live progress bar, `Skip for now (use Browser TTS)`, preferred male/female voice selects (persisted to `shaberu.preferred_male_voice_id` / `shaberu.preferred_female_voice_id`), eight voice chips that select the matching catalog preset, `Retry KittenTTS` with the exact per-session fallback reason, and two-tap *Remove Downloaded Model* |
-| `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
+| `KittenAutoRetryToggle` | `components/kitten-auto-retry-toggle.tsx` | Shared opt-in **Auto-retry KittenTTS on timeout** `Toggle` (persisted `shaberu_kittentts_auto_retry`, default off) with live `Retrying KittenTTS (N/3)…` status and exhausted-state copy; shown in Choose a voice and Settings |
+| `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, KittenTTS auto-retry, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |

@@ -386,6 +386,31 @@ describe("KittenTTS non-English routing (test b)", () => {
     expect(sentencePayload?.speed).toBe(1);
     expect(kitten.getKittenStatus().state).toBe("ready");
   });
+
+  it("never double-speeds: user playback speed stays out of the model payload", async () => {
+    const { kitten, local } = await loadModules();
+    markPackInstalled();
+    setResponder(readyResponder());
+
+    const speech = await local.synthesizeForPlayback(
+      "Hello there.",
+      "kitten-bella",
+      2.5,
+    );
+    expect(speech.kind).toBe("kitten");
+
+    const synthesizeMessages = FakeKittenWorker.last?.posted.filter(
+      (message) => message.type === "synthesize",
+    );
+    expect(synthesizeMessages).toHaveLength(2);
+    const sentencePayload = synthesizeMessages?.[1]?.payload as {
+      speed?: number;
+    };
+    // Playback speed is applied exactly once, by the pitch-preserving audio
+    // element — the SDK request must always stay at the neutral 1.0×.
+    expect(sentencePayload?.speed).toBe(kitten.KITTEN_MODEL_SPEED);
+    expect(kitten.KITTEN_MODEL_SPEED).toBe(1);
+  });
 });
 
 describe("KittenTTS preferred-voice persistence (test c)", () => {
@@ -721,6 +746,232 @@ describe("KittenTTS honest badges", () => {
     // Non-kitten voices keep the existing cloud/browser badges untouched.
     const other = local.describeLocalTtsBadge(local.getLocalTtsStatus(), {});
     expect(other.label).not.toBe("KittenTTS Local · Active");
+  });
+});
+
+describe("KittenTTS auto-retry on timeout", () => {
+  it("persists the opt-in preference under the exact key (default off)", async () => {
+    const { kitten } = await loadModules();
+    expect(kitten.getKittenAutoRetry()).toBe(false);
+    expect(kitten.getKittenStatus().autoRetry).toBe(false);
+
+    kitten.setKittenAutoRetry(true);
+    expect(window.localStorage.getItem("shaberu_kittentts_auto_retry")).toBe(
+      "true",
+    );
+    expect(kitten.getKittenAutoRetry()).toBe(true);
+    expect(kitten.getKittenStatus().autoRetry).toBe(true);
+
+    kitten.setKittenAutoRetry(false);
+    expect(window.localStorage.getItem("shaberu_kittentts_auto_retry")).toBe(
+      "false",
+    );
+    expect(kitten.getKittenStatus().autoRetry).toBe(false);
+  });
+
+  it("retries with backoff, recycles the worker, and shows live status", async () => {
+    const { kitten, local } = await loadModules();
+    markPackInstalled();
+    kitten.setKittenTimeoutsForTests({
+      warmupMs: 2_000,
+      coldMs: 40,
+      warmMs: 40,
+    });
+    kitten.setKittenRetryDelaysForTests([50, 50, 50]);
+    kitten.setKittenAutoRetry(true);
+
+    let hungOnce = false;
+    setResponder((message, worker) => {
+      if (message.type === "init") {
+        initOk(message, worker);
+      } else if (message.type === "synthesize") {
+        const payload = message.payload as { text?: string } | undefined;
+        if (
+          !hungOnce &&
+          payload?.text !== WARMUP_TEXT &&
+          FakeKittenWorker.instances === 1
+        ) {
+          // The first real sentence hangs past the (shrunk) cold budget.
+          hungOnce = true;
+          return;
+        }
+        worker.emit({ id: message.id, ok: true, result: okResult() });
+      } else if (message.type === "dispose") {
+        worker.emit({ id: message.id, ok: true, result: null });
+      }
+    });
+
+    await kitten.ensureKittenTts({ allowDownload: true });
+    expect(kitten.getKittenStatus().state).toBe("ready");
+
+    const first = await local.synthesizeForPlayback(
+      "Hello there.",
+      "kitten-bella",
+      1,
+    );
+    // Playback falls back to Browser TTS immediately — never a hang.
+    expect(first.kind).toBe("device");
+
+    const pending = kitten.getKittenStatus();
+    expect(pending.tripped).toBe(true);
+    expect(pending.retryAttempt).toBe(1);
+    expect(pending.retryExhausted).toBe(false);
+
+    // Live status label while the retry is scheduled.
+    const badge = kitten.describeKittenBadge(pending);
+    expect(badge.kind).toBe("loading");
+    expect(badge.label).toBe("Retrying KittenTTS (1/3)…");
+
+    // The retry recycles the worker and re-initializes from the cache.
+    await vi.waitFor(
+      () => {
+        const current = kitten.getKittenStatus();
+        expect(current.state).toBe("ready");
+        expect(current.retryAttempt).toBe(0);
+        expect(current.tripped).toBe(false);
+      },
+      { timeout: 3_000 },
+    );
+    expect(FakeKittenWorker.instances).toBe(2);
+
+    // Next sentence narrates through the healed local engine again.
+    const second = await local.synthesizeForPlayback(
+      "Hello there.",
+      "kitten-bella",
+      1,
+    );
+    expect(second.kind).toBe("kitten");
+  });
+
+  it("stops after 3 failed attempts and keeps manual Retry working", async () => {
+    const { kitten, local } = await loadModules();
+    markPackInstalled();
+    kitten.setKittenTimeoutsForTests({
+      warmupMs: 25,
+      coldMs: 25,
+      warmMs: 25,
+    });
+    kitten.setKittenRetryDelaysForTests([5, 5, 5]);
+    kitten.setKittenAutoRetry(true);
+
+    let workerCount = 0;
+    let heal = false;
+    setResponder((message, worker) => {
+      if (heal) {
+        initOk(message, worker);
+        synthesizeOk(message, worker);
+        if (message.type === "dispose") {
+          worker.emit({ id: message.id, ok: true, result: null });
+        }
+        return;
+      }
+      if (message.type === "init") {
+        workerCount += 1;
+        if (workerCount === 1) initOk(message, worker);
+        else worker.emit({ id: message.id, ok: true, result: RUNTIME_INFO });
+      } else if (message.type === "synthesize") {
+        const payload = message.payload as { text?: string } | undefined;
+        if (workerCount === 1 && payload?.text === WARMUP_TEXT) {
+          worker.emit({ id: message.id, ok: true, result: okResult() });
+          return;
+        }
+        // First sentence hangs; every recycled worker's warm-up hangs too.
+      } else if (message.type === "dispose") {
+        worker.emit({ id: message.id, ok: true, result: null });
+      }
+    });
+
+    await kitten.ensureKittenTts({ allowDownload: true });
+    const first = await local.synthesizeForPlayback(
+      "Hello there.",
+      "kitten-bella",
+      1,
+    );
+    expect(first.kind).toBe("device");
+
+    await vi.waitFor(
+      () => {
+        expect(kitten.getKittenStatus().retryExhausted).toBe(true);
+      },
+      { timeout: 4_000 },
+    );
+    const exhausted = kitten.getKittenStatus();
+    expect(exhausted.tripped).toBe(true);
+    expect(exhausted.retryAttempt).toBe(0);
+    // Initial worker + exactly 3 retry workers; no fourth attempt.
+    expect(FakeKittenWorker.instances).toBe(4);
+    expect(exhausted.fallbackReason).not.toBeNull();
+
+    const badge = kitten.describeKittenBadge(exhausted);
+    expect(badge.kind).toBe("fallback");
+    expect(badge.detail).toContain("Auto-retry stopped");
+
+    // Stay stopped: no further worker spawns.
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    expect(FakeKittenWorker.instances).toBe(4);
+
+    // Manual Retry starts a fresh streak and recovers.
+    heal = true;
+    kitten.retryKittenTts();
+    await vi.waitFor(
+      () => {
+        const current = kitten.getKittenStatus();
+        expect(current.state).toBe("ready");
+        expect(current.tripped).toBe(false);
+        expect(current.retryExhausted).toBe(false);
+        expect(current.retryAttempt).toBe(0);
+      },
+      { timeout: 3_000 },
+    );
+  });
+
+  it("cancels pending timers on pause/voice-change and when toggled off", async () => {
+    const { kitten } = await loadModules();
+    markPackInstalled();
+    kitten.setKittenTimeoutsForTests({
+      warmupMs: 2_000,
+      coldMs: 20,
+      warmMs: 20,
+    });
+    kitten.setKittenRetryDelaysForTests([120, 120, 120]);
+    kitten.setKittenAutoRetry(true);
+    setResponder((message, worker) => {
+      if (message.type === "init") {
+        initOk(message, worker);
+      } else if (message.type === "synthesize") {
+        const payload = message.payload as { text?: string } | undefined;
+        if (payload?.text === WARMUP_TEXT) {
+          worker.emit({ id: message.id, ok: true, result: okResult() });
+          return;
+        }
+        // Hang every real sentence to trigger timeouts on demand.
+      } else if (message.type === "dispose") {
+        worker.emit({ id: message.id, ok: true, result: null });
+      }
+    });
+
+    await kitten.ensureKittenTts({ allowDownload: true });
+    await expect(
+      kitten.synthesizeKittenSentence("Hello there.", "Bella"),
+    ).rejects.toMatchObject({ code: "synthesis-timeout" });
+    expect(kitten.getKittenStatus().retryAttempt).toBe(1);
+    expect(FakeKittenWorker.instances).toBe(1);
+
+    // Pause / voice-change call this: timer cleared, streak reset.
+    kitten.resetKittenRetryStreak();
+    expect(kitten.getKittenStatus().retryAttempt).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(FakeKittenWorker.instances).toBe(1);
+
+    // Turning the preference off also cancels a pending retry.
+    await expect(
+      kitten.synthesizeKittenSentence("Second try.", "Bella"),
+    ).rejects.toMatchObject({ code: "synthesis-timeout" });
+    expect(kitten.getKittenStatus().retryAttempt).toBe(1);
+    kitten.setKittenAutoRetry(false);
+    expect(kitten.getKittenStatus().retryAttempt).toBe(0);
+    await new Promise((resolve) => setTimeout(resolve, 180));
+    expect(FakeKittenWorker.instances).toBe(1);
   });
 });
 

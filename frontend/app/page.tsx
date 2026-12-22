@@ -45,6 +45,7 @@ import {
   type ModeRegistry,
   type ReadingMode,
 } from "@/lib/reading-modes";
+import { durationSecondsFromWords } from "@/lib/reading-time";
 import { formatListeningDuration } from "@/lib/timeline";
 import type { DocumentSummary, Progress, UsageDashboard } from "@/lib/types";
 import {
@@ -60,8 +61,6 @@ import {
 
 type TabId = "library" | "queue" | "stats" | "themes";
 type ModeFilter = "all" | ReadingMode;
-
-const LISTENING_WORDS_PER_MINUTE = 200;
 
 const MODE_FILTERS: Array<{ id: ModeFilter; label: string }> = [
   { id: "all", label: "All reading" },
@@ -348,13 +347,14 @@ export default function LibraryPage() {
   const featuredRemaining =
     featured && featuredWords > 0
       ? Math.round(
-          ((featuredWords *
-            (1 -
-              (featuredProgress
-                ? Math.min(featuredProgress.current_page / featuredPages, 1)
-                : 0))) /
-            (LISTENING_WORDS_PER_MINUTE * Math.max(player.rate, 0.1))) *
-            60,
+          durationSecondsFromWords(
+            featuredWords *
+              (1 -
+                (featuredProgress
+                  ? Math.min(featuredProgress.current_page / featuredPages, 1)
+                  : 0)),
+            player.rate,
+          ),
         )
       : 0;
 
