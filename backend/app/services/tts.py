@@ -28,10 +28,10 @@ from typing import Any
 
 import httpx
 from mutagen import File as MutagenFile
+from supabase import Client
 
 from app.config import get_settings
 from app.services.memory import get_supabase_client
-from supabase import Client
 
 logger = logging.getLogger(__name__)
 

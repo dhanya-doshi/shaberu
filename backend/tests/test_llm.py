@@ -7,6 +7,8 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+from fastapi.testclient import TestClient
+
 from app.main import app
 from app.services import llm, memory
 from app.services.llm import (
@@ -17,7 +19,6 @@ from app.services.llm import (
     generate_recap,
     parse_recap,
 )
-from fastapi.testclient import TestClient
 
 
 # ---------------------------------------------------------------------------

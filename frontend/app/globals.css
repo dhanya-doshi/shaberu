@@ -576,28 +576,38 @@ html[data-theme="warm"] .reader mark[data-highlight-color="purple"] {
   }
 }
 
+/* The pill frame keeps its crisp translucent solid (instead of a
+   backdrop-filter: the pill floats over a scrolling grid, and blurring it
+   re-rasterized every scroll frame). Scrolling itself lives on the
+   HorizontalScrollStrip track inside the frame, so the frame's edges stay
+   put while the tab row slides behind them — and the strip contributes the
+   `<` / `>` arrows + ArrowLeft/ArrowRight keyboard support. */
 .library-tabs {
   position: relative;
   display: inline-flex;
   max-width: 100%;
-  gap: 0.25rem;
-  overflow-x: auto;
+  min-width: 0;
   border: 1px solid rgb(var(--shaberu-line-rgb));
   border-radius: 9999px;
-  /* Crisp translucent solid instead of a backdrop-filter: the pill floats over
-     a scrolling grid, and blurring it re-rasterized every scroll frame. */
   background: rgb(var(--shaberu-bg-rgb) / 0.96);
   padding: 0.3rem;
-  scrollbar-width: none;
 }
 
-.library-tabs::-webkit-scrollbar {
-  display: none;
+/* The scrollable content row. The moving indicator is positioned against
+   this row (content space), so it stays aligned with the active tab even
+   while the row is scrolled; measurements are scroll-invariant because the
+   button and row rects shift together. */
+.library-tabs-row {
+  position: relative;
+  display: inline-flex;
+  flex-shrink: 0;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .library-tabs-indicator {
   position: absolute;
-  inset-block: 0.3rem;
+  inset-block: 0;
   left: 0;
   border-radius: 9999px;
   background: rgb(var(--shaberu-accent-rgb) / 0.16);

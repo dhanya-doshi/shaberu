@@ -13,6 +13,7 @@ import {
 
 import { claimDocuments } from "@/lib/api";
 import { ensureGuestId, setAuthUserId } from "@/lib/identity";
+import { clearLibraryCache } from "@/lib/library-cache";
 import { getSupabaseClient, isAuthConfigured } from "@/lib/supabase";
 
 export const LIBRARY_CHANGED_EVENT = "shaberu:library-changed";
@@ -56,10 +57,19 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   const [isModalOpen, setModalOpen] = useState(false);
 
   const applySession = useCallback(
-    async (next: Session | null, options?: { claimGuest?: boolean }) => {
+    async (
+      next: Session | null,
+      options?: { claimGuest?: boolean; clearLibrary?: boolean },
+    ) => {
       setSession(next);
       setUser(next?.user ?? null);
       setAuthUserId(next?.user?.id ?? null);
+
+      // Sign-out / account switch: the previous account's library must never
+      // be re-painted from the local cache (or preserved by the empty-response
+      // guard) after identity changes. A fresh fetch repaints the correct
+      // shelf — guest documents when signed out, the new user's when signed in.
+      if (options?.clearLibrary) clearLibraryCache();
 
       if (options?.claimGuest && next?.user) {
         try {
@@ -103,8 +113,13 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const { data } = client.auth.onAuthStateChange((event, next) => {
       if (!active) return;
       // Only a fresh sign-in needs guest documents migrated. Token refreshes
-      // are frequent and must stay side-effect free.
-      void applySession(next, { claimGuest: event === "SIGNED_IN" && Boolean(next) });
+      // are frequent and must stay side-effect free. A sign-out (explicit or
+      // from another tab) drops the cached library so the previous account's
+      // documents never flash back under the guest shelf.
+      void applySession(next, {
+        claimGuest: event === "SIGNED_IN" && Boolean(next),
+        clearLibrary: event === "SIGNED_OUT",
+      });
       setLoading(false);
     });
 
@@ -147,7 +162,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
     const client = requireClient();
     const { error } = await client.auth.signOut();
     if (error) throw new Error(error.message);
-    await applySession(null);
+    await applySession(null, { clearLibrary: true });
     setModalOpen(false);
   }, [applySession]);
 

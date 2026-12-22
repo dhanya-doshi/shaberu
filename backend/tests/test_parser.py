@@ -6,9 +6,10 @@ import io
 
 import fitz
 import pytest
-from app.services import parser
 from docx import Document as DocxDocument
 from PIL import Image
+
+from app.services import parser
 
 
 def build_pdf(pages: list[str]) -> bytes:

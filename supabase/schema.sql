@@ -320,3 +320,24 @@ create policy chat_messages_own on public.chat_messages
     for all to authenticated
     using (exists (select 1 from public.documents d where d.id = chat_messages.document_id and d.user_id = auth.uid()))
     with check (exists (select 1 from public.documents d where d.id = chat_messages.document_id and d.user_id = auth.uid()));
+
+-- ---------------------------------------------------------------------------
+-- Grants + RLS for voice_profiles and document_chunks (see
+-- migrations/012_voice_chunk_grants_rls.sql).
+--
+-- voice_profiles is backend-only (service_role, BYPASSRLS): RLS is enabled
+-- with no permissive policy so anon/authenticated are default-deny on direct
+-- client access. document_chunks is scoped through its parent document.
+-- ---------------------------------------------------------------------------
+grant select, insert, update, delete on public.voice_profiles to anon, authenticated, service_role;
+grant select, insert, update, delete on public.document_chunks to anon, authenticated, service_role;
+
+alter table public.voice_profiles enable row level security;
+
+alter table public.document_chunks enable row level security;
+
+drop policy if exists document_chunks_own on public.document_chunks;
+create policy document_chunks_own on public.document_chunks
+    for all to authenticated
+    using (exists (select 1 from public.documents d where d.id = document_chunks.document_id and d.user_id = auth.uid()))
+    with check (exists (select 1 from public.documents d where d.id = document_chunks.document_id and d.user_id = auth.uid()));

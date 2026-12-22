@@ -431,7 +431,9 @@ export function VoiceStudioModal({
                   {cloned.name} saved
                 </p>
                 <p className="mt-1 text-[11px] text-white/50">
-                  Zero-shot preview generated from your reference clip.
+                  Zero-shot preview generated from your reference clip. Preview
+                  only for now — reading narration still uses the Shaberu Kokoro
+                  catalog, so this voice cannot narrate books yet.
                 </p>
                 <button
                   type="button"
@@ -450,8 +452,15 @@ export function VoiceStudioModal({
 
             {clonedList.length > 0 && (
               <div className="mt-4">
-                <p className="mb-2 text-[10px] uppercase tracking-wide text-white/45">
+                <p className="mb-1 text-[10px] uppercase tracking-wide text-white/45">
                   Your cloned voices
+                </p>
+                {/* Honest scope note: audition/delete only. Cloned voices are
+                    never silently substituted into narration (the reader keeps
+                    the Kokoro catalog), so say that plainly. */}
+                <p className="mb-2 text-[11px] leading-relaxed text-white/40">
+                  Preview only — you can audition or delete these below, but
+                  reading narration still uses the Kokoro catalog.
                 </p>
                 <ul className="space-y-2">
                   {clonedList.map((voice) => (

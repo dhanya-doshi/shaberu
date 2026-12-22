@@ -2,6 +2,8 @@
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
 
+import { HorizontalScrollStrip } from "@/components/horizontal-scroll-strip";
+
 export interface LibraryTabItem {
   id: string;
   label: string;
@@ -19,6 +21,13 @@ interface LibraryTabsProps {
 /**
  * Floating segmented pill tabs with a moving active indicator. The indicator
  * is measured from the buttons and moved with ``transform`` only.
+ *
+ * The pill frame stays fixed while the tab row scrolls: the row lives inside
+ * the shared ``HorizontalScrollStrip``, so narrow screens get the same `<` / `>`
+ * arrow buttons, edge-aware disabling, and ArrowLeft/ArrowRight keyboard
+ * scrolling as every other horizontal strip in the app. Indicator math is
+ * content-space (button rect minus row rect), so it stays aligned while the
+ * row scrolls.
  */
 export function LibraryTabs({ items, active, onChange, className = "" }: LibraryTabsProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -44,45 +53,49 @@ export function LibraryTabs({ items, active, onChange, className = "" }: Library
   }, [active, items]);
 
   return (
-    <div
-      ref={containerRef}
-      role="tablist"
-      aria-label="Library sections"
-      className={`library-tabs ${className}`.trim()}
-    >
-      <span
-        aria-hidden="true"
-        className="library-tabs-indicator"
-        style={{
-          transform: `translateX(${indicator.left}px)`,
-          width: indicator.width || undefined,
-          opacity: indicator.ready ? 1 : 0,
-        }}
-      />
-      {items.map((item) => {
-        const selected = item.id === active;
-        return (
-          <button
-            key={item.id}
-            ref={(node) => {
-              if (node) buttonRefs.current.set(item.id, node);
-              else buttonRefs.current.delete(item.id);
+    <div className={`library-tabs ${className}`.trim()}>
+      <HorizontalScrollStrip ariaLabel="Library sections">
+        <div
+          ref={containerRef}
+          role="tablist"
+          aria-label="Library sections"
+          className="library-tabs-row"
+        >
+          <span
+            aria-hidden="true"
+            className="library-tabs-indicator"
+            style={{
+              transform: `translateX(${indicator.left}px)`,
+              width: indicator.width || undefined,
+              opacity: indicator.ready ? 1 : 0,
             }}
-            type="button"
-            role="tab"
-            aria-selected={selected}
-            data-tab-id={item.id}
-            className={`library-tab ${selected ? "is-active" : ""}`}
-            onClick={() => onChange(item.id)}
-          >
-            {item.icon}
-            <span>{item.label}</span>
-            {typeof item.badge === "number" && item.badge > 0 && (
-              <span className="library-tab-badge">{item.badge}</span>
-            )}
-          </button>
-        );
-      })}
+          />
+          {items.map((item) => {
+            const selected = item.id === active;
+            return (
+              <button
+                key={item.id}
+                ref={(node) => {
+                  if (node) buttonRefs.current.set(item.id, node);
+                  else buttonRefs.current.delete(item.id);
+                }}
+                type="button"
+                role="tab"
+                aria-selected={selected}
+                data-tab-id={item.id}
+                className={`library-tab ${selected ? "is-active" : ""}`}
+                onClick={() => onChange(item.id)}
+              >
+                {item.icon}
+                <span>{item.label}</span>
+                {typeof item.badge === "number" && item.badge > 0 && (
+                  <span className="library-tab-badge">{item.badge}</span>
+                )}
+              </button>
+            );
+          })}
+        </div>
+      </HorizontalScrollStrip>
     </div>
   );
 }
