@@ -2035,3 +2035,114 @@ html[data-theme^="editorial"] .bg-accent.text-white {
     animation: none !important;
   }
 }
+
+/* ===================================================================
+ * READER DOCUMENT VIEW CHROME GEOMETRY
+ *
+ * The PDF reader is an app-like surface: one slim sticky header
+ * (--reader-header-h), a compact bottom dock (--reader-dock-h), and a
+ * full-height main shell between them, so a book fills almost the whole
+ * screen. Focus mode collapses the header and tightens the dock; the
+ * optional auto-hide slides both away while following audio (scroll down
+ * hides, scroll up / edge tap reveals). Clean Text View and the text
+ * document view keep classic window scrolling untouched.
+ * =================================================================== */
+.reader {
+  --reader-header-h: 44px;
+  --reader-dock-h: 100px;
+}
+
+@media (min-width: 640px) {
+  .reader {
+    --reader-dock-h: 76px;
+  }
+}
+
+.reader.reader-focus {
+  --reader-header-h: 0px;
+  --reader-dock-h: 72px;
+}
+
+@media (min-width: 640px) {
+  .reader.reader-focus {
+    --reader-dock-h: 64px;
+  }
+}
+
+.reader.reader-chrome-hidden {
+  --reader-header-h: 0px;
+  --reader-dock-h: 12px;
+}
+
+.reader.reader-focus .reader-header,
+.reader.reader-chrome-hidden .reader-header {
+  display: none;
+}
+
+.reader-dock {
+  transition: transform 220ms ease;
+}
+
+.reader-chrome-hidden .reader-dock {
+  transform: translateY(110%);
+  pointer-events: none;
+}
+
+.reader-focus .reader-dock {
+  padding-bottom: max(0.25rem, env(safe-area-inset-bottom));
+}
+
+@media (max-width: 639px) {
+  .reader-focus .reader-dock-scrubber {
+    display: none;
+  }
+}
+
+/* The app-like main shell: exactly the viewport minus the chrome vars. */
+.reader-page-main {
+  height: calc(100dvh - var(--reader-header-h) - var(--reader-dock-h));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  min-height: 0;
+}
+
+/* Prev/Next page buttons for Single Page + Horizontal Swipe modes. */
+.pdf-mode-nav {
+  display: inline-flex;
+  height: 2.5rem;
+  width: 2.5rem;
+  align-items: center;
+  justify-content: center;
+  border-radius: 9999px;
+  border: 1px solid rgb(var(--shaberu-line-rgb));
+  background: rgb(var(--shaberu-bg-rgb) / 0.92);
+  color: rgb(var(--shaberu-ink-rgb) / 0.8);
+  transition: color 150ms ease, border-color 150ms ease;
+}
+
+.pdf-mode-nav:hover:not(:disabled) {
+  border-color: rgb(var(--shaberu-accent-rgb) / 0.6);
+  color: rgb(var(--shaberu-accent-rgb));
+}
+
+.pdf-mode-nav:disabled {
+  opacity: 0.3;
+  cursor: not-allowed;
+}
+
+html[data-theme^="editorial"] .pdf-mode-nav {
+  border-radius: var(--radius-control);
+  border-width: 1.5px;
+}
+
+html[data-theme^="editorial"] .pdf-mode-nav:hover:not(:disabled) {
+  border-color: var(--accent-primary);
+  color: var(--accent-primary);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reader-dock {
+    transition: none !important;
+  }
+}
