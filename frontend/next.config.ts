@@ -42,6 +42,10 @@ const nextConfig: NextConfig = {
         headers: [
           { key: "Cross-Origin-Opener-Policy", value: "same-origin" },
           { key: "Cross-Origin-Embedder-Policy", value: "credentialless" },
+          {
+            key: "Document-Isolation-Policy",
+            value: "isolate-and-credentialless",
+          },
         ],
       },
     ];

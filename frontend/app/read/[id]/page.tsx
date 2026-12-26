@@ -129,5 +129,5 @@ export default function ReadPage() {
     );
   }
 
-  return <Reader book={document} />;
+  return <Reader key={document.id} book={document} />;
 }

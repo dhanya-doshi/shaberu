@@ -1683,13 +1683,23 @@ export function Reader({ book }: { book: DocumentDetail }) {
   }, [refreshOffline]);
 
   // Per-document layout mode (Single Page | Vertical Scroll | Horizontal
-  // Swipe), reset alongside the chrome state whenever a new book opens.
+  // Swipe), plus document-scoped reader state. Everything here is keyed
+  // strictly by the unique book.id so switching documents can never carry
+  // over a previous book's page, scroll-spy state, or chrome.
   useEffect(() => {
     setPdfViewMode(readPdfViewMode(book.id) ?? DEFAULT_PDF_VIEW_MODE);
     setViewSettingsOpen(false);
     setFocusMode(false);
     setChromeHidden(false);
-  }, [book.id]);
+    setTocOpen(false);
+    setMoreOpen(false);
+    setPendingSelection(null);
+    setBrowsing(false);
+    setResume({ page: 0, sentence: 0 });
+    setCurrentPage(1);
+    setResumeReady(false);
+    lastProgrammaticScrollAtRef.current = null;
+  }, [book.id, setBrowsing]);
 
   // View-settings popover: dismiss on outside click / Escape.
   useEffect(() => {
@@ -1874,7 +1884,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
   }, [activeMatchIndex, searchMatches.length]);
 
   // Merge server progress, the local sentence cache, and ?page=&sentence= links
-  // after hydration so the first render matches the server HTML.
+  // after hydration so the first render matches the server HTML. A fresh
+  // upload has none of these and always resets to page 1, sentence 0.
   useEffect(() => {
     let page = progressPage;
     let sentence = progressSentence;
@@ -1892,10 +1903,22 @@ export function Reader({ book }: { book: DocumentDetail }) {
         Number.isFinite(querySentence) && querySentence >= 0 ? querySentence : 0;
     }
     const resolvedPage = page > 0 ? Math.min(page, Math.max(totalPages, 1)) : 0;
-    setResume({ page: resolvedPage, sentence: Math.max(sentence, 0) });
-    if (resolvedPage > 0) setCurrentPage(resolvedPage);
+    setResume({
+      page: resolvedPage,
+      sentence: resolvedPage > 0 ? Math.max(sentence, 0) : 0,
+    });
+    setCurrentPage(resolvedPage > 0 ? resolvedPage : 1);
+    setBrowsing(false);
+    markProgrammaticScroll();
     setResumeReady(true);
-  }, [book.id, progressPage, progressSentence, totalPages]);
+  }, [
+    book.id,
+    progressPage,
+    progressSentence,
+    totalPages,
+    setBrowsing,
+    markProgrammaticScroll,
+  ]);
 
   // Follow the global player when it is speaking this book, unless the reader
   // is browsing a different page while audio keeps playing in the background.
@@ -2743,14 +2766,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
   // Scroll-spy from the viewer: the VISIBLE page only. It never mutates the
   // audio page, never triggers TTS jumps, and never yanks the left rail —
-  // browsing simply updates which page the viewport shows.
+  // browsing simply updates which page the viewport shows. Ignored until
+  // resume hydration and the viewer's programmatic initial position settle.
   const handleVisiblePageChange = useCallback(
     (page: number) => {
+      if (!resumeReady) return;
       setCurrentPage(
         Math.min(Math.max(page, 1), Math.max(totalPages, pdfPageCount, 1)),
       );
     },
-    [totalPages, pdfPageCount],
+    [resumeReady, totalPages, pdfPageCount],
   );
 
   // The viewer detected a deliberate scroll carrying the spoken line out of
@@ -2952,16 +2977,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
           >
             <NotesIcon className="h-4 w-4" />
           </button>
-          {toc.length > 0 && (
-            <button
-              type="button"
-              className="icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8"
-              aria-label="Open table of contents"
-              onClick={() => setTocOpen(true)}
-            >
-              <ListIcon className="h-4 w-4" />
-            </button>
-          )}
           <button
             type="button"
             onClick={toggleAutoScroll}
@@ -3111,19 +3126,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     </div>
                   </div>
                   <div className="mt-2 flex flex-col gap-1 border-t border-line/60 pt-2">
-                    {toc.length > 0 && (
-                      <button
-                        type="button"
-                        className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
-                        onClick={() => {
-                          setTocOpen(true);
-                          setViewSettingsOpen(false);
-                        }}
-                      >
-                        <ListIcon className="h-3.5 w-3.5" />
-                        Table of contents
-                      </button>
-                    )}
                     <button
                       type="button"
                       className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
@@ -3149,6 +3151,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     >
                       <NotesIcon className="h-3.5 w-3.5" />
                       Study assistant
+                    </button>
+                    {/* On mobile the dock row is reserved for the primary
+                        transport + TOC + speed controls, so the More drawer
+                        (offline, sleep timer, highlights, search) lives here. */}
+                    <button
+                      type="button"
+                      className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
+                      onClick={() => {
+                        setMoreOpen(true);
+                        setViewSettingsOpen(false);
+                      }}
+                    >
+                      <MoreIcon className="h-3.5 w-3.5" />
+                      More tools
                     </button>
                   </div>
                 </div>
@@ -3306,11 +3322,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 )}
               </span>
             </div>
-            <div className="min-h-0 flex-1">
+            <div className="flex min-h-0 flex-1 flex-col">
               <PdfViewer
+                key={book.id}
                 url={pdfSource}
                 withAuth={pdfUrl?.startsWith("/") ?? false}
                 pageNumber={displayPage}
+                initialPage={resumePage > 0 ? resumePage : 1}
+                initialReady={resumeReady}
                 viewMode={pdfViewMode}
                 documentId={book.id}
                 activeSentence={activePdfSentence}
@@ -3431,7 +3450,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         >
           {/* Compact dock: ~52px single row on desktop, tight two-tier on
               mobile (focus mode collapses the mobile scrubber tier). */}
-          <div className="flex flex-col gap-1 sm:h-[52px] sm:flex-row sm:items-center sm:gap-1.5">
+          <div className="flex flex-col gap-1 sm:h-[52px] sm:flex-row sm:flex-nowrap sm:items-center sm:gap-1.5">
             {/* Timeline scrubber + page position: top tier on mobile, inline
                 flex-1 region on desktop (order-5, between transport and speed).
                 Pointer-captured drag + keyboard slider (Arrow/Home/End). */}
@@ -3519,17 +3538,38 @@ export function Reader({ book }: { book: DocumentDetail }) {
               </span>
             </div>
 
-            {/* Controls: evenly spaced 44px-target row on mobile; dissolves
-                into the desktop row (sm:contents) so avatar/transport/speed/
-                more interleave around the scrubber by order. */}
+            {/* Controls: evenly spaced primary row on mobile (avatar ·
+                prev/play/next · TOC · speed) with 44px touch targets; on
+                desktop the wrapper dissolves into the single row
+                (sm:contents) so avatar, TOC, transport, scrubber, speed and
+                More interleave by order. More stays accessible on mobile via
+                View settings → More tools. */}
             <div className="order-2 flex items-center justify-between gap-1 pb-0.5 sm:contents">
               <VoicePicker
                 selectedId={player.voiceId}
                 onSelect={player.setVoiceId}
-                className="order-1 shrink-0"
+                className="order-1 shrink-0 sm:order-1"
               />
 
-              <span className="mx-0.5 hidden h-6 w-px shrink-0 bg-line sm:order-2 sm:block" aria-hidden="true" />
+              {toc.length > 0 && (
+                <button
+                  type="button"
+                  data-tour="reader-toc"
+                  className={`reader-dock-toc icon-button order-3 h-11 w-11 shrink-0 sm:order-2 sm:h-9 sm:w-9 ${
+                    tocOpen ? "border-accent/60 text-accent" : ""
+                  }`}
+                  aria-label="Table of contents"
+                  aria-expanded={tocOpen}
+                  onClick={() => setTocOpen((open) => !open)}
+                >
+                  <ListIcon className="h-4 w-4" />
+                </button>
+              )}
+
+              <span
+                className="mx-0.5 hidden h-6 w-px shrink-0 bg-line sm:order-3 sm:block"
+                aria-hidden="true"
+              />
 
               <div className="order-2 flex shrink-0 items-center gap-0.5 sm:order-4">
                 <button
@@ -3567,7 +3607,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 </button>
               </div>
 
-              <div ref={dockSpeedRef} className="order-3 relative shrink-0 sm:order-6">
+              <div ref={dockSpeedRef} className="order-4 relative shrink-0 sm:order-6">
                 <button
                   type="button"
                   className="inline-flex h-11 items-center rounded-full border border-line bg-surface-low px-3 font-mono text-[11px] tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent sm:h-9 sm:px-2.5"
@@ -3588,7 +3628,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
               <button
                 type="button"
-                className="icon-button order-4 h-11 w-11 shrink-0 sm:order-7 sm:h-9 sm:w-9"
+                className="icon-button order-5 hidden h-11 w-11 shrink-0 sm:order-7 sm:inline-flex sm:h-9 sm:w-9"
                 aria-label="More"
                 aria-haspopup="dialog"
                 onClick={() => setMoreOpen(true)}
@@ -3682,7 +3722,6 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onAutoSkipChange={changeAutoSkipOverrides}
         onAutoSkipReset={resetAutoSkipOverrides}
         onTitleChange={setTitle}
-        onOpenToc={toc.length > 0 ? () => setTocOpen(true) : undefined}
         onOpenRecap={() => openStudy("recap")}
         onOpenVoice={() => setVoiceOpen(true)}
         onOpenCompanion={() => openStudy("companion")}

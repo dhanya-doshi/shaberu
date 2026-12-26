@@ -20,6 +20,8 @@ import { VoiceAvatar } from "@/components/voice-avatar";
 import {
   getKittenStatus,
   previewKittenVoice,
+  refreshKittenForceOverride,
+  setKittenForceOverride,
   subscribeKittenTts,
 } from "@/lib/kitten-tts";
 import {
@@ -151,6 +153,7 @@ function VoicePickerPopover({
 
   useLayoutEffect(() => {
     setMounted(true);
+    refreshKittenForceOverride();
   }, []);
 
   const selectedVoice =
@@ -359,6 +362,42 @@ function VoicePickerPopover({
             </p>
           )}
         </div>
+        {/* Slow-device / session-breaker fallback banner: when KittenTTS was
+            flagged slow or tripped, offer "Use KittenTTS Anyway" instead of
+            locking the engine out until a manual retry. */}
+        {(kittenStatus.tripped ||
+          kittenStatus.state === "error" ||
+          (kittenStatus.forceOverride &&
+            (kittenStatus.rtf ?? 0) > 1.35)) && (
+          <div
+            data-kitten-fallback-banner
+            className="rounded-xl border border-ochre/40 bg-ochre/10 px-3 py-2"
+          >
+            <p
+              role="status"
+              className="font-mono text-[9px] leading-snug text-ochre"
+            >
+              {kittenStatus.forceOverride
+                ? "KittenTTS is forced on despite slow speed — playback pauses gracefully instead of switching to Browser TTS."
+                : kittenStatus.fallbackReason ??
+                  kittenStatus.error ??
+                  "KittenTTS was paused on this device."}
+            </p>
+            <button
+              type="button"
+              aria-pressed={kittenStatus.forceOverride}
+              data-kitten-force-toggle
+              onClick={() =>
+                setKittenForceOverride(!kittenStatus.forceOverride)
+              }
+              className={`mt-1.5 inline-flex min-h-8 items-center gap-1 rounded-full border border-ochre/50 px-2.5 py-1 font-label text-[10px] font-semibold text-ochre transition hover:bg-ochre/10 motion-reduce:transition-none ${FOCUS_RING}`}
+            >
+              {kittenStatus.forceOverride
+                ? "Turn off KittenTTS Anyway"
+                : "Use KittenTTS Anyway"}
+            </button>
+          </div>
+        )}
         {/* Session circuit-breaker: a local Kokoro timeout pauses the neural
             engine for the rest of the session so playback never re-pays the
             (e.g. 18s) stall on every sentence. One tap opts back in. */}

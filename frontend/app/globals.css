@@ -1586,6 +1586,37 @@ html[data-theme^="editorial"] .reader > div.fixed.inset-x-0.bottom-0 button.bg-a
   box-shadow: 0 0 0 transparent;
 }
 
+/* Table-of-contents button inside the player dock. Black & Blue / Warm keep
+   the standard rounded icon button; Editorial Light/Dark make it a sharp
+   square rule button with a filled active highlight. */
+html[data-theme="editorial-light"] .reader-dock-toc {
+  border-color: #111110;
+  color: #111110;
+}
+
+html[data-theme="editorial-dark"] .reader-dock-toc {
+  border-color: #f2efe9;
+  color: #f2efe9;
+}
+
+html[data-theme^="editorial"] .reader-dock-toc {
+  border-radius: var(--radius-control);
+  border-width: 1.5px;
+  background: transparent;
+}
+
+html[data-theme^="editorial"] .reader-dock-toc[aria-expanded="true"] {
+  border-color: var(--accent-primary-ink);
+  background: var(--accent-primary);
+  color: var(--accent-primary-ink);
+  box-shadow: 2px 2px 0 var(--shadow-hard);
+}
+
+html[data-theme^="editorial"] .reader-dock-toc:active {
+  transform: translate(2px, 2px);
+  box-shadow: 0 0 0 transparent;
+}
+
 /* ---- Library tabs: solid filled active tab ------------------------ */
 html[data-theme^="editorial"] .library-tabs {
   border: 2px solid var(--border-strong);
@@ -2098,13 +2129,28 @@ html[data-theme^="editorial"] .bg-accent.text-white {
   }
 }
 
-/* The app-like main shell: exactly the viewport minus the chrome vars. */
+/* The app-like main shell: exactly the viewport minus the chrome vars. Only
+   the inner PDF scroll surface scrolls; body/main never get locked overflow. */
 .reader-page-main {
   height: calc(100dvh - var(--reader-header-h) - var(--reader-dock-h));
   display: flex;
   flex-direction: column;
   overflow: hidden;
   min-height: 0;
+}
+
+/* Vertical Document View scroll surface. Mounted on every frame (including
+   loading/prep), it owns vertical panning directly with no mode toggle. */
+.reader-pdf-scroll {
+  min-height: 0;
+  overscroll-behavior: contain;
+  touch-action: pan-y;
+  -webkit-overflow-scrolling: touch;
+}
+
+.reader-pdf-track {
+  touch-action: pan-x;
+  -webkit-overflow-scrolling: touch;
 }
 
 /* Prev/Next page buttons for Single Page + Horizontal Swipe modes. */

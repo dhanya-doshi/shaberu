@@ -21,6 +21,7 @@ const sdkMocks = vi.hoisted(() => ({
 }));
 
 const WARMUP_TEXT = "This is your local neural voice.";
+const WARMUP_PRIME_TEXT = "Warm up.";
 const MODEL_URL =
   "https://huggingface.co/KittenML/kitten-tts-nano-0.8-int8/resolve/test-revision/kitten_tts_nano_v0_8.onnx";
 
@@ -165,6 +166,8 @@ const RUNTIME_INFO = {
   executionProviders: ["wasm"],
   executionMode: "wasm" as const,
   numThreads: 1,
+  simd: true,
+  isolated: true,
 };
 
 function okResult(samples = 24000) {
@@ -372,19 +375,99 @@ describe("KittenTTS non-English routing (test b)", () => {
     expect(payload?.executionMode).toBe("wasm");
     expect(payload).not.toHaveProperty("ortModuleUrls");
 
-    // Warm-up + the sentence itself went through the worker; the sentence
-    // request carries the exact SDK voice name.
+    // Two-phase warm-up (throwaway prime + timed phrase) + the sentence
+    // itself went through the worker; the sentence request carries the exact
+    // SDK voice name.
     const synthesizeMessages = worker?.posted.filter(
       (message) => message.type === "synthesize",
     );
-    expect(synthesizeMessages).toHaveLength(2);
-    const sentencePayload = synthesizeMessages?.[1]?.payload as {
+    expect(synthesizeMessages).toHaveLength(3);
+    const sentencePayload = synthesizeMessages?.[2]?.payload as {
       voice?: string;
       speed?: number;
     };
     expect(sentencePayload?.voice).toBe("Bella");
     expect(sentencePayload?.speed).toBe(1);
     expect(kitten.getKittenStatus().state).toBe("ready");
+  });
+
+  it("runs a throwaway warm-up before timing the RTF phrase", async () => {
+    const { kitten } = await loadModules();
+    markPackInstalled();
+    setResponder(readyResponder());
+
+    await kitten.ensureKittenTts({ allowDownload: true });
+
+    // Order guarantee: the FIRST synthesis is the short throwaway prime (its
+    // duration is never used for the verdict), the SECOND is the timed ~6–10
+    // word phrase the RTF is computed from, and only then real sentences.
+    const texts = (FakeKittenWorker.last?.posted ?? [])
+      .filter((message) => message.type === "synthesize")
+      .map((message) => (message.payload as { text?: string })?.text);
+    expect(texts).toEqual([WARMUP_PRIME_TEXT, WARMUP_TEXT]);
+
+    // The timed pass published live diagnostics for the Local Pack readout.
+    const status = kitten.getKittenStatus();
+    expect(status.state).toBe("ready");
+    expect(typeof status.rtf).toBe("number");
+    expect(status.rtf).toBeGreaterThanOrEqual(0);
+    expect(status.threads).toBe(1);
+    expect(status.simd).toBe(true);
+    expect(status.isolated).toBe(true);
+    expect(status.device).toBe("wasm");
+  });
+
+  it("Use KittenTTS Anyway bypasses the slow-engine session fallback", async () => {
+    const { kitten, local } = await loadModules();
+    markPackInstalled();
+    kitten.setKittenTimeoutsForTests({ warmupMs: 5_000 });
+    // Timed warm-up phrase spends ~200ms rendering 0.5ms of audio (RTF ≈ 400);
+    // the throwaway prime stays fast.
+    setResponder((message, worker) => {
+      if (message.type === "init") {
+        worker.emit({ id: message.id, ok: true, result: RUNTIME_INFO });
+      } else if (message.type === "synthesize") {
+        const payload = message.payload as { text?: string } | undefined;
+        if (payload?.text === WARMUP_TEXT) {
+          void (async () => {
+            await new Promise((resolve) => {
+              setTimeout(resolve, 120);
+            });
+            worker.emit({ id: message.id, ok: true, result: okResult(12) });
+          })();
+          return;
+        }
+        worker.emit({ id: message.id, ok: true, result: okResult() });
+      } else if (message.type === "dispose") {
+        worker.emit({ id: message.id, ok: true, result: null });
+      }
+    });
+
+    // Without the override the device is flagged slow and Browser TTS takes
+    // over for the session.
+    const slow = await kitten.ensureKittenTts({ allowDownload: true });
+    expect(slow.state).toBe("error");
+    expect(slow.tripped).toBe(true);
+    expect(slow.fallbackReason).toContain("slower than real-time");
+
+    // Persisted override: the warm-up verdict is ignored and the engine stays
+    // active (graceful pausing handles any pre-buffer starvation instead).
+    kitten.setKittenForceOverride(true);
+    expect(window.localStorage.getItem("shaberu_force_kittentts")).toBe("true");
+    kitten.retryKittenTts();
+    await vi.waitFor(() => {
+      expect(kitten.getKittenStatus().state).toBe("ready");
+    });
+    const forced = kitten.getKittenStatus();
+    expect(forced.tripped).toBe(false);
+    expect(forced.forceOverride).toBe(true);
+
+    const speech = await local.synthesizeForPlayback(
+      "Hello there.",
+      "kitten-bella",
+      1,
+    );
+    expect(speech.kind).toBe("kitten");
   });
 
   it("never double-speeds: user playback speed stays out of the model payload", async () => {
@@ -402,8 +485,9 @@ describe("KittenTTS non-English routing (test b)", () => {
     const synthesizeMessages = FakeKittenWorker.last?.posted.filter(
       (message) => message.type === "synthesize",
     );
-    expect(synthesizeMessages).toHaveLength(2);
-    const sentencePayload = synthesizeMessages?.[1]?.payload as {
+    // Prime + timed warm-up + the sentence itself.
+    expect(synthesizeMessages).toHaveLength(3);
+    const sentencePayload = synthesizeMessages?.[2]?.payload as {
       speed?: number;
     };
     // Playback speed is applied exactly once, by the pitch-preserving audio
@@ -545,7 +629,10 @@ describe("KittenTTS fallback guarantees (test d)", () => {
         worker.emit({ id: message.id, ok: true, result: RUNTIME_INFO });
       } else if (message.type === "synthesize") {
         const payload = message.payload as { text?: string } | undefined;
-        if (payload?.text === WARMUP_TEXT) {
+        if (
+          payload?.text === WARMUP_TEXT ||
+          payload?.text === WARMUP_PRIME_TEXT
+        ) {
           worker.emit({ id: message.id, ok: true, result: okResult() });
           return;
         }
@@ -789,6 +876,7 @@ describe("KittenTTS auto-retry on timeout", () => {
         if (
           !hungOnce &&
           payload?.text !== WARMUP_TEXT &&
+          payload?.text !== WARMUP_PRIME_TEXT &&
           FakeKittenWorker.instances === 1
         ) {
           // The first real sentence hangs past the (shrunk) cold budget.
@@ -871,7 +959,10 @@ describe("KittenTTS auto-retry on timeout", () => {
         else worker.emit({ id: message.id, ok: true, result: RUNTIME_INFO });
       } else if (message.type === "synthesize") {
         const payload = message.payload as { text?: string } | undefined;
-        if (workerCount === 1 && payload?.text === WARMUP_TEXT) {
+        if (
+          workerCount === 1 &&
+          (payload?.text === WARMUP_TEXT || payload?.text === WARMUP_PRIME_TEXT)
+        ) {
           worker.emit({ id: message.id, ok: true, result: okResult() });
           return;
         }
@@ -940,7 +1031,10 @@ describe("KittenTTS auto-retry on timeout", () => {
         initOk(message, worker);
       } else if (message.type === "synthesize") {
         const payload = message.payload as { text?: string } | undefined;
-        if (payload?.text === WARMUP_TEXT) {
+        if (
+          payload?.text === WARMUP_TEXT ||
+          payload?.text === WARMUP_PRIME_TEXT
+        ) {
           worker.emit({ id: message.id, ok: true, result: okResult() });
           return;
         }

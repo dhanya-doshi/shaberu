@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  clearPdfScrollOffset,
   computeHorizontalWindow,
   computeWindowRange,
   DEFAULT_PDF_VIEW_MODE,
@@ -10,12 +11,17 @@ import {
   isPdfViewMode,
   microScrollDelta,
   pageAtOffset,
+  PDF_SCROLL_KEY_PREFIX,
   PDF_VIEW_MODE_KEY_PREFIX,
+  pdfScrollStorageKey,
   pdfViewModeStorageKey,
   PROGRAMMATIC_SCROLL_COOLDOWN_MS,
+  readPdfScrollOffset,
   readPdfViewMode,
   readingBand,
+  resolveInitialScrollTop,
   shouldSuspendFollow,
+  writePdfScrollOffset,
   writePdfViewMode,
 } from "./pdf-view";
 
@@ -276,5 +282,122 @@ describe("view-mode persistence", () => {
   it("is a safe no-op without window (SSR)", () => {
     expect(readPdfViewMode("doc-1")).toBeNull();
     expect(() => writePdfViewMode("doc-1", "vertical")).not.toThrow();
+  });
+});
+
+/**
+ * Per-document scroll offset persistence: offsets are keyed strictly by the
+ * unique document id so a freshly uploaded PDF can never inherit the scroll
+ * position of a previously viewed book (the old shared container left the
+ * reader on page 70 after an upload).
+ */
+describe("scroll offset persistence", () => {
+  function makeStorage() {
+    const map = new Map<string, string>();
+    return {
+      getItem: (key: string) => map.get(key) ?? null,
+      setItem: (key: string, value: string) => {
+        map.set(key, value);
+      },
+      removeItem: (key: string) => {
+        map.delete(key);
+      },
+      map,
+    };
+  }
+
+  it("keys offsets under the per-document prefix", () => {
+    expect(PDF_SCROLL_KEY_PREFIX).toBe("shaberu.pdf-scroll.");
+    expect(pdfScrollStorageKey(" doc-1 ")).toBe("shaberu.pdf-scroll.doc-1");
+  });
+
+  it("round-trips an offset and isolates documents from each other", () => {
+    const storage = makeStorage();
+    writePdfScrollOffset("doc-1", { page: 70, top: 1234 }, storage);
+    writePdfScrollOffset("doc-2", { page: 3, top: 50 }, storage);
+
+    expect(readPdfScrollOffset("doc-1", storage)).toEqual({ page: 70, top: 1234 });
+    expect(readPdfScrollOffset("doc-2", storage)).toEqual({ page: 3, top: 50 });
+
+    clearPdfScrollOffset("doc-1", storage);
+    expect(readPdfScrollOffset("doc-1", storage)).toBeNull();
+    // Clearing one document never touches another.
+    expect(readPdfScrollOffset("doc-2", storage)).toEqual({ page: 3, top: 50 });
+  });
+
+  it("normalizes garbage, negative pages, and corrupt JSON", () => {
+    const storage = makeStorage();
+    const normalized = writePdfScrollOffset(
+      "doc-1",
+      { page: 0, top: -500 },
+      storage,
+    );
+    expect(normalized).toEqual({ page: 1, top: 0 });
+
+    storage.map.set(pdfScrollStorageKey("doc-2"), "{not json");
+    expect(readPdfScrollOffset("doc-2", storage)).toBeNull();
+    storage.map.set(pdfScrollStorageKey("doc-3"), '{"page":"x","top":null}');
+    expect(readPdfScrollOffset("doc-3", storage)).toBeNull();
+  });
+
+  it("is a safe no-op without storage (SSR / quota errors)", () => {
+    expect(() => writePdfScrollOffset("doc-1", { page: 2, top: 10 }, null)).not.toThrow();
+    expect(readPdfScrollOffset("doc-1", null)).toBeNull();
+    const throwing = {
+      getItem: () => {
+        throw new Error("blocked");
+      },
+      setItem: () => {
+        throw new Error("quota");
+      },
+      removeItem: () => {
+        throw new Error("blocked");
+      },
+    };
+    expect(readPdfScrollOffset("doc-1", throwing)).toBeNull();
+    expect(() =>
+      writePdfScrollOffset("doc-1", { page: 2, top: 10 }, throwing),
+    ).not.toThrow();
+    expect(() => clearPdfScrollOffset("doc-1", throwing)).not.toThrow();
+  });
+});
+
+/**
+ * First-layout scroll target: page 1 (a fresh upload) always starts at the
+ * very top; a resumed page restores its saved offset only when it still falls
+ * inside that page's measured band.
+ */
+describe("resolveInitialScrollTop", () => {
+  // Three 800px pages stacked with no gap.
+  const geometry = [
+    { top: 0, height: 800 },
+    { top: 800, height: 800 },
+    { top: 1600, height: 800 },
+  ];
+
+  it("opens a fresh upload (page 1) at scrollTop 0", () => {
+    expect(resolveInitialScrollTop(geometry, 1, null)).toBe(0);
+    // Even a stale saved offset from another document/page never leaks in.
+    expect(resolveInitialScrollTop(geometry, 1, { page: 70, top: 99_999 })).toBe(0);
+  });
+
+  it("restores the saved offset only inside the same page's band", () => {
+    expect(resolveInitialScrollTop(geometry, 2, { page: 2, top: 950 })).toBe(950);
+    // Saved from a different page: fall back to the target page's top.
+    expect(resolveInitialScrollTop(geometry, 2, { page: 3, top: 1_700 })).toBe(800);
+    // Saved offset outside the measured band (page resized): page top.
+    expect(resolveInitialScrollTop(geometry, 2, { page: 2, top: 5_000 })).toBe(800);
+  });
+
+  it("falls back to the page top for resumed pages without a saved offset", () => {
+    expect(resolveInitialScrollTop(geometry, 3, null)).toBe(1600);
+  });
+
+  it("clamps targets and handles degenerate geometry", () => {
+    expect(resolveInitialScrollTop([], 1, null)).toBe(0);
+    expect(resolveInitialScrollTop([], 70, null)).toBe(0);
+    // Out-of-range pages clamp to the first/last measurable page.
+    expect(resolveInitialScrollTop(geometry, 99, null)).toBe(1600);
+    expect(resolveInitialScrollTop(geometry, 0, null)).toBe(0);
   });
 });

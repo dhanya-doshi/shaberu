@@ -9,6 +9,11 @@ import {
 import type { WordBoundary } from "./types";
 import type { VoiceGender } from "./voices";
 import {
+  parseKittenThreadPreference,
+  splitKittenClauses,
+  type KittenThreadPreference,
+} from "./kitten-runtime";
+import {
   KITTEN_MODEL_ID,
   KITTEN_PACK_SIZE_LABEL,
   KITTEN_SAMPLE_RATE,
@@ -89,6 +94,22 @@ export interface KittenTtsStatus {
   retryAttempt: number;
   /** True once the bounded auto-retry streak (3 attempts) is exhausted. */
   retryExhausted: boolean;
+  /** Measured real-time factor (elapsedMs / audioDurationMs) of the warm-up / latest synthesis. */
+  rtf: number | null;
+  /** Effective WASM thread count reported by the worker runtime. */
+  threads: number | null;
+  /** Whether WASM SIMD was enabled in the worker runtime. */
+  simd: boolean | null;
+  /** Whether the page was cross-origin isolated (SharedArrayBuffer available). */
+  isolated: boolean | null;
+  /** Persisted thread selector choice ("auto" | 1 | 2 | 4). */
+  threadPreference: KittenThreadPreference;
+  /**
+   * "Use KittenTTS Anyway": opt-in override persisted under
+   * ``shaberu_force_kittentts`` that bypasses the automatic slow-engine /
+   * session fallback and keeps KittenTTS active.
+   */
+  forceOverride: boolean;
 }
 
 /** One synthesized sentence: transferable PCM + word cursor metadata. */
@@ -151,11 +172,14 @@ const COLD_SYNTHESIS_TIMEOUT_MS = 20_000;
 /** Warm per-sentence synthesis budget (engine already proven fast). */
 const WARM_SYNTHESIS_TIMEOUT_MS = 10_000;
 /**
- * Real-time-factor ceiling from the warm-up timing test. KittenTTS Nano must
- * render audio faster than it plays (rtf < 1); a device that cannot is tripped
- * to Browser TTS for the session instead of buffering on every sentence.
+ * Real-time-factor ceiling from the warm-up timing test. KittenTTS Nano may
+ * run up to ~1.35× real-time on slower devices without tripping; beyond that
+ * the device is flagged slow and offers "Use KittenTTS Anyway" instead of
+ * locking the engine out permanently.
  */
-const SLOW_ENGINE_RTF_THRESHOLD = 1;
+const SLOW_ENGINE_RTF_THRESHOLD = 1.35;
+/** Consecutive slow warm syntheses before a calm warning is surfaced. */
+const SLOW_SUSTAINED_LIMIT = 3;
 /** Consecutive synthesis failures that trip the session breaker. */
 const MAX_CONSECUTIVE_FAILURES = 3;
 /** Tiny config.json placeholder until the download reports a real total. */
@@ -177,6 +201,10 @@ export const KITTEN_MAX_AUTO_RETRIES = 3;
 export const KITTEN_RETRY_DELAYS_MS = [1_000, 2_000, 4_000];
 /** Persisted opt-in preference for automatic timeout retries. */
 export const KITTEN_AUTO_RETRY_KEY = "shaberu_kittentts_auto_retry";
+/** Persisted thread selector choice ("auto" | "1" | "2" | "4"). */
+export const KITTEN_THREADS_KEY = "shaberu_kittentts_threads";
+/** Persisted "Use KittenTTS Anyway" override that bypasses auto-fallback. */
+export const KITTEN_FORCE_KEY = "shaberu_force_kittentts";
 
 /** Test seam: shorten the backoff so retry tests settle in milliseconds. */
 export function setKittenRetryDelaysForTests(delays?: number[]): void {
@@ -210,7 +238,9 @@ export function setKittenTimeoutsForTests(budgets: {
   if (budgets.warmMs !== undefined) warmSynthesisTimeoutMs = budgets.warmMs;
 }
 
-/** Short warm-up phrase (a few words) used by the timing test. */
+/** Short warm-up phrase used by the throwaway kernel-compilation pass. */
+const WARMUP_PRIME_TEXT = "Warm up.";
+/** Short warm-up phrase (~6–10 words) used for the timed RTF measurement. */
 const WARMUP_TEXT = "This is your local neural voice.";
 
 export const KITTEN_ENGINE_LABEL_ACTIVE = "KittenTTS Local · Active";
@@ -290,6 +320,82 @@ export function setPreferredKittenVoice(
   );
 }
 
+/** Persisted WASM thread selector choice ("auto" when unset). */
+export function getKittenThreadPreference(): KittenThreadPreference {
+  return parseKittenThreadPreference(readStoredValue(KITTEN_THREADS_KEY));
+}
+
+/** Sync the persisted thread choice into the status store (mount/init). */
+export function refreshKittenThreadPreference(): KittenThreadPreference {
+  const preference = getKittenThreadPreference();
+  if (status.threadPreference !== preference) {
+    setStatus({ threadPreference: preference });
+  }
+  return preference;
+}
+
+/**
+ * Persist the thread selector choice and, when the engine is already ready,
+ * recycle the worker with the new thread count so the change applies live.
+ */
+export function setKittenThreadPreference(
+  preference: KittenThreadPreference | string | number,
+): void {
+  const next = parseKittenThreadPreference(
+    typeof preference === "number" ? String(preference) : preference,
+  );
+  writeStoredValue(
+    KITTEN_THREADS_KEY,
+    next === "auto" ? "auto" : String(next),
+  );
+  setStatus({ threadPreference: next });
+  if (status.state === "ready" && client) {
+    cancelKittenSynthesis();
+    cancelKittenAutoRetry();
+    synthesisWarm = false;
+    consecutiveFailures = 0;
+    void (async () => {
+      await teardownClient();
+      setStatus({
+        state: "idle",
+        tripped: false,
+        error: null,
+        fallbackReason: null,
+        progress: null,
+        rtf: null,
+        threads: null,
+      });
+      await ensureKittenTts({ allowDownload: true });
+    })();
+  }
+}
+
+/** Persisted "Use KittenTTS Anyway" override (default off). */
+export function getKittenForceOverride(): boolean {
+  return readStoredValue(KITTEN_FORCE_KEY) === "true";
+}
+
+/** Sync the persisted force override into the status store (mount/init). */
+export function refreshKittenForceOverride(): boolean {
+  const enabled = getKittenForceOverride();
+  if (status.forceOverride !== enabled) setStatus({ forceOverride: enabled });
+  return enabled;
+}
+
+/**
+ * Toggle "Use KittenTTS Anyway". Enabling it clears a slow-engine/session
+ * breaker and re-initializes the engine with the override active; playback
+ * then keeps KittenTTS instead of falling back automatically.
+ */
+export function setKittenForceOverride(enabled: boolean): void {
+  const next = Boolean(enabled);
+  writeStoredValue(KITTEN_FORCE_KEY, next ? "true" : "false");
+  setStatus({ forceOverride: next });
+  if (next && (status.tripped || status.state === "error")) {
+    retryKittenTts();
+  }
+}
+
 /** True once the local-pack setup card has been shown or skipped on this device. */
 export function hasSeenKittenSetup(): boolean {
   return readStoredValue(KITTEN_SETUP_SEEN_KEY) === "true";
@@ -345,6 +451,12 @@ function initialStatus(): KittenTtsStatus {
     autoRetry: false,
     retryAttempt: 0,
     retryExhausted: false,
+    rtf: null,
+    threads: null,
+    simd: null,
+    isolated: null,
+    threadPreference: "auto",
+    forceOverride: false,
   };
 }
 
@@ -409,6 +521,8 @@ let ensurePromise: Promise<KittenTtsStatus> | null = null;
 let synthesisWarm = false;
 /** Consecutive synthesis failures (trips the breaker after MAX_CONSECUTIVE_FAILURES). */
 let consecutiveFailures = 0;
+/** Consecutive slow warm syntheses (surfaces a calm warning, never trips). */
+let sustainedSlowCount = 0;
 /** Abort controller for the in-flight synthesis (skip/seek cancellation). */
 let activeAbort: AbortController | null = null;
 /** Race-gate rejecter for the in-flight synthesis (timeout + cancel). */
@@ -650,7 +764,14 @@ async function runEnsure(allowDownload: boolean): Promise<KittenTtsStatus> {
     busy: true,
     fallbackReason: null,
     producedAudio: false,
+    rtf: null,
+    threads: null,
+    simd: null,
+    isolated: null,
+    threadPreference: getKittenThreadPreference(),
+    forceOverride: getKittenForceOverride(),
   });
+  sustainedSlowCount = 0;
   resetDownloadBookkeeping();
   try {
     if (!allowDownload) {
@@ -754,6 +875,9 @@ async function createWorkerClient(): Promise<KittenWorkerClient> {
     // bundled ONNX Runtime module + same-origin wasm binary (see
     // src/workers/kittenWorker.ts), so no ORT URLs travel over the wire.
     executionMode: "wasm",
+    // The worker clamps this to SIMD/SharedArrayBuffer availability and to the
+    // mobile (2) / desktop (4) cap; "auto" picks the hardware maximum.
+    threadPreference: getKittenThreadPreference(),
   };
 
   // Our own thin client spawns the Turbopack-bundled worker with the inline
@@ -799,12 +923,11 @@ async function createWorkerClient(): Promise<KittenWorkerClient> {
  * Warm-up timing test. Resolves with the execution provider actually used;
  * rejects with ``slow-engine`` when the device cannot beat real-time.
  */
-async function runWarmUp(
+function runWarmUpPhrase(
   target: KittenWorkerClient,
-  info: KittenWorkerRuntimeInfo | undefined,
-): Promise<string> {
+  text: string,
+): Promise<{ result: KittenRawResult; elapsedMs: number }> {
   const controller = new AbortController();
-  const startedAt = Date.now();
   // The worker may hang completely (a dead WASM loop never rejects), so the
   // budget rejects through a race gate instead of relying on the abort alone.
   let rejectGate: ((error: KittenTtsError) => void) | null = null;
@@ -820,20 +943,46 @@ async function runWarmUp(
       ),
     );
   }, warmupTimeoutMs);
+  const startedAt = Date.now();
+  const synthesis = target.synthesize<KittenRawResult>(
+    {
+      text,
+      voice: "Bella",
+      speed: KITTEN_MODEL_SPEED,
+      cleanText: true,
+    },
+    controller.signal,
+  );
+  // A losing race branch must never surface as an unhandled rejection.
+  synthesis.catch(() => undefined);
+  return Promise.race([synthesis, timeoutGate])
+    .then((result) => ({
+      result,
+      elapsedMs: Math.max(Date.now() - startedAt, 1),
+    }))
+    .finally(() => clearTimeout(timer));
+}
+
+/**
+ * Two-phase warm-up timing test:
+ * 1. One short throwaway synthesis compiles WASM kernels and warms caches.
+ *    Its duration is never used for the fallback verdict (the first inference
+ *    on a cold worker is always much slower).
+ * 2. One short phrase (~6–10 words) is timed to compute
+ *    `RTF = elapsedMs / audioDurationMs`; above 1.35× flags the device slow
+ *    unless "Use KittenTTS Anyway" is enabled.
+ */
+async function runWarmUp(
+  target: KittenWorkerClient,
+  info: KittenWorkerRuntimeInfo | undefined,
+): Promise<string> {
   try {
-    const synthesis = target.synthesize<KittenRawResult>(
-      {
-        text: WARMUP_TEXT,
-        voice: "Bella",
-        speed: KITTEN_MODEL_SPEED,
-        cleanText: true,
-      },
-      controller.signal,
-    );
-    // A losing race branch must never surface as an unhandled rejection.
-    synthesis.catch(() => undefined);
-    const result = await Promise.race([synthesis, timeoutGate]);
-    const elapsedMs = Math.max(Date.now() - startedAt, 1);
+    await runWarmUpPhrase(target, WARMUP_PRIME_TEXT).catch((cause) => {
+      // A throwaway timeout still means the worker is not usable; surface it
+      // through the same synthesis-timeout code as the timed pass.
+      throw cause;
+    });
+    const { result, elapsedMs } = await runWarmUpPhrase(target, WARMUP_TEXT);
     const audioMs =
       result && result.audio && result.sampleRate
         ? (result.audio.length / result.sampleRate) * 1000
@@ -844,19 +993,25 @@ async function runWarmUp(
         "KittenTTS warm-up produced no audio.",
       );
     }
-    const rtf = elapsedMs / audioMs;
-    if (rtf > SLOW_ENGINE_RTF_THRESHOLD) {
+    const rtf = Math.round((elapsedMs / audioMs) * 100) / 100;
+    const device = info?.executionProviders?.[0] ?? "wasm";
+    setStatus({
+      rtf,
+      device,
+      threads: typeof info?.numThreads === "number" ? info.numThreads : null,
+      simd: typeof info?.simd === "boolean" ? info.simd : null,
+      isolated: typeof info?.isolated === "boolean" ? info.isolated : null,
+    });
+    if (rtf > SLOW_ENGINE_RTF_THRESHOLD && !getKittenForceOverride()) {
       throw new KittenTtsError(
         "slow-engine",
-        `KittenTTS runs slower than real-time on this device (${rtf.toFixed(1)}× slower than playback); Browser TTS will narrate for this session.`,
+        `KittenTTS runs slower than real-time on this device (${rtf.toFixed(2)}× real-time, limit ${SLOW_ENGINE_RTF_THRESHOLD}×); Browser TTS will narrate for this session.`,
       );
     }
-    return info?.executionProviders?.[0] ?? "wasm";
+    return device;
   } catch (cause) {
     if (cause instanceof KittenTtsError) throw cause;
     throw new KittenTtsError("init-failed", reasonOf(cause));
-  } finally {
-    clearTimeout(timer);
   }
 }
 
@@ -959,9 +1114,10 @@ export function routeKittenSentence(
   current: KittenTtsStatus = status,
 ): KittenRoute {
   if (detectScript(String(text ?? "")) !== "latin") return "non-english";
-  if (current.tripped) return "tripped";
-  if (current.state === "error") return "error";
+  const force = current.forceOverride || getKittenForceOverride();
   if (!current.packInstalled) return "not-installed";
+  if (current.tripped && !force) return "tripped";
+  if (current.state === "error" && !force) return "error";
   return "kitten";
 }
 
@@ -1032,7 +1188,48 @@ export function synthesizeKittenSentence(
         "KittenTTS synthesis was cancelled.",
       );
     }
-    return synthesizeKittenSentenceOnce(text, voiceId);
+    const spoken = stripMarkdownForSpeech(text) || String(text ?? "");
+    if (!spoken.trim()) {
+      throw new KittenTtsError("synthesis-failed", "Empty sentence.");
+    }
+    const clauses = splitKittenClauses(spoken);
+    if (clauses.length <= 1) {
+      return synthesizeKittenSentenceOnce(spoken, voiceId);
+    }
+    // Long sentences are rendered in ~10–14-word clauses so each inference is
+    // small and the playback pre-buffer can keep the narrator fed.
+    const parts: KittenSpeech[] = [];
+    for (const clause of clauses) {
+      if (generation !== synthesisGeneration) {
+        throw new KittenTtsError(
+          "cancelled",
+          "KittenTTS synthesis was cancelled.",
+        );
+      }
+      parts.push(await synthesizeKittenSentenceOnce(clause, voiceId));
+    }
+    const totalSamples = parts.reduce(
+      (count, part) => count + part.audio.length,
+      0,
+    );
+    const audio = new Float32Array(totalSamples);
+    let offset = 0;
+    for (const part of parts) {
+      audio.set(part.audio, offset);
+      offset += part.audio.length;
+    }
+    const durationMs = Math.max(
+      parts.reduce((total, part) => total + part.durationMs, 0),
+      50,
+    );
+    const sampleRate = parts[0]?.sampleRate || KITTEN_SAMPLE_RATE;
+    return {
+      kind: "kitten",
+      audio,
+      sampleRate,
+      durationMs,
+      wordBoundaries: makeProportionalWordBoundaries(spoken, durationMs),
+    };
   });
 }
 
@@ -1083,6 +1280,7 @@ async function synthesizeKittenSentenceOnce(
   }, timeoutMs);
 
   try {
+    const synthStartedAt = Date.now();
     const synthesis = target.synthesize<KittenRawResult>(
       {
         text: spoken,
@@ -1107,6 +1305,9 @@ async function synthesizeKittenSentenceOnce(
       Math.round((audio.length / sampleRate) * 1000),
       50,
     );
+    const elapsedMs = Math.max(Date.now() - synthStartedAt, 1);
+    const rtf = Math.round((elapsedMs / Math.max(durationMs, 1)) * 100) / 100;
+    const force = getKittenForceOverride();
     consecutiveFailures = 0;
     synthesisWarm = true;
     // Audio succeeded: reset the auto-retry streak (success rule).
@@ -1114,9 +1315,27 @@ async function synthesizeKittenSentenceOnce(
       cancelKittenAutoRetry();
     }
     clearKittenNonEnglishRouting();
-    if (status.fallbackReason !== null) {
-      setStatus({ fallbackReason: null, error: null });
+    const patch: Partial<KittenTtsStatus> = { rtf };
+    if (rtf > SLOW_ENGINE_RTF_THRESHOLD) {
+      sustainedSlowCount += 1;
+      if (sustainedSlowCount >= SLOW_SUSTAINED_LIMIT && !force) {
+        patch.fallbackReason = `KittenTTS is running slowly on this device (${rtf.toFixed(2)}× real-time).`;
+        console.warn(
+          `[shaberu] KittenTTS sustained slow synthesis (${sustainedSlowCount}× at ${rtf.toFixed(2)}× real-time).`,
+        );
+      }
+    } else {
+      sustainedSlowCount = 0;
+      if (status.fallbackReason !== null) {
+        patch.fallbackReason = null;
+        patch.error = null;
+      }
     }
+    if (status.fallbackReason !== null && patch.fallbackReason === undefined) {
+      patch.fallbackReason = null;
+      patch.error = null;
+    }
+    setStatus(patch);
     return {
       kind: "kitten",
       audio,
@@ -1128,27 +1347,39 @@ async function synthesizeKittenSentenceOnce(
     if (cause instanceof KittenTtsError) {
       if (cause.code === "synthesis-timeout") {
         const elapsedMs = Date.now() - startedAt;
+        const force = getKittenForceOverride();
         console.error(
           `[shaberu] KittenTTS synthesis timed out after ${elapsedMs}ms; ` +
-            `falling back to browser TTS and tripping the KittenTTS ` +
-            `circuit-breaker for the rest of this session.`,
+            (force
+              ? "force override is active, pausing instead of falling back."
+              : "falling back to browser TTS and tripping the KittenTTS " +
+                "circuit-breaker for the rest of this session."),
         );
         // Record the exact reason on the kitten store itself so the picker
         // badge shows it even when no local-Kokoro fallback note exists.
         setStatus({
-          tripped: true,
+          tripped: !force,
           fallbackReason: shortReason(
             cause.message,
             "KittenTTS synthesis timed out.",
           ),
         });
-        scheduleKittenAutoRetry(cause.message);
+        if (!force) scheduleKittenAutoRetry(cause.message);
         throw cause;
       }
       if (cause.code === "cancelled") {
         // Explicit cancellation (skip/seek/new track): not an engine failure.
         throw cause;
       }
+    }
+    const force = getKittenForceOverride();
+    if (force) {
+      // "Use KittenTTS Anyway": never lock the engine out or fall back to
+      // Browser TTS; the caller pauses gracefully when the pre-buffer runs dry.
+      throw new KittenTtsError(
+        "synthesis-failed",
+        reasonOf(cause),
+      );
     }
     consecutiveFailures += 1;
     const reason = reasonOf(cause);

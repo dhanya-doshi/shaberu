@@ -17,11 +17,16 @@ import {
   getPreferredKittenVoice,
   hasSeenKittenSetup,
   markKittenSetupSeen,
+  refreshKittenForceOverride,
+  refreshKittenThreadPreference,
   removeKittenModel,
   retryKittenTts,
+  setKittenForceOverride,
+  setKittenThreadPreference,
   setPreferredKittenVoice,
   subscribeKittenTts,
 } from "@/lib/kitten-tts";
+import { KITTEN_THREAD_OPTIONS } from "@/lib/kitten-runtime";
 import {
   KITTEN_PACK_SIZE_LABEL,
   KITTEN_VOICES,
@@ -77,6 +82,8 @@ export function KittenLocalPackCard({
     }
     setPreferredMale(getPreferredKittenVoice("male"));
     setPreferredFemale(getPreferredKittenVoice("female"));
+    refreshKittenThreadPreference();
+    refreshKittenForceOverride();
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -123,6 +130,14 @@ export function KittenLocalPackCard({
     },
     [],
   );
+
+  const diagnostics = `RTF: ${
+    kitten.rtf !== null ? `${kitten.rtf.toFixed(1)}x` : "—"
+  } · Threads: ${kitten.threads ?? "—"} · SIMD: ${
+    kitten.simd === null ? "—" : kitten.simd ? "on" : "off"
+  } · Isolated: ${
+    kitten.isolated === null ? "—" : kitten.isolated ? "yes" : "no"
+  }`;
 
   const statusChip = (
     <span
@@ -180,6 +195,48 @@ export function KittenLocalPackCard({
 
       {expanded && (
         <div className="mt-2 flex flex-col gap-2">
+          <div className="flex flex-wrap items-center justify-between gap-1.5">
+            <span className="font-mono text-[8px] uppercase tracking-wide text-white/40">
+              WASM threads
+            </span>
+            <div
+              role="group"
+              aria-label="KittenTTS WASM threads"
+              className="inline-flex items-center gap-0.5 rounded-full border border-line bg-black/30 p-0.5"
+            >
+              {KITTEN_THREAD_OPTIONS.map((option) => {
+                const active = kitten.threadPreference === option;
+                return (
+                  <button
+                    key={String(option)}
+                    type="button"
+                    aria-pressed={active}
+                    title={
+                      option === "auto"
+                        ? "Auto: use the device maximum (2 mobile / 4 desktop)"
+                        : `Use ${option} WASM thread${option === 1 ? "" : "s"}`
+                    }
+                    onClick={() => setKittenThreadPreference(option)}
+                    className={`min-h-6 rounded-full px-2 font-mono text-[9px] transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+                      active
+                        ? "bg-accent text-black"
+                        : "text-white/55 hover:text-white"
+                    }`}
+                  >
+                    {option === "auto" ? "Auto" : String(option)}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          <p
+            role="status"
+            aria-live="polite"
+            data-kitten-diagnostics
+            className="font-mono text-[9px] leading-snug text-white/55"
+          >
+            {diagnostics}
+          </p>
           {!ready && !broken && (downloading || initializing) && (
             <div className="flex flex-col gap-1.5">
               <p
@@ -249,6 +306,18 @@ export function KittenLocalPackCard({
                 >
                   Retry KittenTTS
                 </button>
+                <button
+                  type="button"
+                  aria-pressed={kitten.forceOverride}
+                  onClick={() => setKittenForceOverride(!kitten.forceOverride)}
+                  className={`inline-flex min-h-8 items-center rounded-full border px-2.5 py-1 font-label text-[10px] font-semibold transition motion-reduce:transition-none ${FOCUS_RING} ${
+                    kitten.forceOverride
+                      ? "border-accent/60 bg-accent/15 text-accent"
+                      : "border-line text-white/65 hover:border-accent/50 hover:text-white"
+                  }`}
+                >
+                  Use KittenTTS Anyway
+                </button>
                 {!kitten.packInstalled && (
                   <button
                     type="button"
@@ -277,6 +346,38 @@ export function KittenLocalPackCard({
                 </p>
               )}
 
+              {kitten.forceOverride && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-accent/40 bg-accent/10 px-2 py-1.5">
+                  <p className="font-mono text-[9px] leading-snug text-accent">
+                    KittenTTS forced on — pauses gracefully if the pre-buffer
+                    runs dry.
+                  </p>
+                  <button
+                    type="button"
+                    aria-pressed={kitten.forceOverride}
+                    onClick={() => setKittenForceOverride(false)}
+                    className={`inline-flex min-h-7 items-center rounded-full border border-accent/50 px-2 py-0.5 font-label text-[9px] font-semibold text-accent transition hover:bg-accent/15 motion-reduce:transition-none ${FOCUS_RING}`}
+                  >
+                    Turn off override
+                  </button>
+                </div>
+              )}
+              {kitten.rtf !== null && kitten.rtf > 1.35 && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg border border-ochre/40 bg-ochre/10 px-2 py-1.5">
+                  <p className="font-mono text-[9px] leading-snug text-ochre">
+                    Slower than real-time ({kitten.rtf.toFixed(1)}×). KittenTTS
+                    can still be forced on.
+                  </p>
+                  <button
+                    type="button"
+                    aria-pressed={kitten.forceOverride}
+                    onClick={() => setKittenForceOverride(!kitten.forceOverride)}
+                    className={`inline-flex min-h-7 items-center rounded-full border border-ochre/50 px-2 py-0.5 font-label text-[9px] font-semibold text-ochre transition hover:bg-ochre/10 motion-reduce:transition-none ${FOCUS_RING}`}
+                  >
+                    Use KittenTTS Anyway
+                  </button>
+                </div>
+              )}
               <div className="grid grid-cols-2 gap-1.5">
                 {(["male", "female"] as const).map((gender) => (
                   <label
