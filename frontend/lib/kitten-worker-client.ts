@@ -30,6 +30,10 @@ export interface KittenWorkerRuntimeInfo {
   executionProviders: string[];
   executionMode: "auto" | "wasm" | "webgpu";
   numThreads: number;
+  /** Whether the worker enabled WASM SIMD. */
+  simd?: boolean;
+  /** Whether the page is cross-origin isolated (multi-threading available). */
+  isolated?: boolean;
   manifestUrl?: string;
   modelUrl?: string;
   voicesUrl?: string;

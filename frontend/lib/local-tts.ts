@@ -17,6 +17,7 @@ import {
   cancelKittenSynthesis,
   describeKittenBadge,
   ensureKittenTts,
+  getKittenForceOverride,
   getKittenStatus,
   noteKittenNonEnglishRouting,
   noteKittenPackMissing,
@@ -843,6 +844,7 @@ function requestSynthesis(
 export function cancelPendingSynthesis(): void {
   // The KittenTTS store serializes its own requests; cancelling it here keeps
   // skip/seek/new-track teardown uniform across every local engine.
+  kittenPrefetchCache.clear();
   cancelKittenSynthesis();
   if (pending.size === 0) return;
   const instance = worker;
@@ -941,7 +943,66 @@ export function deviceSpeechForPlayback(
  * - Otherwise the engine initializes from the verified Cache API copy and
  *   synthesizes transferable 24 kHz PCM (no WAV, no Blob URLs).
  */
+/** Rolling KittenTTS prefetch cache (up to 3 clauses/sentences ahead). */
+export const KITTEN_PREFETCH_LOOKAHEAD = 3;
+const kittenPrefetchCache = new Map<string, Promise<LocalSpeech>>();
+
+function kittenSpeechCacheKey(text: string, voiceId: string): string {
+  return `${voiceId}\u0000${speechText(text)}`;
+}
+
+/**
+ * Start synthesizing up to the next 3 KittenTTS sentences/clauses ahead of
+ * playback. The worker serializes inference, so these queue behind the
+ * current sentence and are consumed by `kittenSpeechForPlayback` when their
+ * turn arrives — keeping a rolling pre-buffer without re-synthesis.
+ */
+export function prefetchKittenSpeech(
+  sentences: Array<{ text: string; voiceId: string }>,
+): void {
+  if (getPreferDeviceEngine()) return;
+  let queued = 0;
+  for (const sentence of sentences) {
+    if (queued >= KITTEN_PREFETCH_LOOKAHEAD) break;
+    const preset = findVoice(sentence.voiceId);
+    if (!preset || resolveSentenceEngine(preset) !== "kitten") continue;
+    const key = kittenSpeechCacheKey(sentence.text, preset.id);
+    if (kittenPrefetchCache.has(key)) {
+      queued += 1;
+      continue;
+    }
+    const promise = synthesizeKittenForPlayback(sentence.text, preset, 1);
+    kittenPrefetchCache.set(key, promise);
+    promise.catch(() => {
+      if (kittenPrefetchCache.get(key) === promise) {
+        kittenPrefetchCache.delete(key);
+      }
+    });
+    queued += 1;
+  }
+}
+
 async function kittenSpeechForPlayback(
+  text: string,
+  preset: VoicePreset,
+  speed: number,
+): Promise<LocalSpeech> {
+  const key = kittenSpeechCacheKey(text, preset.id);
+  const cached = kittenPrefetchCache.get(key);
+  if (cached) {
+    kittenPrefetchCache.delete(key);
+    try {
+      const speech = await cached;
+      if (speech.kind === "kitten") return speech;
+      if (speech.kind === "device" && speech.rate === speed) return speech;
+    } catch {
+      // Prefetch was cancelled/failed; fall through to a fresh request.
+    }
+  }
+  return synthesizeKittenForPlayback(text, preset, speed);
+}
+
+async function synthesizeKittenForPlayback(
   text: string,
   preset: VoicePreset,
   speed: number,
@@ -965,6 +1026,7 @@ async function kittenSpeechForPlayback(
     return deviceSpeech(text, preset, speed);
   }
 
+  const force = getKittenForceOverride();
   try {
     if (!getKittenStatus().packInstalled) {
       noteKittenPackMissing();
@@ -976,7 +1038,15 @@ async function kittenSpeechForPlayback(
       await ensureKittenTts();
     }
     const current = getKittenStatus();
-    if (current.state !== "ready" || current.tripped) {
+    if (current.state !== "ready" || (!force && current.tripped)) {
+      if (force) {
+        // "Use KittenTTS Anyway": keep trying the local engine; pause
+        // gracefully upstream instead of silently falling back to Browser TTS.
+        throw new KittenTtsError(
+          "synthesis-failed",
+          current.fallbackReason ?? current.error ?? "KittenTTS unavailable.",
+        );
+      }
       noteFallback(
         current.fallbackReason ?? current.error ?? "KittenTTS unavailable.",
       );
@@ -993,6 +1063,13 @@ async function kittenSpeechForPlayback(
       cause instanceof KittenTtsError
         ? `${cause.code}: ${cause.message}`
         : errorReason(cause);
+    if (force) {
+      // Keep KittenTTS active; the playback queue pauses instead of locking
+      // the engine out or silently switching to Browser TTS.
+      throw cause instanceof KittenTtsError
+        ? cause
+        : new KittenTtsError("synthesis-failed", reason);
+    }
     noteFallback(reason || "KittenTTS synthesis failed.");
     return deviceSpeech(text, preset, speed);
   }

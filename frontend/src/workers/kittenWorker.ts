@@ -40,6 +40,10 @@ import {
   type BrowserSynthesisRequest,
   type BrowserSynthesisResult,
 } from "@biwills/kittentts/browser";
+import {
+  computeKittenNumThreads,
+  detectKittenMobile,
+} from "../../lib/kitten-runtime";
 
 // The project tsconfig ships the DOM lib, not the webworker lib, so type the
 // worker scope structurally instead of pulling in duplicate globals (same
@@ -50,6 +54,13 @@ interface WorkerScope {
     listener: (event: MessageEvent) => void,
   ): void;
   postMessage(message: unknown, transfer?: Transferable[]): void;
+  crossOriginIsolated?: boolean;
+  hardwareConcurrency?: number;
+  navigator?: {
+    hardwareConcurrency?: number;
+    userAgent?: string;
+    maxTouchPoints?: number;
+  };
 }
 
 const workerScope = globalThis as unknown as WorkerScope;
@@ -57,8 +68,14 @@ const workerScope = globalThis as unknown as WorkerScope;
 /** Same-origin wasm binary copy served from /onnx-kitten/ (see above). */
 const ORT_WASM_BINARY_URL = "/onnx-kitten/ort-wasm-simd-threaded.wasm";
 
+type KittenInitPayload = BrowserKittenTtsOptions & {
+  /** "auto" | 1 | 2 | 4 chosen in Choose a voice -> Local Pack. */
+  threadPreference?: string | number;
+};
+
 let runtime: Awaited<ReturnType<typeof createBrowserKittenTts>> | null = null;
 const activeRequests = new Map<number, AbortController>();
+let ortSessionPatched = false;
 
 interface IncomingMessage {
   id?: number;
@@ -97,21 +114,69 @@ workerScope.addEventListener("message", async (event: MessageEvent) => {
       case "init": {
         if (runtime) await runtime.release();
         workerScope.postMessage({ type: "progress", phase: "init-start" });
-        const options = (payload ?? {}) as BrowserKittenTtsOptions;
+        const rawOptions = (payload ?? {}) as KittenInitPayload;
+        const { threadPreference, ...options } = rawOptions;
         const ort = await ortModulePromise;
-        // Object-form wasmPaths is ORT's own default shape: inlined glue +
-        // an explicitly fetched binary. Point the binary at the same-origin
-        // copy so nothing is ever loaded from a CDN.
+        const isolated = Boolean(workerScope.crossOriginIsolated);
+        const navigatorLike = workerScope.navigator;
+        const mobile = detectKittenMobile(navigatorLike);
+        const hardwareConcurrency = Number(
+          navigatorLike?.hardwareConcurrency ??
+            workerScope.hardwareConcurrency ??
+            0,
+        );
+        const numThreads = computeKittenNumThreads({
+          isolated,
+          mobile,
+          hardwareConcurrency,
+          preference: threadPreference ?? options.numThreads,
+        });
+        let simd = true;
         try {
+          // SharedArrayBuffer (multi-threaded ORT) requires cross-origin
+          // isolation; keep the proxy off so inference stays inside this
+          // dedicated worker instead of spawning ORT's own nested worker.
+          ort.env.wasm.simd = true;
+          ort.env.wasm.numThreads = numThreads;
+          (ort.env.wasm as { proxy?: boolean }).proxy = false;
+          // Read back through the widened type: the assignment above narrows
+          // the property to the literal `true` for the compiler.
+          simd = (ort.env.wasm as { simd?: boolean }).simd !== false;
+          // Object-form wasmPaths is ORT's own default shape: inlined glue +
+          // an explicitly fetched binary. Point the binary at the same-origin
+          // copy so nothing is ever loaded from a CDN.
           (ort.env.wasm as { wasmPaths?: unknown }).wasmPaths = {
             wasm: ORT_WASM_BINARY_URL,
           };
         } catch {
           // Frozen env in exotic builds: the module-directory default still
           // applies; the copy script guarantees the sibling binary layout.
+          simd = (ort.env.wasm as { simd?: boolean }).simd !== false;
+        }
+        if (!ortSessionPatched) {
+          // @biwills/kittentts only passes `executionProviders` to ORT; merge
+          // the full graph optimization level so wasm kernels get fused.
+          const sessionClass = ort.InferenceSession as unknown as {
+            create: (
+              model: unknown,
+              sessionOptions?: Record<string, unknown>,
+            ) => Promise<unknown>;
+          };
+          const originalCreate = sessionClass.create.bind(sessionClass);
+          sessionClass.create = (
+            model: unknown,
+            sessionOptions?: Record<string, unknown>,
+          ) =>
+            originalCreate(model, {
+              graphOptimizationLevel: "all",
+              ...(sessionOptions ?? {}),
+              executionProviders: ["wasm"],
+            });
+          ortSessionPatched = true;
         }
         runtime = await createBrowserKittenTts({
           ...options,
+          numThreads,
           // Inject the already-bundled ORT module: the SDK's URL-based
           // loader would hit Turbopack's module-not-found stub.
           ortModuleLoader: async () => ort,
@@ -140,6 +205,8 @@ workerScope.addEventListener("message", async (event: MessageEvent) => {
             executionProviders: [...runtime.executionProviders],
             executionMode: runtime.executionMode,
             numThreads: runtime.numThreads,
+            simd,
+            isolated,
             manifestUrl: runtime.manifestUrl,
             modelUrl: runtime.modelUrl,
             voicesUrl: runtime.voicesUrl,

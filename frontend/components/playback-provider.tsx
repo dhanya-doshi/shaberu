@@ -22,6 +22,7 @@ import {
   reportPlaybackFallback,
   primeSpeechSynthesis,
   prefetchCloudTtsSentences,
+  prefetchKittenSpeech,
   type LocalDeviceSpeech,
   cancelPendingSynthesis,
 } from "@/lib/local-tts";
@@ -29,6 +30,7 @@ import { getUnlockedContextSampleRate, unlockAudioOnGesture } from "@/lib/audio-
 import {
   KITTEN_MODEL_SPEED,
   cancelKittenAutoRetry,
+  getKittenForceOverride,
   refreshKittenAutoRetry,
   resetKittenRetryStreak,
 } from "@/lib/kitten-tts";
@@ -1180,10 +1182,47 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
               : null;
           if (!primed) {
             setLoading(true);
-            primed = await primeAudio(active, item, voices[cursor], token);
+            try {
+              primed = await primeAudio(active, item, voices[cursor], token);
+            } catch (cause) {
+              if (token !== playbackTokenRef.current) return;
+              if (getKittenForceOverride()) {
+                // "Use KittenTTS Anyway": the pre-buffer ran dry. Pause
+                // gracefully instead of falling back or locking the engine out.
+                setLoading(false);
+                isPlayingRef.current = false;
+                userPausedRef.current = true;
+                setPlaying(false);
+                console.warn("[shaberu] KittenTTS paused: pre-buffer ran dry", cause);
+                return;
+              }
+              throw cause;
+            }
             if (!primed) return;
             activePrimedIndexRef.current = cursor;
             primedRef.current = primed;
+          }
+
+          // Rolling KittenTTS pre-buffer: keep up to 3 upcoming clauses /
+          // sentences synthesizing in the background while this one plays.
+          {
+            const kittenLookahead: Array<{ text: string; voiceId: string }> =
+              [];
+            let lookaheadIndex = cursor;
+            for (let step = 0; step < 3; step += 1) {
+              const lookaheadCursor = nextReadableSentenceIndex(
+                items,
+                lookaheadIndex,
+                1,
+              );
+              if (lookaheadCursor < 0) break;
+              kittenLookahead.push({
+                text: items[lookaheadCursor].text,
+                voiceId: voices[lookaheadCursor] ?? "",
+              });
+              lookaheadIndex = lookaheadCursor;
+            }
+            prefetchKittenSpeech(kittenLookahead);
           }
 
           if (primed.kind === "device") {

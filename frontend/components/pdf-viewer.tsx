@@ -15,9 +15,12 @@ import {
   isManualScrollTimestamp,
   microScrollDelta,
   pageAtOffset,
+  readPdfScrollOffset,
   readingBand,
   READING_BAND_TOP_FRACTION,
+  resolveInitialScrollTop,
   shouldSuspendFollow,
+  writePdfScrollOffset,
   type PageGeometry,
   type PdfViewMode,
 } from "@/lib/pdf-view";
@@ -761,6 +764,10 @@ export interface PdfViewerProps {
   withAuth: boolean;
   /** Target page: the spoken page while following, the reader's page while browsing. */
   pageNumber: number;
+  /** Intended page on first open (resume target, or 1 for a fresh upload). */
+  initialPage?: number;
+  /** False until resume hydration settles; gates initial scroll + scroll-spy. */
+  initialReady?: boolean;
   /** Layout mode (persisted per document by the reader). */
   viewMode: PdfViewMode;
   /** Document id — page wrappers are keyed `${documentId}-${pageNumber}`. */
@@ -791,6 +798,8 @@ export function PdfViewer({
   url,
   withAuth,
   pageNumber,
+  initialPage,
+  initialReady = true,
   viewMode,
   documentId,
   activeSentence,
@@ -815,12 +824,38 @@ export function PdfViewer({
   const trackRef = useRef<HTMLDivElement | null>(null);
   const lastProgrammaticAtRef = useRef<number | null>(null);
   const visiblePageRef = useRef(pageNumber);
+  const docKey = `${documentId}\u0000${url}`;
+  /** Document for which first positioning has completed (blocks stale targets). */
+  const initialSettledDocRef = useRef<string | null>(null);
+  /** Last persisted scroll offset, to avoid redundant storage writes. */
+  const lastSavedOffsetRef = useRef<{
+    documentId: string;
+    page: number;
+    top: number;
+  } | null>(null);
+  /** Doc key whose fetch/reset effect has started; blocks stale geometry. */
+  const sourceDocKeyRef = useRef<string | null>(null);
 
   const [source, setSource] = useState<ArrayBuffer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [documentProxy, setDocumentProxy] = useState<PdfDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
+  /**
+   * Which document + layout mode has completed its programmatic initial
+   * positioning. Scroll-spy and auto-follow stay dormant until this matches,
+   * so a fresh mount can never report or persist a phantom page.
+   */
+  const [positioned, setPositioned] = useState<{
+    docKey: string;
+    mode: PdfViewMode;
+  } | null>(null);
+  const verticalPositioned =
+    positioned?.docKey === docKey && positioned.mode === "vertical";
+  const swipePositioned =
+    positioned?.docKey === docKey && positioned.mode === "swipe";
+  const singlePositioned =
+    positioned?.docKey === docKey && positioned.mode === "single";
   const [box, setBox] = useState<{ width: number; height: number }>({
     width: DEFAULT_WIDTH,
     height: 640,
@@ -861,13 +896,27 @@ export function PdfViewer({
   // ---- Source fetch ---------------------------------------------------------
   useEffect(() => {
     let cancelled = false;
+    sourceDocKeyRef.current = docKey;
     setSource(null);
     setLoading(true);
     setError(null);
+    setDocumentProxy(null);
+    setNumPages(0);
     setPageSizes(null);
     setSingleSize(null);
     setVerticalWindow(null);
     setSwipeWindow(null);
+    setPositioned(null);
+    initialSettledDocRef.current = null;
+    lastSavedOffsetRef.current = null;
+    lastProgrammaticAtRef.current = null;
+    visiblePageRef.current = 1;
+    if (scrollRef.current) {
+      scrollRef.current.scrollTop = 0;
+    }
+    if (trackRef.current) {
+      trackRef.current.scrollLeft = 0;
+    }
 
     const options: RequestInit = withAuth
       ? { headers: getRequestHeaders(), cache: "no-store" }
@@ -907,7 +956,7 @@ export function PdfViewer({
     return () => {
       cancelled = true;
     };
-  }, [url, withAuth]);
+  }, [url, withAuth, documentId, docKey]);
 
   // ---- Shell measurement -----------------------------------------------------
   useEffect(() => {
@@ -1040,6 +1089,105 @@ export function PdfViewer({
     return { widths, offsets };
   }, [viewMode, pageSizes, box.width, box.height]);
 
+  // ---- Initial positioning per document / layout mode -------------------------
+  // Runs once geometry exists and resume hydration has settled. For a fresh
+  // document this lands on page 1 with scrollTop = 0; for a resumed document it
+  // restores the exact saved offset (or the target page's top edge). While this
+  // is pending both scroll-spy and auto-follow stay completely dormant.
+  useEffect(() => {
+    if (viewMode !== "vertical" || !initialReady || !verticalGeometry) return;
+    if (sourceDocKeyRef.current !== docKey) return;
+    if (verticalPositioned) return;
+    const container = scrollRef.current;
+    if (!container) return;
+    const firstForDocument = initialSettledDocRef.current !== docKey;
+    const targetPage = firstForDocument
+      ? (initialPage ?? pageNumber)
+      : pageNumber;
+    const saved = firstForDocument
+      ? readPdfScrollOffset(documentId)
+      : null;
+    const top = resolveInitialScrollTop(verticalGeometry, targetPage, saved);
+    markProgrammatic();
+    container.scrollTop = top;
+    const range = computeWindowRange(
+      top,
+      container.clientHeight,
+      verticalGeometry,
+      PAGE_BUFFER,
+    );
+    if (range) setVerticalWindow(range);
+    const clamped = Math.min(
+      Math.max(Math.trunc(targetPage) || 1, 1),
+      verticalGeometry.length,
+    );
+    visiblePageRef.current = clamped;
+    initialSettledDocRef.current = docKey;
+    setPositioned({ docKey, mode: "vertical" });
+  }, [
+    viewMode,
+    initialReady,
+    verticalGeometry,
+    verticalPositioned,
+    docKey,
+    documentId,
+    initialPage,
+    pageNumber,
+    markProgrammatic,
+  ]);
+
+  useEffect(() => {
+    if (viewMode !== "swipe" || !initialReady || !swipeLayout) return;
+    if (sourceDocKeyRef.current !== docKey) return;
+    if (swipePositioned) return;
+    const track = trackRef.current;
+    if (!track) return;
+    const firstForDocument = initialSettledDocRef.current !== docKey;
+    const targetPage = firstForDocument
+      ? (initialPage ?? pageNumber)
+      : pageNumber;
+    const index = Math.min(
+      Math.max(Math.trunc(targetPage) || 1, 1) - 1,
+      swipeLayout.offsets.length - 1,
+    );
+    const left = swipeLayout.offsets[index] ?? 0;
+    markProgrammatic();
+    track.scrollLeft = left;
+    visiblePageRef.current = index + 1;
+    initialSettledDocRef.current = docKey;
+    setPositioned({ docKey, mode: "swipe" });
+  }, [
+    viewMode,
+    initialReady,
+    swipeLayout,
+    swipePositioned,
+    docKey,
+    initialPage,
+    pageNumber,
+    markProgrammatic,
+  ]);
+
+  useEffect(() => {
+    if (viewMode !== "single" || !initialReady) return;
+    if (sourceDocKeyRef.current !== docKey) return;
+    if (singlePositioned) return;
+    if (initialSettledDocRef.current !== docKey) {
+      visiblePageRef.current = Math.max(
+        Math.trunc(initialPage ?? pageNumber) || 1,
+        1,
+      );
+      initialSettledDocRef.current = docKey;
+    }
+    setPositioned({ docKey, mode: "single" });
+  }, [
+    viewMode,
+    initialReady,
+    singlePositioned,
+    docKey,
+    initialPage,
+    pageNumber,
+  ]);
+
   // ---- Visible-page reporting (scroll-spy) ------------------------------------
   const reportVisiblePage = useCallback(
     (page: number | null) => {
@@ -1053,7 +1201,7 @@ export function PdfViewer({
 
   // ---- Vertical mode: scroll-spy + mount window -------------------------------
   useEffect(() => {
-    if (viewMode !== "vertical") return;
+    if (viewMode !== "vertical" || !verticalPositioned) return;
     const container = scrollRef.current;
     if (!container || !verticalGeometry) return;
     let frame = 0;
@@ -1075,7 +1223,27 @@ export function PdfViewer({
       const probe =
         container.scrollTop +
         container.clientHeight * (READING_BAND_TOP_FRACTION + 0.15);
-      reportVisiblePage(pageAtOffset(geometry, probe));
+      const visible = pageAtOffset(geometry, probe);
+      if (visible !== null) {
+        const last = lastSavedOffsetRef.current;
+        if (
+          !last ||
+          last.documentId !== documentId ||
+          last.page !== visible ||
+          Math.abs(last.top - container.scrollTop) > 2
+        ) {
+          lastSavedOffsetRef.current = {
+            documentId,
+            page: visible,
+            top: container.scrollTop,
+          };
+          writePdfScrollOffset(documentId, {
+            page: visible,
+            top: container.scrollTop,
+          });
+        }
+      }
+      reportVisiblePage(visible);
     };
     const onScroll = () => {
       if (frame) return;
@@ -1087,7 +1255,13 @@ export function PdfViewer({
       if (frame) window.cancelAnimationFrame(frame);
       container.removeEventListener("scroll", onScroll);
     };
-  }, [viewMode, verticalGeometry, reportVisiblePage]);
+  }, [
+    viewMode,
+    verticalGeometry,
+    verticalPositioned,
+    reportVisiblePage,
+    documentId,
+  ]);
 
   const isSpokenAreaVisible = useCallback(
     (container: HTMLDivElement) => {
@@ -1121,7 +1295,7 @@ export function PdfViewer({
 
   // ---- Vertical mode: gesture suspension (deliberate scrolls only) -----------
   useEffect(() => {
-    if (viewMode !== "vertical" || !autoScroll) return;
+    if (viewMode !== "vertical" || !verticalPositioned || !autoScroll) return;
     const container = scrollRef.current;
     if (!container) return;
     let timer = 0;
@@ -1161,11 +1335,17 @@ export function PdfViewer({
       container.removeEventListener("touchmove", handleTouchMove);
       container.removeEventListener("pointerdown", handlePointerDown, true);
     };
-  }, [viewMode, autoScroll, isSpokenAreaVisible, onSuspensionChange]);
+  }, [
+    viewMode,
+    verticalPositioned,
+    autoScroll,
+    isSpokenAreaVisible,
+    onSuspensionChange,
+  ]);
 
   // ---- Vertical mode: auto-follow (page jump + minimal micro-scroll) ----------
   useEffect(() => {
-    if (viewMode !== "vertical" || !autoScroll || !verticalGeometry) return;
+    if (viewMode !== "vertical" || !verticalPositioned || !autoScroll || !verticalGeometry) return;
     const container = scrollRef.current;
     if (!container) return;
     let cancelled = false;
@@ -1243,6 +1423,7 @@ export function PdfViewer({
     };
   }, [
     viewMode,
+    verticalPositioned,
     autoScroll,
     pageNumber,
     activeSentence,
@@ -1253,7 +1434,7 @@ export function PdfViewer({
 
   // ---- Swipe mode: scroll-spy + suspension -------------------------------------
   useEffect(() => {
-    if (viewMode !== "swipe") return;
+    if (viewMode !== "swipe" || !swipePositioned) return;
     const track = trackRef.current;
     if (!track || !swipeLayout) return;
     const { offsets, widths } = swipeLayout;
@@ -1312,11 +1493,19 @@ export function PdfViewer({
       if (frame) window.cancelAnimationFrame(frame);
       track.removeEventListener("scroll", onScroll);
     };
-  }, [viewMode, swipeLayout, autoScroll, pageNumber, reportVisiblePage, onSuspensionChange]);
+  }, [
+    viewMode,
+    swipePositioned,
+    swipeLayout,
+    autoScroll,
+    pageNumber,
+    reportVisiblePage,
+    onSuspensionChange,
+  ]);
 
   // ---- Swipe mode: follow the spoken page --------------------------------------
   useEffect(() => {
-    if (viewMode !== "swipe" || !autoScroll || !swipeLayout) return;
+    if (viewMode !== "swipe" || !swipePositioned || !autoScroll || !swipeLayout) return;
     const track = trackRef.current;
     if (!track) return;
     const index = Math.min(
@@ -1329,7 +1518,14 @@ export function PdfViewer({
       markProgrammatic();
       track.scrollTo({ left: targetLeft, behavior: "smooth" });
     }
-  }, [viewMode, autoScroll, pageNumber, swipeLayout, markProgrammatic]);
+  }, [
+    viewMode,
+    swipePositioned,
+    autoScroll,
+    pageNumber,
+    swipeLayout,
+    markProgrammatic,
+  ]);
 
   // ---- Navigation (Single Page + Swipe edge buttons / arrow keys) --------------
   const navigateToPage = useCallback(
@@ -1386,7 +1582,7 @@ export function PdfViewer({
     return () => window.cancelAnimationFrame(frame);
   }, [searchTerm, pageNumber, viewMode]);
 
-  if (error) {
+  if (error && viewMode !== "vertical") {
     return (
       <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
         {error}
@@ -1504,21 +1700,29 @@ export function PdfViewer({
       <div
         ref={rootRef}
         data-pdf-theme={dataPdfTheme}
-        className="relative h-full w-full"
+        className="relative flex h-full min-h-0 w-full flex-col"
       >
-        {loading || !source ? (
-          renderLoading("Loading PDF…")
-        ) : (
-          <Document
-            file={file}
-            onLoadSuccess={handleDocLoad}
-            onLoadError={() => setError("Could not render this PDF.")}
-            loading={null}
-          >
-            <div
-              ref={scrollRef}
-              className="reader-pdf-scroll h-full w-full overflow-y-auto overflow-x-hidden overscroll-contain px-2 pt-2"
-              style={{ WebkitOverflowScrolling: "touch" }}
+        {/* The scroll surface is mounted immediately — even while the PDF
+            downloads or dimensions are being measured — so touch/wheel
+            scrolling works from the very first frame with no mode toggle. */}
+        <div
+          ref={scrollRef}
+          data-reader-pdf-scroll="vertical"
+          className="reader-pdf-scroll min-h-0 h-full w-full flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-2 pt-2"
+          style={{ WebkitOverflowScrolling: "touch" }}
+        >
+          {error ? (
+            <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
+              {error}
+            </div>
+          ) : loading || !source ? (
+            renderLoading("Loading PDF…")
+          ) : (
+            <Document
+              file={file}
+              onLoadSuccess={handleDocLoad}
+              onLoadError={() => setError("Could not render this PDF.")}
+              loading={null}
             >
               {verticalGeometry ? (
                 <div
@@ -1571,9 +1775,9 @@ export function PdfViewer({
               ) : (
                 renderLoading("Preparing continuous view…")
               )}
-            </div>
-          </Document>
-        )}
+            </Document>
+          )}
+        </div>
       </div>
     );
   }

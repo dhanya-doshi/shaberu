@@ -62,6 +62,122 @@ export function writePdfViewMode(documentId: string, mode: PdfViewMode): void {
 }
 
 // ---------------------------------------------------------------------------
+// Per-document scroll offset persistence
+// ---------------------------------------------------------------------------
+//
+// Scroll offsets are keyed strictly by the document's unique id so opening a
+// freshly uploaded PDF can never inherit the scroll position of a previously
+// viewed book (the old shared container could leave the reader on page 70).
+
+export const PDF_SCROLL_KEY_PREFIX = "shaberu.pdf-scroll.";
+
+export interface PdfScrollOffset {
+  page: number;
+  top: number;
+}
+
+export interface PdfScrollStorage {
+  getItem(key: string): string | null;
+  setItem(key: string, value: string): void;
+  removeItem?(key: string): void;
+}
+
+function pdfBrowserStorage(): PdfScrollStorage | null {
+  if (typeof window === "undefined") return null;
+  try {
+    return window.localStorage;
+  } catch {
+    return null;
+  }
+}
+
+export function pdfScrollStorageKey(documentId: string): string {
+  return `${PDF_SCROLL_KEY_PREFIX}${String(documentId ?? "").trim()}`;
+}
+
+export function readPdfScrollOffset(
+  documentId: string,
+  storage: PdfScrollStorage | null = pdfBrowserStorage(),
+): PdfScrollOffset | null {
+  try {
+    const raw = storage?.getItem(pdfScrollStorageKey(documentId)) ?? null;
+    if (!raw) return null;
+    const row = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!row || typeof row !== "object") return null;
+    const page = Number(row.page);
+    const top = Number(row.top);
+    if (!Number.isFinite(page) || !Number.isFinite(top)) return null;
+    return {
+      page: Math.max(Math.trunc(page), 1),
+      top: Math.max(top, 0),
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function writePdfScrollOffset(
+  documentId: string,
+  offset: PdfScrollOffset,
+  storage: PdfScrollStorage | null = pdfBrowserStorage(),
+): PdfScrollOffset {
+  const next: PdfScrollOffset = {
+    page: Math.max(Math.trunc(offset.page) || 1, 1),
+    top: Math.max(Number(offset.top) || 0, 0),
+  };
+  try {
+    storage?.setItem(pdfScrollStorageKey(documentId), JSON.stringify(next));
+  } catch {
+    // Best-effort caching; never break the reader on quota errors.
+  }
+  return next;
+}
+
+export function clearPdfScrollOffset(
+  documentId: string,
+  storage: PdfScrollStorage | null = pdfBrowserStorage(),
+): void {
+  try {
+    storage?.removeItem?.(pdfScrollStorageKey(documentId));
+  } catch {
+    // Ignore storage failures.
+  }
+}
+
+/**
+ * Exact scrollTop for the first layout pass of a document. Page 1 (a fresh
+ * upload, or a document with no saved offset) always starts at the very top;
+ * a resumed page restores its saved offset when it still falls inside that
+ * page's measured band, falling back to the page's top edge.
+ */
+export function resolveInitialScrollTop(
+  geometry: PageGeometry[],
+  targetPage: number,
+  saved: PdfScrollOffset | null,
+): number {
+  if (!Array.isArray(geometry) || geometry.length === 0) return 0;
+  const index = Math.min(
+    Math.max(Math.trunc(Number(targetPage) || 1) - 1, 0),
+    geometry.length - 1,
+  );
+  const page = geometry[index];
+  const pageTop = Math.max(Number(page?.top) || 0, 0);
+  const pageHeight = Math.max(Number(page?.height) || 0, 0);
+  if (
+    saved &&
+    saved.page === index + 1 &&
+    Number.isFinite(saved.top) &&
+    saved.top >= 0 &&
+    (pageHeight <= 0 ||
+      (saved.top >= pageTop && saved.top <= pageTop + pageHeight))
+  ) {
+    return saved.top;
+  }
+  if (index === 0) return 0;
+  return pageTop;
+}
+
+// ---------------------------------------------------------------------------
 // Reading band + minimal micro-scroll (Vertical Scroll mode)
 // ---------------------------------------------------------------------------
 
