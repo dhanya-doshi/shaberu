@@ -26,6 +26,7 @@ import {
 } from "@/components/icons";
 import { usePlayback } from "@/components/playback-provider";
 import { ReaderMoreDrawer } from "@/components/reader-more-drawer";
+import { ReaderMoreSheet } from "@/components/mobile-more-sheet";
 import {
   SelectionToolbar,
   type PendingSelection,
@@ -1250,6 +1251,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const [resumeReady, setResumeReady] = useState(false);
   const [title, setTitle] = useState(book.title);
   const [moreOpen, setMoreOpen] = useState(false);
+  // Batch 14: the 80dvh/20dvh blurred-top More sheet (<640px) that carries
+  // every control the decluttered mobile header/dock shifted off-screen.
+  const [mobileMoreOpen, setMobileMoreOpen] = useState(false);
+  const openMore = useCallback(() => {
+    if (typeof window !== "undefined" && window.innerWidth < 640) {
+      setMobileMoreOpen(true);
+    } else {
+      setMoreOpen(true);
+    }
+  }, []);
   const [highlights, setHighlights] = useState<Highlight[]>([]);
   const [bookmarks, setBookmarks] = useState<Bookmark[]>([]);
   const [annotationsLoading, setAnnotationsLoading] = useState(true);
@@ -3002,18 +3013,22 @@ export function Reader({ book }: { book: DocumentDetail }) {
   return (
     <div
       className={`reader bg-black ${
-        pdfDocumentView ? "" : "min-h-screen pb-28 sm:pb-24"
+        pdfDocumentView ? "" : "min-h-[100dvh] pb-28 sm:pb-24"
       } ${timelineOpen ? "lg:pl-[300px]" : ""} ${
         studyOpen ? "lg:pr-[340px]" : ""
       } ${focusMode ? "reader-focus" : ""} ${
         chromeHidden ? "reader-chrome-hidden" : ""
       }`}
     >
-      {/* ONE slim sticky header (h-11 / ~44px): filename + icons + view-mode
-          segment + auto-scroll + view settings + focus, merged from the old
-          two stacked bars so the PDF fills almost the whole screen. */}
+      {/* ONE slim sticky header. Batch 14 (<640px): an ultra-slim ~42px bar
+          (respecting env(safe-area-inset-top)) with ONLY Back, the
+          single-line truncated title (+ tiny Page X/Y when space fits), and
+          the compact Focus icon — View Mode, Layout Mode, Auto-scroll,
+          Theme, Bookmarks, Highlights, Search, and Document actions all
+          moved into the More sheet. Desktop (sm:+) keeps the full h-11 bar
+          with every inline control. */}
       <header className="reader-header sticky top-0 z-30 border-b border-line bg-black/95">
-        <div className="mx-auto flex h-11 max-w-3xl items-center gap-0.5 px-2 sm:gap-1 sm:px-4">
+        <div className="mx-auto flex h-[42px] max-w-3xl items-center gap-0.5 px-2 pt-[env(safe-area-inset-top)] sm:h-11 sm:gap-1 sm:px-4 sm:pt-0">
           <Link
             href="/"
             className="icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8"
@@ -3022,10 +3037,16 @@ export function Reader({ book }: { book: DocumentDetail }) {
             <ChevronLeftIcon className="h-4 w-4" />
           </Link>
           <div className="min-w-0 flex-1 px-1">
-            <p className="truncate font-headline text-[12px] font-semibold sm:text-[13px]">
-              {title}
+            <p className="flex min-w-0 items-baseline gap-1.5 font-headline text-[12px] font-semibold sm:block sm:text-[13px]">
+              <span className="min-w-0 truncate">{title}</span>
+              {/* Tiny page position, only while it fits on the single line
+                  (hidden on very narrow screens and on sm:+, where the meta
+                  row carries the page context instead). */}
+              <span className="hidden min-[421px]:inline shrink-0 font-mono text-[9px] font-normal tabular-nums text-white/40 sm:hidden">
+                Page {displayPage}/{maxPage}
+              </span>
             </p>
-            <p className="truncate font-mono text-[9px] tabular-nums text-white/40 sm:text-[10px]">
+            <p className="hidden truncate font-mono text-[9px] tabular-nums text-white/40 sm:block sm:text-[10px]">
               {providerActive
                 ? `Timeline · ${formatReadingClock(elapsedSeconds)} / ${formatReadingClock(timelineTotalSeconds)}`
                 : `${maxPage} pages`}
@@ -3041,9 +3062,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
               Offline cached
             </span>
           )}
+          {/* Mobile (<640px): timeline + bookmark live in the More sheet. */}
           <button
             type="button"
-            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+            className={`icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8 ${
               timelineOpen ? "border-accent/60 text-accent" : ""
             }`}
             aria-label="Reading timeline"
@@ -3055,7 +3077,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <button
             type="button"
             data-tour="reader-bookmark"
-            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+            className={`icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8 ${
               currentBookmark ? "text-accent" : ""
             }`}
             aria-label={
@@ -3086,13 +3108,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
           >
             <NotesIcon className="h-4 w-4" />
           </button>
+          {/* Mobile (<640px): auto-scroll lives in the More sheet. */}
           <button
             type="button"
             onClick={toggleAutoScroll}
             aria-pressed={autoScroll}
             aria-label="Auto-scroll"
             title="Auto-scroll"
-            className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
+            className={`icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8 ${
               autoScroll ? "border-accent/60 text-accent" : "text-white/60"
             }`}
           >
@@ -3134,8 +3157,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
             </button>
           </div>
           {/* View settings: page layout modes (persisted per document) plus,
-              on mobile, the controls that are inline on desktop. */}
-          <div className="relative shrink-0" ref={viewSettingsRef}>
+              on mobile, the controls that are inline on desktop. Batch 14:
+              mobile reaches layout/view/bookmark/study/more through the
+              More sheet, so this popover is desktop-only now. */}
+          <div
+            className="hidden shrink-0 sm:relative"
+            ref={viewSettingsRef}
+          >
             <button
               type="button"
               className={`icon-button h-9 w-9 shrink-0 sm:h-8 sm:w-8 ${
@@ -3562,11 +3590,12 @@ export function Reader({ book }: { book: DocumentDetail }) {
           {/* Compact dock: ~52px single row on desktop, tight two-tier on
               mobile (focus mode collapses the mobile scrubber tier). */}
           <div className="flex flex-col gap-1 sm:h-[52px] sm:flex-row sm:flex-nowrap sm:items-center sm:gap-1.5">
-            {/* Timeline scrubber + page position: top tier on mobile, inline
-                flex-1 region on desktop (order-5, between transport and speed).
-                Pointer-captured drag + keyboard slider (Arrow/Home/End). */}
+            {/* Timeline scrubber + page position: edge-to-edge top tier on
+                mobile, inline flex-1 region on desktop (order-5, between
+                transport and speed). Pointer-captured drag + keyboard
+                slider (Arrow/Home/End). */}
             <div
-              className="reader-dock-scrubber order-1 flex min-w-0 items-center gap-1.5 pt-1 sm:order-5 sm:flex-1 sm:gap-2 sm:pt-0"
+              className="reader-dock-scrubber order-1 -mx-3 flex min-w-0 items-center gap-1.5 px-2 pt-1 sm:order-5 sm:mx-0 sm:flex-1 sm:gap-2 sm:px-0 sm:pt-0"
               data-scrubbing={isScrubbing ? "true" : undefined}
             >
               <DockClock
@@ -3644,7 +3673,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 seconds={Math.round(timelineTotalSeconds)}
                 className="shrink-0 text-[10px] text-white/45 sm:text-[11px]"
               />
-              <span className="shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-white/45 sm:text-[11px]">
+              {/* Page position lives in the mobile title bar + sheet pill. */}
+              <span className="hidden shrink-0 whitespace-nowrap font-mono text-[10px] tabular-nums text-white/45 sm:inline sm:text-[11px]">
                 Page <OdometerNumber value={displayPage} />/<OdometerNumber value={maxPage} />
               </span>
             </div>
@@ -3652,8 +3682,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
             {/* Batch 13: one-tap "Prepare this page" pre-renderer (KittenTTS
                 voices only) with inline done/total progress + Cancel, and the
                 neural-only buffering indicator ("Buffering neural audio…"). */}
+            {/* Mobile (<640px): page preparation + neural buffering live in
+                the More sheet (Book & Study section). */}
             {kittenVoiceSelected && (
-              <div className="flex items-center justify-center gap-2 pb-1">
+              <div className="hidden items-center justify-center gap-2 pb-1 sm:flex">
                 {pagePrep ? (
                   <>
                     <span
@@ -3689,18 +3721,18 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 role="status"
                 aria-live="polite"
                 data-neural-buffering
-                className="pb-1 text-center font-mono text-[10px] text-accent motion-safe:animate-pulse"
+                className="hidden pb-1 text-center font-mono text-[10px] text-accent motion-safe:animate-pulse sm:block"
               >
                 Buffering neural audio…
               </p>
             )}
 
-            {/* Controls: evenly spaced primary row on mobile (avatar ·
-                prev/play/next · TOC · speed) with 44px touch targets; on
-                desktop the wrapper dissolves into the single row
-                (sm:contents) so avatar, TOC, transport, scrubber, speed and
-                More interleave by order. More stays accessible on mobile via
-                View settings → More tools. */}
+            {/* Controls. Batch 14 mobile (<640px): exactly five spacious
+                44px controls — [Voice Avatar] [Prev] [Play/Pause] [Next]
+                [More ⋯] (tiny speed badge on More). TOC / Pages, Speed, and
+                Sleep Timer moved into the More sheet. Desktop (sm:+) keeps
+                the full single row via sm:contents: avatar · TOC · transport
+                · scrubber · speed · More. */}
             <div className="order-2 flex items-center justify-between gap-1 pb-0.5 sm:contents">
               <VoicePicker
                 selectedId={player.voiceId}
@@ -3712,7 +3744,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 <button
                   type="button"
                   data-tour="reader-toc"
-                  className={`reader-dock-toc icon-button order-3 h-11 w-11 shrink-0 sm:order-2 sm:h-9 sm:w-9 ${
+                  className={`reader-dock-toc icon-button order-3 hidden h-11 w-11 shrink-0 sm:order-2 sm:inline-flex sm:h-9 sm:w-9 ${
                     tocOpen ? "border-accent/60 text-accent" : ""
                   }`}
                   aria-label="Table of contents"
@@ -3749,7 +3781,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                         ? "Pause"
                         : "Play"
                   }
-                  className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50 sm:h-10 sm:w-10 ${
+                  className={`flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50 sm:h-10 sm:w-10 ${
                     player.neuralBuffering
                       ? "motion-safe:animate-pulse ring-2 ring-accent/50"
                       : ""
@@ -3781,7 +3813,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 </button>
               </div>
 
-              <div ref={dockSpeedRef} className="order-4 relative shrink-0 sm:order-6">
+              {/* Speed pill: desktop-only on the dock; mobile reaches it in
+                  the More sheet's Quick Strip (the More badge shows the
+                  current speed at all times). */}
+              <div
+                ref={dockSpeedRef}
+                className="order-4 relative hidden shrink-0 sm:order-6 sm:block"
+              >
                 <button
                   type="button"
                   className="inline-flex h-11 items-center rounded-full border border-line bg-surface-low px-3 font-mono text-[11px] tabular-nums text-white/85 transition hover:border-accent/60 hover:text-accent sm:h-9 sm:px-2.5"
@@ -3802,12 +3840,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
 
               <button
                 type="button"
-                className="icon-button order-5 hidden h-11 w-11 shrink-0 sm:order-7 sm:inline-flex sm:h-9 sm:w-9"
-                aria-label="More"
+                className="icon-button relative order-5 h-11 w-11 shrink-0 sm:order-7 sm:h-9 sm:w-9"
+                aria-label={`More — speed ${player.rate.toFixed(2)} times`}
                 aria-haspopup="dialog"
-                onClick={() => setMoreOpen(true)}
+                onClick={openMore}
               >
                 <MoreIcon className="h-4 w-4" />
+                {/* Subtle tiny speed label: the current rate is always
+                    visible even though the pill moved into the sheet. */}
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute -right-1.5 -top-1 rounded-full border border-line bg-black px-1 font-mono text-[8px] leading-3 tabular-nums text-accent"
+                >
+                  {player.rate.toFixed(2)}x
+                </span>
               </button>
             </div>
           </div>
@@ -3899,6 +3945,61 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onOpenRecap={() => openStudy("recap")}
         onOpenVoice={() => setVoiceOpen(true)}
         onOpenCompanion={() => openStudy("companion")}
+        offline={offline}
+        downloading={downloading}
+        onDownloadChapter={() => void downloadChapter()}
+      />
+
+      {/* Batch 14: the 80dvh/20dvh blurred-top More sheet (<640px) carrying
+          Quick Strip, Reading & Layout, Book & Study, Appearance, and Audio
+          & Storage — everything the decluttered mobile chrome moved. */}
+      <ReaderMoreSheet
+        open={mobileMoreOpen}
+        onClose={() => setMobileMoreOpen(false)}
+        title={title}
+        page={displayPage}
+        pageCount={maxPage}
+        onOpenToc={() => {
+          setMobileMoreOpen(false);
+          setTocOpen(true);
+        }}
+        onOpenTimeline={() => {
+          setMobileMoreOpen(false);
+          openTimeline();
+        }}
+        autoScroll={autoScroll}
+        onToggleAutoScroll={toggleAutoScroll}
+        focusMode={focusMode}
+        onToggleFocus={() => setFocusMode((on) => !on)}
+        mode={mode}
+        onModeChange={setMode}
+        hasPdf={Boolean(pdfSource)}
+        pdfViewMode={pdfViewMode}
+        onPdfViewModeChange={changePdfViewMode}
+        searchQuery={searchQuery}
+        onSearchQueryChange={changeSearchQuery}
+        searchMatches={searchMatches}
+        onSelectMatch={selectSearchMatch}
+        bookmarks={bookmarks}
+        currentBookmarkPage={currentBookmark?.page_number ?? null}
+        onToggleBookmark={() => void toggleBookmark()}
+        onJumpToBookmark={jumpToBookmark}
+        onRemoveBookmark={(bookmark) => void removeBookmark(bookmark.id)}
+        highlights={highlights}
+        onJumpToHighlight={jumpToHighlight}
+        onRemoveHighlight={removeHighlight}
+        kittenVoiceSelected={kittenVoiceSelected}
+        pagePrep={pagePrep}
+        onPreparePage={() => void prepareCurrentPage()}
+        onCancelPagePrep={cancelPagePreparation}
+        onOpenVoiceStudio={() => {
+          setMobileMoreOpen(false);
+          setVoiceOpen(true);
+        }}
+        onOpenDocumentTools={() => {
+          setMobileMoreOpen(false);
+          setMoreOpen(true);
+        }}
         offline={offline}
         downloading={downloading}
         onDownloadChapter={() => void downloadChapter()}
