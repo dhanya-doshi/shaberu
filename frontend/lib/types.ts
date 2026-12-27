@@ -56,11 +56,23 @@ export interface DocumentSummary {
   last_opened_at?: string | null;
   /** Rendered page-1 WebP cover when the server has one stored. */
   cover_url?: string | null;
+  /** Object path of the original PDF inside the private Storage bucket. */
+  storage_path?: string | null;
+  /** Whether the original PDF bytes are expected in persistent Storage. */
+  file_available?: boolean;
   /**
    * First heading of a .docx/.md upload (Heading 1 / `#`), captured at import
    * time for the compact library tile. Falls back to the title when absent.
    */
   first_heading?: string | null;
+}
+
+/** Result of re-attaching a replacement PDF to an existing document id. */
+export interface RestorePdfResponse {
+  document_id: string;
+  storage_path: string | null;
+  file_available: boolean;
+  pdf_url: string | null;
 }
 
 export interface Progress {

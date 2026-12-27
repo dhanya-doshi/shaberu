@@ -21,6 +21,7 @@ from app.services.memory import (
     DocumentNotFoundError,
     MemoryError,
     MemoryService,
+    StorageUnavailableError,
     chunk_text,
 )
 from app.services.parser import Page, ParsedDocument
@@ -212,13 +213,18 @@ class FakeRpcQuery:
 class FakeBucket:
     """Minimal Supabase Storage bucket used by PDF upload/sign/download tests."""
 
-    def __init__(self, objects: dict[str, bytes], bucket: str) -> None:
+    def __init__(
+        self, objects: dict[str, bytes], bucket: str, storage: FakeStorage | None = None
+    ) -> None:
         self.objects = objects
         self.bucket = bucket
+        self.storage = storage
 
     def upload(
         self, path: str, data: bytes, options: dict[str, Any] | None = None
     ) -> dict[str, Any]:
+        if self.storage is not None and self.storage.fail_upload:
+            raise RuntimeError("storage upload failed")
         self.objects[path] = bytes(data)
         return {"path": path}
 
@@ -231,6 +237,8 @@ class FakeBucket:
         }
 
     def download(self, path: str) -> bytes:
+        if self.storage is not None and self.storage.fail_download:
+            raise RuntimeError("storage download failed")
         if path not in self.objects:
             raise RuntimeError(f"object {path} does not exist")
         return self.objects[path]
@@ -244,9 +252,11 @@ class FakeBucket:
 class FakeStorage:
     def __init__(self) -> None:
         self.objects: dict[str, bytes] = {}
+        self.fail_upload = False
+        self.fail_download = False
 
     def from_(self, bucket: str) -> FakeBucket:
-        return FakeBucket(self.objects, bucket)
+        return FakeBucket(self.objects, bucket, self)
 
 
 class FakeSupabase:
@@ -439,6 +449,7 @@ class TestIngestDocument:
         document_id = service.ingest_document(
             make_document("Chapter body."),
             title="With outline",
+            identity=Identity(guest_id=GUEST_A),
             toc=[
                 {"title": "Chapter One", "page": 1, "level": 1},
                 {"title": "Section", "page": 1, "level": 2},
@@ -451,8 +462,11 @@ class TestIngestDocument:
             {"title": "Chapter One", "page": 1, "level": 1},
             {"title": "Section", "page": 1, "level": 2},
         ]
-        assert row["pdf_path"] == f"{document_id}/original.pdf"
-        assert db.storage.objects[row["pdf_path"]] == b"%PDF-1.7 original"
+        expected_path = f"{GUEST_A}/{document_id}.pdf"
+        assert row["storage_path"] == expected_path
+        assert row["pdf_path"] == expected_path
+        assert row["file_available"] is True
+        assert db.storage.objects[row["storage_path"]] == b"%PDF-1.7 original"
 
         assert service.get_pdf(document_id) == b"%PDF-1.7 original"
         assert str(service.pdf_url(document_id, row)).startswith("https://storage.test/")
@@ -462,10 +476,10 @@ class TestIngestDocument:
         assert result["document"]["toc"][0]["title"] == "Chapter One"
 
         service.delete_document(document_id)
-        assert row["pdf_path"] not in db.storage.objects
+        assert expected_path not in db.storage.objects
         assert service.get_pdf(document_id) is None
 
-    def test_pdf_proxy_url_when_storage_is_not_configured(
+    def test_pdf_upload_raises_when_storage_is_not_configured(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr(
@@ -475,14 +489,13 @@ class TestIngestDocument:
         )
         service = MemoryService()
 
-        document_id = service.ingest_document(
-            make_document("Offline body."),
-            title="Offline PDF",
-            pdf_bytes=b"%PDF-1.7 offline",
-        )
-
-        assert service.pdf_url(document_id) == f"/api/documents/{document_id}/pdf"
-        assert service.get_pdf(document_id) == b"%PDF-1.7 offline"
+        with pytest.raises(StorageUnavailableError, match="SUPABASE_URL"):
+            service.ingest_document(
+                make_document("Offline body."),
+                title="Offline PDF",
+                pdf_bytes=b"%PDF-1.7 offline",
+            )
+        assert service.list_documents() == []
 
 
     def test_pdf_cover_is_generated_stored_listed_and_streamed(
@@ -2285,10 +2298,10 @@ class TestDocumentEndpoints:
         assert streamed.status_code == 200
         assert streamed.content == pdf
 
-    def test_pdf_stream_falls_back_to_in_memory_copy(
+    def test_pdf_upload_fails_loudly_without_storage(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        """Without Supabase Storage the API still streams the uploaded PDF."""
+        """Without Supabase Storage the API refuses the PDF instead of faking 201."""
         monkeypatch.setattr(
             memory,
             "get_settings",
@@ -2306,18 +2319,161 @@ class TestDocumentEndpoints:
                 files={"file": ("offline.pdf", pdf, "application/pdf")},
                 headers=headers,
             )
-            assert created.status_code == 201
-            document_id = created.json()["document_id"]
+            assert created.status_code == 503
+            detail = created.json()["detail"]
+            assert "SUPABASE_URL" in detail
+            assert "SUPABASE_SERVICE_ROLE_KEY" in detail
 
-            detail = client.get(f"/api/documents/{document_id}", headers=headers)
-            assert detail.json()["pdf_url"] == f"/api/documents/{document_id}/pdf"
-            assert detail.json()["toc"][0]["title"] == "Chapter One"
-
-            streamed = client.get(f"/api/documents/{document_id}/pdf", headers=headers)
-            assert streamed.status_code == 200
-            assert streamed.content == pdf
+            listed = client.get("/api/documents", headers=headers)
+            assert listed.status_code == 200
+            assert listed.json() == []
         finally:
             app.dependency_overrides.pop(memory.get_memory_service, None)
+
+    def test_pdf_upload_returns_503_when_storage_upload_fails(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        db.storage.fail_upload = True
+        pdf = build_pdf_with_outline()
+
+        created = client.post(
+            "/api/documents/upload",
+            files={"file": ("book.pdf", pdf, "application/pdf")},
+            headers={"X-Guest-Id": GUEST_A},
+        )
+
+        assert created.status_code == 503
+        assert "Supabase Storage" in created.json()["detail"]
+        assert db.tables.get("documents", []) == []
+        assert db.storage.objects == {}
+
+    def test_pdf_file_serves_ranges_and_reports_missing_legacy_file(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        headers = {"X-Guest-Id": GUEST_A}
+        pdf = build_pdf_with_outline()
+        created = client.post(
+            "/api/documents/upload",
+            files={"file": ("ranges.pdf", pdf, "application/pdf")},
+            headers=headers,
+        )
+        assert created.status_code == 201
+        document_id = created.json()["document_id"]
+        row = db.tables["documents"][0]
+        assert row["storage_path"] == f"{GUEST_A}/{document_id}.pdf"
+        assert row["file_available"] is True
+
+        full = client.get(f"/api/documents/{document_id}/file", headers=headers)
+        assert full.status_code == 200
+        assert full.headers["content-type"] == "application/pdf"
+        assert full.headers["accept-ranges"] == "bytes"
+        assert "inline" in full.headers["content-disposition"]
+        assert full.content == pdf
+
+        partial = client.get(
+            f"/api/documents/{document_id}/file",
+            headers={**headers, "Range": "bytes=0-99"},
+        )
+        assert partial.status_code == 206
+        assert partial.headers["content-range"] == f"bytes 0-99/{len(pdf)}"
+        assert partial.content == pdf[:100]
+
+        # Simulate a legacy document whose object vanished from Storage.
+        db.storage.objects.pop(row["storage_path"])
+        missing = client.get(f"/api/documents/{document_id}/file", headers=headers)
+        assert missing.status_code == 404
+        assert "missing from the server" in missing.json()["detail"]
+        detail = client.get(f"/api/documents/{document_id}", headers=headers)
+        assert detail.status_code == 200
+        assert detail.json()["file_available"] is False
+
+    def test_restore_pdf_keeps_pages_progress_highlights_and_bookmarks(
+        self,
+        client: TestClient,
+        service: MemoryService,
+        db: FakeSupabase,
+        monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        monkeypatch.setattr(documents_router, "get_memory_service", lambda: service)
+        headers = {"X-Guest-Id": GUEST_A}
+        pdf = build_pdf_with_outline()
+        created = client.post(
+            "/api/documents/upload",
+            files={"file": ("restore.pdf", pdf, "application/pdf")},
+            headers=headers,
+        )
+        assert created.status_code == 201
+        document_id = created.json()["document_id"]
+
+        assert client.put(
+            f"/api/documents/{document_id}/progress",
+            json={"current_page": 2, "current_paragraph": 0, "sentence_index": 1},
+            headers=headers,
+        ).status_code == 200
+        highlight = client.post(
+            f"/api/documents/{document_id}/highlights",
+            json={"page_number": 1, "text": "Chapter 1", "color": "yellow"},
+            headers=headers,
+        )
+        assert highlight.status_code == 201
+        bookmark = client.post(
+            f"/api/documents/{document_id}/bookmarks",
+            json={"page_number": 2, "label": "Second"},
+            headers=headers,
+        )
+        assert bookmark.status_code == 201
+        pages_before = client.get(
+            f"/api/documents/{document_id}", headers=headers
+        ).json()["pages"]
+
+        # Simulate the legacy case: file gone from Storage and flagged missing.
+        row = db.tables["documents"][0]
+        db.storage.objects.pop(row["storage_path"])
+        service._mark_file_unavailable(document_id)
+        missing_detail = client.get(
+            f"/api/documents/{document_id}", headers=headers
+        ).json()
+        assert missing_detail["file_available"] is False
+        assert client.get(
+            f"/api/documents/{document_id}/file", headers=headers
+        ).status_code == 404
+
+        replacement = build_pdf_with_outline()
+        restored = client.post(
+            f"/api/documents/{document_id}/file",
+            files={"file": ("restore.pdf", replacement, "application/pdf")},
+            headers=headers,
+        )
+        assert restored.status_code == 200
+        assert restored.json()["file_available"] is True
+        assert restored.json()["storage_path"] == f"{GUEST_A}/{document_id}.pdf"
+
+        detail = client.get(f"/api/documents/{document_id}", headers=headers)
+        assert detail.status_code == 200
+        body = detail.json()
+        assert body["file_available"] is True
+        assert body["pages"] == pages_before
+        assert body["progress"]["current_page"] == 2
+        assert body["progress"]["sentence_index"] == 1
+        assert len(client.get(
+            f"/api/documents/{document_id}/highlights", headers=headers
+        ).json()) == 1
+        assert len(client.get(
+            f"/api/documents/{document_id}/bookmarks", headers=headers
+        ).json()) == 1
+        streamed = client.get(f"/api/documents/{document_id}/file", headers=headers)
+        assert streamed.status_code == 200
+        assert streamed.content == replacement
 
 
 class UnorderedMemory:

@@ -31,6 +31,7 @@ import {
   listDocuments,
   renameDocument,
 } from "@/lib/api";
+import { deletePdfBlob } from "@/lib/pdf-blob-cache";
 import {
   aggregateUsageDashboard,
   formatUsageDuration,
@@ -92,6 +93,11 @@ export default function LibraryPage() {
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+  // True only while the library is waiting for Render's cold start to finish
+  // (transient network/502/503 retries). Cached cards stay visible meanwhile.
+  const [waking, setWaking] = useState(false);
+  // Empty state is shown ONLY after a real 200 response returned an empty array.
+  const [libraryConfirmedEmpty, setLibraryConfirmedEmpty] = useState(false);
   // Set when the backend reports it is running on ephemeral RAM (Supabase env
   // vars missing/unreachable) so the user knows documents won't survive a
   // container restart. Never faked: driven by GET /health storage_mode.
@@ -125,9 +131,18 @@ export default function LibraryPage() {
   }, []);
 
   const refresh = useCallback(async () => {
+    setError(null);
     try {
       // Re-attach upload-time first headings the list endpoint does not carry.
-      const data = mergeCachedFirstHeadings(await listDocuments());
+      // listDocuments retries transient cold-start failures (2/4/8/12s) while
+      // reporting waking status so cached cards stay visible instead of an
+      // empty library or "no documents" message.
+      const data = mergeCachedFirstHeadings(
+        await listDocuments({
+          onWakingChange: (value) => setWaking(value),
+        }),
+      );
+      setWaking(false);
       // A cold-starting free-tier container, a transient Supabase outage, or an
       // un-hydrated guest identity can all legitimately return `[]` while the
       // real library still exists. Never let an empty response wipe a populated
@@ -137,22 +152,26 @@ export default function LibraryPage() {
       // legitimately empty library still persists as empty.)
       const cached = readLibraryCache();
       if (shouldPreserveCachedLibrary(data, cached)) {
+        setLibraryConfirmedEmpty(false);
         setNotice(
-          "The server returned no documents just now (it may still be waking up). Showing this device's saved library — your books are safe and will sync automatically.",
+          "The server returned an empty library just now (it may still be waking up). Showing this device's saved library — your books are safe and will sync automatically.",
         );
         void refreshUsage(cached ?? []);
         return;
       }
       setDocuments(data);
       writeLibraryCache(data);
+      setLibraryConfirmedEmpty(data.length === 0);
       setError(null);
       void refreshUsage(data);
     } catch (cause) {
       // A failed/timeout refresh must never clear the cached library either;
       // the error banner surfaces the problem while the cache stays on screen.
+      setWaking(false);
       setError(errorMessage(cause));
       void refreshUsage();
     } finally {
+      setWaking(false);
       setLoading(false);
     }
   }, [refreshUsage]);
@@ -307,6 +326,7 @@ export default function LibraryPage() {
       }
 
       removeCachedDocument(documentId);
+      void deletePdfBlob(documentId);
       setDocuments((current) =>
         current.filter((document) => document.id !== documentId),
       );
@@ -386,6 +406,20 @@ export default function LibraryPage() {
           <p className="truncate font-headline text-base font-semibold tracking-tight">
             Shaberu
           </p>
+          {waking && (
+            <span
+              data-waking-badge=""
+              role="status"
+              aria-live="polite"
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface-low px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.14em] text-white/55"
+            >
+              <span
+                aria-hidden="true"
+                className="h-1.5 w-1.5 animate-pulse rounded-full bg-accent"
+              />
+              Waking server…
+            </span>
+          )}
         </div>
         <div className="flex items-center gap-2">
           <ReportIssueButton compact className="hidden sm:inline-flex" />
@@ -548,22 +582,45 @@ export default function LibraryPage() {
                 ))}
               </div>
             ) : documents.length === 0 ? (
-              <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">
-                <BookIcon className="h-7 w-7 text-white/25" />
-                <p className="mt-4 max-w-sm text-sm text-white/55">
-                  Your library is empty. Import a PDF, a TXT file, or any article
-                  URL to start a reading timeline.
-                </p>
-                <button
-                  type="button"
-                  data-tour="add-content"
-                  className="btn-primary mt-6 rounded-full"
-                  onClick={() => setAddOpen(true)}
-                >
-                  <PlusIcon className="h-4 w-4" />
-                  Import document
-                </button>
-              </div>
+              libraryConfirmedEmpty ? (
+                <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">
+                  <BookIcon className="h-7 w-7 text-white/25" />
+                  <p className="mt-4 max-w-sm text-sm text-white/55">
+                    Your library is empty. Import a PDF, a TXT file, or any article
+                    URL to start a reading timeline.
+                  </p>
+                  <button
+                    type="button"
+                    data-tour="add-content"
+                    className="btn-primary mt-6 rounded-full"
+                    onClick={() => setAddOpen(true)}
+                  >
+                    <PlusIcon className="h-4 w-4" />
+                    Import document
+                  </button>
+                </div>
+              ) : (
+                <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-16 text-center">
+                  <BookIcon className="h-7 w-7 text-white/25" />
+                  <p className="mt-4 max-w-sm text-sm text-white/55">
+                    {waking
+                      ? "Waking the server and loading your library…"
+                      : error
+                        ? "Your library could not be loaded just now. Check your connection and try again."
+                        : "Loading your library…"}
+                  </p>
+                  {(waking || error) && (
+                    <button
+                      type="button"
+                      className="btn-ghost mt-5 rounded-full"
+                      disabled={waking}
+                      onClick={() => void refresh()}
+                    >
+                      {waking ? "Waking server…" : "Retry"}
+                    </button>
+                  )}
+                </div>
+              )
             ) : visibleDocuments.length === 0 ? (
               <div className="mt-4 flex flex-col items-center justify-center rounded-2xl border border-dashed border-line px-6 py-14 text-center">
                 <BookIcon className="h-6 w-6 text-white/25" />

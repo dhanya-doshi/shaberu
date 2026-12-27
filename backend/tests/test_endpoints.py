@@ -101,10 +101,41 @@ def test_health_reports_memory_mode_and_exact_error() -> None:
     assert body["storage_error"] == "Supabase is offline"
 
 
+class PdfStorageStub:
+    """Minimal persistent memory stub for parser-focused upload tests."""
+
+    def __init__(self) -> None:
+        self.uploaded_pdf: bytes | None = None
+
+    def is_persistent(self) -> bool:
+        return True
+
+    def ingest_document_fast(
+        self,
+        document,
+        *,
+        title,
+        source_url=None,
+        identity=None,
+        toc=None,
+        pdf_bytes=None,
+        cover_bytes=None,
+    ) -> str:
+        self.uploaded_pdf = pdf_bytes
+        return "doc-pdf-1"
+
+    def finalize_document_ingest(self, document_id, **kwargs) -> None:
+        return None
+
+
 def test_upload_pdf_returns_pages() -> None:
     files = {"file": ("notes.pdf", build_pdf("Uploaded page content."), "application/pdf")}
-
-    response = client.post("/api/documents/upload", files=files)
+    stub = PdfStorageStub()
+    app.dependency_overrides[get_memory_service] = lambda: stub
+    try:
+        response = client.post("/api/documents/upload", files=files)
+    finally:
+        app.dependency_overrides.pop(get_memory_service, None)
 
     assert response.status_code == 201
     body = response.json()
@@ -112,6 +143,22 @@ def test_upload_pdf_returns_pages() -> None:
     assert body["page_count"] == 1
     assert body["pages"][0]["page"] == 1
     assert "Uploaded page content" in body["text"]
+    assert stub.uploaded_pdf is not None
+
+
+def test_upload_pdf_fails_loudly_when_supabase_storage_is_unconfigured() -> None:
+    """A PDF must never return 201 when it cannot be stored permanently."""
+    files = {"file": ("notes.pdf", build_pdf("Must persist."), "application/pdf")}
+
+    response = client.post("/api/documents/upload", files=files)
+
+    assert response.status_code == 503
+    detail = response.json()["detail"]
+    assert "SUPABASE_URL" in detail
+    assert "SUPABASE_SERVICE_ROLE_KEY" in detail
+    listed = client.get("/api/documents")
+    assert listed.status_code == 200
+    assert "notes.pdf" not in [row["title"] for row in listed.json()]
 
 
 def test_upload_txt_returns_clean_text() -> None:

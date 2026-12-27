@@ -59,7 +59,8 @@ HIGHLIGHT_COLORS = {"yellow", "blue", "green", "pink", "purple"}
 # Columns needed by the library grid. Deliberately excludes page text and
 # embeddings so listing a large shelf stays a small metadata round-trip.
 DOCUMENT_LIST_COLUMNS = (
-    "id,title,source_type,word_count,created_at,updated_at,last_opened_at,cover_path"
+    "id,title,source_type,word_count,created_at,updated_at,last_opened_at,"
+    "cover_path,storage_path,file_available"
 )
 # Used only when migration 003 has not reached a Supabase project yet. Still
 # excludes page text and embeddings so the fallback stays lightweight.
@@ -75,19 +76,23 @@ OPTIONAL_DOCUMENT_COLUMNS = (
     "toc",
     "pdf_path",
     "cover_path",
+    "storage_path",
+    "file_available",
 )
 # Structured extraction columns on ``document_pages``. Missing columns are
 # stripped on retry so older projects keep storing plain page content.
 OPTIONAL_PAGE_COLUMNS = ("blocks", "clean_html", "markdown")
 
-# Storage bucket holding the original PDF bytes. The bucket is public-read in
-# ``supabase/schema.sql``; the service still hands the reader a short-lived
-# signed URL so the path is not guessable from the library listing.
+# Storage bucket holding the original PDF bytes. Migration 013 makes it a
+# private bucket; the service hands the reader short-lived signed URLs (or
+# streams through the API) so objects are never publicly listed.
 PDF_STORAGE_BUCKET = "documents"
 PDF_CONTENT_TYPE = "application/pdf"
 PDF_SIGNED_URL_TTL = 3600
 COVER_CONTENT_TYPE = "image/webp"
 COVER_SIGNED_URL_TTL = 3600
+# Supabase Free-tier hard ceiling for a single Storage object.
+MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024
 
 _COLUMN_ERROR_PATTERNS = (
     re.compile(
@@ -130,6 +135,14 @@ class DocumentNotFoundError(MemoryError):
 
 class AnnotationNotFoundError(MemoryError):
     """Raised when a highlight or bookmark id does not exist."""
+
+
+class StorageUnavailableError(MemoryError):
+    """Raised when an original PDF cannot be persisted in Supabase Storage.
+
+    Uploads must fail loudly with HTTP 503 rather than pretend the bytes were
+    saved in a fallback that disappears on the next Render restart.
+    """
 
 
 Embedder = Callable[[Sequence[str], str], list[list[float]]]
@@ -522,6 +535,8 @@ class MemoryService:
         toc: Sequence[dict[str, Any]] | None = None,
         pdf_bytes: bytes | None = None,
         cover_bytes: bytes | None = None,
+        storage_path: str | None = None,
+        cover_path: str | None = None,
     ) -> str:
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -542,21 +557,21 @@ class MemoryService:
             "updated_at": now,
             "last_opened_at": None,
             "toc": normalize_toc(toc),
-            "pdf_path": None,
-            "cover_path": None,
+            "pdf_path": storage_path,
+            "storage_path": storage_path,
+            "file_available": bool(storage_path),
+            "cover_path": cover_path,
             **self._owner_columns(identity),
         }
         self._local_pages[document_id] = [
             self._page_row(document_id, page)
             for page in pages
         ]
-        # Store references, not copies: the caller owns these buffers for the
-        # lifetime of the request/background task, and duplicating a 25 MB PDF
-        # here would double peak memory on Render's 512 MB ceiling.
-        if pdf_bytes:
-            self._local_pdfs[document_id] = pdf_bytes
         if cover_bytes:
             self._local_covers[document_id] = cover_bytes
+        # Original PDF bytes are persisted in Supabase Storage (never a
+        # process-memory fallback) so a Render restart cannot lose them.
+        _ = pdf_bytes
         return document_id
 
     def _list_local(self, identity: Identity | None) -> list[dict[str, Any]]:
@@ -599,7 +614,7 @@ class MemoryService:
         if row is None or not self._owns(row, identity):
             return False
         # The mirrored row is the last thing that remembers the storage object.
-        self._remove_pdf(row.get("pdf_path"))
+        self._remove_pdf_paths(row)
         self._remove_cover(row.get("cover_path"))
         self._local_documents.pop(document_id, None)
         self._local_pages.pop(document_id, None)
@@ -687,11 +702,22 @@ class MemoryService:
                 logger.warning("Could not render a cover for %s: %s", title, exc)
                 cover_bytes = None
 
-        # Mirror every create into the shared in-memory store first. Reads and
-        # the library must work even when Supabase is slow, misconfigured or
+        # Original PDF bytes go straight to permanent Supabase Storage before
+        # any row is created. A missing bucket/config or failed upload raises
+        # StorageUnavailableError (HTTP 503 at the router) instead of silently
+        # keeping the file in process memory where a restart would lose it.
+        document_id = str(uuid.uuid4())
+        storage_path = (
+            self._upload_pdf(document_id, raw_pdf, identity=identity)
+            if raw_pdf
+            else None
+        )
+        cover_path = self._upload_cover(document_id, cover_bytes) if cover_bytes else None
+
+        # Mirror every create into the shared in-memory store. Reads and the
+        # library must work even when Supabase is slow, misconfigured or
         # missing columns. The same id is reused for the Supabase row so both
         # stores describe one document instead of two split-brain copies.
-        document_id = str(uuid.uuid4())
         local_id = self._ingest_local(
             document,
             title=title,
@@ -699,18 +725,12 @@ class MemoryService:
             identity=identity,
             document_id=document_id,
             toc=outline,
-            pdf_bytes=raw_pdf,
             cover_bytes=cover_bytes,
+            storage_path=storage_path,
+            cover_path=cover_path,
         )
         if self._use_memory_store():
             return local_id
-
-        pdf_path = self._upload_pdf(document_id, raw_pdf) if raw_pdf else None
-        if pdf_path:
-            self._local_documents[document_id]["pdf_path"] = pdf_path
-        cover_path = self._upload_cover(document_id, cover_bytes) if cover_bytes else None
-        if cover_path:
-            self._local_documents[document_id]["cover_path"] = cover_path
 
         pages = [page for page in document.pages if page.text.strip()]
         if not pages:
@@ -731,16 +751,32 @@ class MemoryService:
                 "created_at": now,
                 "updated_at": now,
                 "toc": outline,
-                "pdf_path": pdf_path,
+                "pdf_path": storage_path,
+                "storage_path": storage_path,
+                "file_available": bool(storage_path),
                 "cover_path": cover_path,
                 **self._owner_columns(identity),
             }
             self._insert_document_row(document_row)
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase document insert failed for %s: %s",
+                document_id,
+                exc,
+            )
+            if raw_pdf:
+                self._discard_local_ingest(document_id)
+                self._remove_pdf(storage_path)
+                raise StorageUnavailableError(
+                    "The original PDF could not be recorded in Supabase; "
+                    "nothing was saved. Please try again."
+                ) from exc
+            return document_id
 
+        try:
             self._insert_page_rows(
                 [self._page_row(document_id, page) for page in pages]
             )
-
             self._embed_and_insert_chunks(document_id, document)
         except MemoryError as exc:
             logger.warning(
@@ -751,6 +787,17 @@ class MemoryService:
             )
 
         return document_id
+
+    def _discard_local_ingest(self, document_id: str) -> None:
+        """Undo a local mirror created for an upload that failed to persist."""
+        self._local_documents.pop(document_id, None)
+        self._local_pages.pop(document_id, None)
+        self._local_progress.pop(document_id, None)
+        self._local_chats.pop(document_id, None)
+        self._local_highlights.pop(document_id, None)
+        self._local_bookmarks.pop(document_id, None)
+        self._local_pdfs.pop(document_id, None)
+        self._local_covers.pop(document_id, None)
 
     def ingest_document_fast(
         self,
@@ -780,6 +827,16 @@ class MemoryService:
             raise MemoryError("Document contains no text to ingest.")
 
         document_id = str(uuid.uuid4())
+        raw_pdf = bytes(pdf_bytes) if pdf_bytes else None
+        # The original bytes are uploaded synchronously — before the 201 is
+        # returned — so a Render restart can never strand a text-only row whose
+        # Document View later 404s. Storage problems surface as HTTP 503.
+        storage_path = (
+            self._upload_pdf(document_id, raw_pdf, identity=identity)
+            if raw_pdf
+            else None
+        )
+        cover_path = self._upload_cover(document_id, cover_bytes) if cover_bytes else None
         self._ingest_local(
             document,
             title=title,
@@ -787,37 +844,52 @@ class MemoryService:
             identity=identity,
             document_id=document_id,
             toc=outline,
-            pdf_bytes=pdf_bytes,
             cover_bytes=cover_bytes,
+            storage_path=storage_path,
+            cover_path=cover_path,
         )
         if self._use_memory_store():
             return document_id
 
         safe_source_url = self._persistable_source_url(source_url)
+        word_count = sum(len(page.text.split()) for page in pages)
+        now = _now_iso()
+        document_row = {
+            "id": document_id,
+            "title": (title or "").strip() or "Untitled document",
+            "source_type": document.kind,
+            "source_url": safe_source_url,
+            "total_pages": len(document.pages),
+            "word_count": word_count,
+            "created_at": now,
+            "updated_at": now,
+            "toc": outline,
+            "pdf_path": storage_path,
+            "storage_path": storage_path,
+            "file_available": bool(storage_path),
+            "cover_path": cover_path,
+            **self._owner_columns(identity),
+        }
         try:
-            word_count = sum(len(page.text.split()) for page in pages)
-            now = _now_iso()
-            document_row = {
-                "id": document_id,
-                "title": (title or "").strip() or "Untitled document",
-                "source_type": document.kind,
-                "source_url": safe_source_url,
-                "total_pages": len(document.pages),
-                "word_count": word_count,
-                "created_at": now,
-                "updated_at": now,
-                "toc": outline,
-                "pdf_path": None,
-                "cover_path": None,
-                **self._owner_columns(identity),
-            }
             self._insert_document_row(document_row)
+        except MemoryError as exc:
+            logger.warning("Supabase fast ingest failed for %s: %s", document_id, exc)
+            if raw_pdf:
+                self._discard_local_ingest(document_id)
+                self._remove_pdf(storage_path)
+                raise StorageUnavailableError(
+                    "The original PDF could not be recorded in Supabase; "
+                    "nothing was saved. Please try again."
+                ) from exc
+            return document_id
+
+        try:
             self._insert_page_rows(
                 [self._page_row(document_id, page) for page in pages]
             )
         except MemoryError as exc:
             logger.warning(
-                "Supabase fast ingest failed; document %s is still available "
+                "Supabase page insert failed; document %s is still available "
                 "from the in-memory store: %s",
                 document_id,
                 exc,
@@ -846,23 +918,31 @@ class MemoryService:
         if self._use_memory_store():
             return
 
-        if pdf_bytes:
-            # Keep the in-memory proxy copy so the reader can still stream the
-            # original even when Storage rejects the archival upload.
-            self._local_pdfs.setdefault(document_id, pdf_bytes)
-
+        # The original PDF was already uploaded synchronously by
+        # ``ingest_document_fast``. Only repair missing cover/PDF pointers here
+        # (e.g. an upload path from an older caller) without ever overwriting a
+        # path that already points at the permanent object.
         try:
-            pdf_path = self._upload_pdf(document_id, pdf_bytes) if pdf_bytes else None
-            cover_path = (
-                self._upload_cover(document_id, cover_bytes) if cover_bytes else None
-            )
+            local_row = self._local_documents.get(document_id)
             path_updates: dict[str, Any] = {}
-            if pdf_path:
-                path_updates["pdf_path"] = pdf_path
-            if cover_path:
-                path_updates["cover_path"] = cover_path
+            existing_pdf = None
+            existing_cover = None
+            if local_row is not None:
+                existing_pdf = local_row.get("storage_path") or local_row.get("pdf_path")
+                existing_cover = local_row.get("cover_path")
+            if pdf_bytes and not existing_pdf:
+                pdf_path = self._upload_pdf(
+                    document_id, pdf_bytes, identity=None, row=local_row
+                )
+                if pdf_path:
+                    path_updates["pdf_path"] = pdf_path
+                    path_updates["storage_path"] = pdf_path
+                    path_updates["file_available"] = True
+            if cover_bytes and not existing_cover:
+                cover_path = self._upload_cover(document_id, cover_bytes)
+                if cover_path:
+                    path_updates["cover_path"] = cover_path
             if path_updates:
-                local_row = self._local_documents.get(document_id)
                 if local_row is not None:
                     local_row.update(path_updates)
                 self._run(
@@ -1036,30 +1116,82 @@ class MemoryService:
         """Return the Supabase Storage bucket handle for original PDFs."""
         return self.client.storage.from_(PDF_STORAGE_BUCKET)
 
-    def _upload_pdf(self, document_id: str, data: bytes | None) -> str | None:
-        """Upload the original PDF bytes and return their object path.
+    @staticmethod
+    def _owner_segment(
+        identity: Identity | None = None,
+        row: dict[str, Any] | None = None,
+    ) -> str:
+        """Folder name under the private bucket for a document's owner."""
+        candidate: Any = None
+        if isinstance(row, dict):
+            candidate = row.get("user_id") or row.get("guest_id")
+        if not candidate and identity is not None:
+            candidate = identity.user_id or identity.guest_id
+        text = str(candidate or "").strip()
+        return text or "anonymous"
 
-        Storage failures are logged and swallowed: the document is still
-        readable through the in-memory proxy, so a rejected upload must not
-        turn a successful parse into an HTTP 500.
+    @classmethod
+    def pdf_storage_path(
+        cls,
+        document_id: str,
+        identity: Identity | None = None,
+        row: dict[str, Any] | None = None,
+    ) -> str:
+        """Object key inside the ``documents`` bucket: ``{owner}/{id}.pdf``."""
+        return f"{cls._owner_segment(identity, row)}/{document_id}.pdf"
+
+    def _upload_pdf(
+        self,
+        document_id: str,
+        data: bytes | None,
+        *,
+        identity: Identity | None = None,
+        row: dict[str, Any] | None = None,
+    ) -> str | None:
+        """Upload original PDF bytes to permanent Supabase Storage.
+
+        Returns the object path (``{owner_id}/{document_id}.pdf``) on success.
+        Raises :class:`StorageUnavailableError` when Supabase Storage is not
+        configured or the upload fails — never silently falls back to process
+        memory or local disk.
         """
-        if not data or self._use_memory_store():
+        if not data:
             return None
-        path = f"{document_id}/original.pdf"
+        if self._use_memory_store():
+            raise StorageUnavailableError(
+                "Supabase Storage is not configured: set SUPABASE_URL and "
+                "SUPABASE_SERVICE_ROLE_KEY to store original PDFs permanently."
+            )
+        path = self.pdf_storage_path(document_id, identity, row)
         try:
             self._storage_bucket().upload(
                 path,
                 data,
                 {"content-type": PDF_CONTENT_TYPE, "upsert": "true"},
             )
-        except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+        except Exception as exc:
             logger.warning(
                 "Could not upload the original PDF for %s to Supabase Storage: %s",
                 document_id,
                 exc,
             )
-            return None
+            raise StorageUnavailableError(
+                "Could not upload the original PDF to Supabase Storage. "
+                f"Please try again. ({exc})"
+            ) from exc
         return path
+
+    def _remove_pdf_paths(self, row: dict[str, Any] | None) -> None:
+        """Best-effort delete of every stored PDF path recorded on a row."""
+        if not isinstance(row, dict):
+            return
+        paths = {
+            str(value)
+            for value in (row.get("storage_path"), row.get("pdf_path"))
+            if value
+        }
+        for path in paths:
+            self._remove_pdf(path)
 
     def _remove_pdf(self, path: Any) -> None:
         """Best-effort delete of a stored PDF object.
@@ -1119,11 +1251,11 @@ class MemoryService:
         """Return a URL the reader can fetch the original PDF from.
 
         Prefers a short-lived Supabase Storage signed URL. Falls back to the
-        API proxy (``/api/documents/{id}/pdf``) which serves the in-memory copy
-        or downloads the object with the service-role key.
+        streaming API route (``/api/documents/{id}/file``) which downloads the
+        object with the service-role key (or serves a cached copy).
         """
         row = document if document is not None else self._local_documents.get(document_id)
-        path = (row or {}).get("pdf_path") if row else None
+        path = (row or {}).get("storage_path") or (row or {}).get("pdf_path") if row else None
         if path and not self._use_memory_store():
             try:
                 response = self._storage_bucket().create_signed_url(
@@ -1131,7 +1263,7 @@ class MemoryService:
                 )
             except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
                 logger.warning(
-                    "Could not sign the PDF URL for %s; using the API proxy: %s",
+                    "Could not sign the PDF URL for %s; using the API route: %s",
                     document_id,
                     exc,
                 )
@@ -1143,7 +1275,7 @@ class MemoryService:
                     return str(signed)
 
         if document_id in self._local_pdfs or path:
-            return f"/api/documents/{document_id}/pdf"
+            return f"/api/documents/{document_id}/file"
         return None
 
     def cover_url(
@@ -1219,6 +1351,33 @@ class MemoryService:
             return bytes(data)
         return None
 
+    @staticmethod
+    def _looks_like_missing_object(exc: BaseException) -> bool:
+        message = str(exc).lower()
+        return any(
+            marker in message
+            for marker in ("not found", "not exist", "404", "nosuchkey", "no such file")
+        )
+
+    def _mark_file_unavailable(self, document_id: str) -> None:
+        """Record that the stored object is gone so the reader can show Restore."""
+        local_row = self._local_documents.get(document_id)
+        if local_row is not None:
+            local_row["file_available"] = False
+        if self._use_memory_store():
+            return
+        try:
+            self._run(
+                self.client.table("documents")
+                .update({"file_available": False})
+                .eq("id", document_id),
+                "mark PDF unavailable",
+            )
+        except MemoryError as exc:
+            logger.warning(
+                "Could not mark the PDF for %s as unavailable: %s", document_id, exc
+            )
+
     def get_pdf(
         self,
         document_id: str,
@@ -1242,7 +1401,7 @@ class MemoryService:
         if document is None:
             return None
 
-        path = str(document.get("pdf_path") or "")
+        path = str(document.get("storage_path") or document.get("pdf_path") or "")
         if not path:
             return None
         try:
@@ -1253,10 +1412,121 @@ class MemoryService:
                 document_id,
                 exc,
             )
+            if self._looks_like_missing_object(exc):
+                self._mark_file_unavailable(document_id)
             return None
         if isinstance(data, (bytes, bytearray)):
             return bytes(data)
         return None
+
+    def _update_document_fields(
+        self, document_id: str, updates: dict[str, Any]
+    ) -> None:
+        """Update a documents row, retrying without columns older schemas lack."""
+        fields = dict(updates)
+        while True:
+            try:
+                self._run(
+                    self.client.table("documents")
+                    .update(fields)
+                    .eq("id", document_id),
+                    "update document file metadata",
+                )
+                return
+            except MemoryError as exc:
+                missing = _missing_column_name(exc)
+                if missing and missing in fields and missing != "id":
+                    logger.warning(
+                        "Supabase documents has no %r column; retrying update "
+                        "without it",
+                        missing,
+                    )
+                    fields.pop(missing, None)
+                    continue
+                raise
+
+    def restore_pdf(
+        self,
+        document_id: str,
+        data: bytes,
+        *,
+        identity: Identity | None = None,
+        cover_bytes: bytes | None = None,
+    ) -> dict[str, Any]:
+        """Re-attach a newly uploaded PDF to an existing document row.
+
+        Only the file metadata (``storage_path``/``file_available``/cover) is
+        updated: pages, reading progress, highlights, bookmarks and chats stay
+        untouched so Clean Text View and annotations survive.
+        """
+        raw = bytes(data) if data else b""
+        if not raw:
+            raise MemoryError("The uploaded PDF is empty.")
+        if len(raw) > MAX_PDF_UPLOAD_BYTES:
+            raise StorageUnavailableError(
+                "File exceeds the 50 MB Supabase Storage single-file limit."
+            )
+        if self._use_memory_store():
+            raise StorageUnavailableError(
+                "Supabase Storage is not configured: set SUPABASE_URL and "
+                "SUPABASE_SERVICE_ROLE_KEY to restore original PDFs."
+            )
+
+        local_row = self._local_documents.get(document_id)
+        if local_row is not None and not self._owns(local_row, identity):
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+        try:
+            document = self._fetch_document(document_id, identity)
+        except MemoryError as exc:
+            logger.warning(
+                "Could not look up %s while restoring its PDF: %s", document_id, exc
+            )
+            document = None
+        if document is None and local_row is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        owner_row = document or local_row
+        path = self._upload_pdf(
+            document_id, raw, identity=identity, row=owner_row
+        )
+        if not path:
+            raise StorageUnavailableError(
+                "Could not upload the restored PDF to Supabase Storage."
+            )
+
+        updates: dict[str, Any] = {
+            "storage_path": path,
+            "pdf_path": path,
+            "file_available": True,
+            "updated_at": _now_iso(),
+        }
+        cover_path = self._upload_cover(document_id, cover_bytes) if cover_bytes else None
+        if cover_path:
+            updates["cover_path"] = cover_path
+
+        try:
+            if document is not None:
+                self._update_document_fields(document_id, updates)
+        except MemoryError as exc:
+            self._remove_pdf(path)
+            raise StorageUnavailableError(
+                "Could not attach the restored PDF to the document. "
+                "Please try again."
+            ) from exc
+
+        if local_row is not None:
+            local_row.update(updates)
+        if cover_bytes:
+            self._local_covers[document_id] = cover_bytes
+
+        row_for_url = dict(owner_row or {})
+        row_for_url.update(updates)
+        return {
+            "document_id": document_id,
+            "storage_path": path,
+            "file_available": True,
+            "pdf_url": self.pdf_url(document_id, row_for_url),
+        }
 
     def update_progress(
         self,
@@ -2021,6 +2291,22 @@ class MemoryService:
             for row in rows:
                 row_id = str(row.get("id") or "")
                 if row_id:
+                    existing = merged.get(row_id)
+                    if existing:
+                        row = dict(row)
+                        for key in (
+                            "toc",
+                            "pdf_path",
+                            "storage_path",
+                            "file_available",
+                            "cover_path",
+                        ):
+                            if row.get(key) in (None, "", []) and existing.get(key) not in (
+                                None,
+                                "",
+                                [],
+                            ):
+                                row[key] = existing[key]
                     merged[row_id] = row
 
         return sorted(
@@ -2166,7 +2452,13 @@ class MemoryService:
         if local is not None:
             # Columns from newer migrations can be missing in Supabase while
             # the mirrored local row still knows the outline / PDF path.
-            for key in ("toc", "pdf_path", "cover_path"):
+            for key in (
+                "toc",
+                "pdf_path",
+                "storage_path",
+                "file_available",
+                "cover_path",
+            ):
                 if not document.get(key) and local["document"].get(key):
                     document[key] = local["document"][key]
 
@@ -2326,7 +2618,7 @@ class MemoryService:
             query = self.client.table("documents").delete()
             self._run(query.eq("id", document_id), "delete document")
             # The row is gone for good, so the stored bytes should go too.
-            self._remove_pdf(document.get("pdf_path"))
+            self._remove_pdf_paths(document)
             self._remove_cover(document.get("cover_path"))
             self._delete_local(document_id, identity)
         except MemoryError as exc:

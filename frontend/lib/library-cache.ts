@@ -34,6 +34,8 @@ interface CachedDocumentRecord {
   pages: PageText[];
   progress?: Progress | null;
   pdf_url?: string | null;
+  storage_path?: string | null;
+  file_available?: boolean | null;
   toc?: TocEntry[];
   cachedAt: string;
 }
@@ -302,6 +304,12 @@ function readCachedDocumentRecord(id: string): CachedDocumentRecord | null {
           ? (source.progress as Progress)
           : null,
       pdf_url: typeof source.pdf_url === "string" ? source.pdf_url : null,
+      storage_path:
+        typeof source.storage_path === "string" ? source.storage_path : null,
+      file_available:
+        typeof source.file_available === "boolean"
+          ? source.file_available
+          : null,
       toc: Array.isArray(source.toc) ? (source.toc as TocEntry[]) : [],
       cachedAt:
         typeof parsed.cachedAt === "string"
@@ -386,6 +394,8 @@ export function writeCachedDocument(document: DocumentDetail): void {
     pages,
     progress: document.progress ?? null,
     pdf_url: document.pdf_url ?? null,
+    storage_path: document.storage_path ?? null,
+    file_available: document.file_available ?? null,
     toc: document.toc ?? [],
     cachedAt: new Date().toISOString(),
   });
@@ -411,6 +421,11 @@ export function readCachedDocument(id: string): DocumentDetail | null {
     pages: record.pages,
     progress: record.progress ?? null,
     pdf_url: record.pdf_url ?? null,
+    storage_path: record.storage_path ?? null,
+    file_available:
+      typeof record.file_available === "boolean"
+        ? record.file_available
+        : summary?.file_available,
     toc: record.toc ?? [],
   };
 }

@@ -16,6 +16,7 @@ import type {
   PageText,
   Progress,
   Recap,
+  RestorePdfResponse,
   SemanticBlock,
   SupportReportInput,
   SupportReportResponse,
@@ -60,6 +61,14 @@ const WARM_UP_BUDGET_MS = 90_000;
 const UPLOAD_MAX_ATTEMPTS = 3;
 const UPLOAD_RETRY_BASE_DELAY_MS = 2_500;
 
+// Bounded cold-start retry for library/document reads. Render's free container
+// can take ~60s to boot while the edge answers 502/503 or the request hangs.
+// Backoff: 2s → 4s → 8s → 12s with a bounded per-attempt timeout.
+export const COLD_START_RETRY_DELAYS_MS = [2_000, 4_000, 8_000, 12_000] as const;
+export const LIST_RETRY_DELAYS_MS = COLD_START_RETRY_DELAYS_MS;
+const COLD_START_REQUEST_TIMEOUT_MS = 8_000;
+const COLD_START_BUDGET_MS = 60_000;
+
 function resolveApiBase(raw: string | undefined): string {
   const value = (raw ?? "").trim();
   if (!value) return DEFAULT_API_URL;
@@ -103,7 +112,7 @@ function describeFetchError(cause: unknown): string {
   return String(cause);
 }
 
-function isTransientError(error: unknown): boolean {
+export function isTransientError(error: unknown): boolean {
   if (error instanceof ApiError) {
     return error.status === 0 || [502, 503, 504].includes(error.status);
   }
@@ -270,6 +279,8 @@ export function normalizeDocumentSummary(
   if (!row) return null;
   const id = firstString(row.id, row.document_id);
   if (!id) return null;
+  const storagePath = firstString(row.storage_path) ?? null;
+  const fileAvailable = firstBoolean(row.file_available);
   return {
     ...(row as unknown as DocumentSummary),
     id,
@@ -283,6 +294,8 @@ export function normalizeDocumentSummary(
     updated_at: firstString(row.updated_at) ?? null,
     last_opened_at: firstString(row.last_opened_at) ?? null,
     cover_url: firstString(row.cover_url, row.coverUrl, row.thumbnail_url) ?? null,
+    storage_path: storagePath,
+    ...(fileAvailable !== undefined ? { file_available: fileAvailable } : {}),
   };
 }
 
@@ -341,6 +354,15 @@ export function normalizeDocumentDetail(
     cover_url:
       firstString(root.cover_url, nested.cover_url, root.coverUrl, nested.coverUrl) ??
       null,
+    storage_path: firstString(root.storage_path, nested.storage_path) ?? null,
+    ...(firstBoolean(root.file_available, nested.file_available) !== undefined
+      ? {
+          file_available: firstBoolean(
+            root.file_available,
+            nested.file_available,
+          ) as boolean,
+        }
+      : {}),
     toc: normalizeToc(root.toc ?? nested.toc),
   };
 }
@@ -527,8 +549,89 @@ function sendUpload(
   });
 }
 
-export async function listDocuments(): Promise<DocumentSummary[]> {
-  const payload = await request<unknown>("/api/documents");
+export interface ColdStartRetryOptions {
+  /** Toggles true while retrying a sleeping/transient backend, false when done. */
+  onWakingChange?: (waking: boolean) => void;
+  /** Backoff schedule between transient attempts (defaults to 2/4/8/12s). */
+  retryDelaysMs?: readonly number[];
+  /** Per-attempt request timeout so a hung cold start is retried. */
+  requestTimeoutMs?: number;
+  /** Overall time budget for the retry loop (~60s by default). */
+  budgetMs?: number;
+}
+
+async function requestWithColdStartRetry<T>(
+  path: string,
+  init: RequestInit | undefined,
+  options: ColdStartRetryOptions = {},
+): Promise<T> {
+  const delays = options.retryDelaysMs ?? COLD_START_RETRY_DELAYS_MS;
+  const timeoutMs = options.requestTimeoutMs ?? COLD_START_REQUEST_TIMEOUT_MS;
+  const budgetMs = options.budgetMs ?? COLD_START_BUDGET_MS;
+  const notify = options.onWakingChange ?? (() => undefined);
+  const deadline = Date.now() + budgetMs;
+  let waking = false;
+  const setWaking = (next: boolean) => {
+    if (waking === next) return;
+    waking = next;
+    notify(next);
+  };
+  let lastError: unknown;
+
+  for (let attempt = 0; attempt <= delays.length; attempt += 1) {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), timeoutMs);
+    let value: T | undefined;
+    let failure: unknown;
+    let failed = false;
+    try {
+      value = await request<T>(path, { ...init, signal: controller.signal });
+    } catch (cause) {
+      failure = cause;
+      failed = true;
+    } finally {
+      clearTimeout(timer);
+    }
+    if (!failed) {
+      setWaking(false);
+      return value as T;
+    }
+    lastError = failure;
+    const remaining = deadline - Date.now();
+    const isLast = attempt >= delays.length;
+    if (!isTransientError(failure) || isLast || remaining <= 0) {
+      setWaking(false);
+      throw failure;
+    }
+    setWaking(true);
+    const delay = Math.min(delays[attempt], Math.max(0, remaining));
+    console.warn(
+      `[shaberu] GET ${path} is waiting for the server to wake up ` +
+        `(${describeFetchError(failure)}); retrying in ` +
+        `${Math.round(delay / 1000)}s (attempt ${attempt + 1}/${delays.length})`,
+    );
+    await sleep(delay);
+  }
+  setWaking(false);
+  throw lastError ?? new ApiError(`GET ${path} failed.`, 0);
+}
+
+/**
+ * Fetch the library with bounded cold-start retries.
+ *
+ * Render's free tier answers 502/503 or hangs while waking. Retrying with
+ * 2s → 4s → 8s → 12s backoff avoids surfacing a misleading error or empty
+ * state; `onWakingChange` lets the library keep cached cards visible under a
+ * subtle "Waking server…" badge. Only a real 200 response resolves to `[]`.
+ */
+export async function listDocuments(
+  options: ColdStartRetryOptions = {},
+): Promise<DocumentSummary[]> {
+  const payload = await requestWithColdStartRetry<unknown>(
+    "/api/documents",
+    undefined,
+    options,
+  );
   if (!Array.isArray(payload)) return [];
   return payload
     .map(normalizeDocumentSummary)
@@ -551,10 +654,15 @@ function requireDocumentId(id: string | null | undefined): string {
   return clean;
 }
 
-export async function getDocument(id: string): Promise<DocumentDetail> {
+export async function getDocument(
+  id: string,
+  options: ColdStartRetryOptions = {},
+): Promise<DocumentDetail> {
   const documentId = requireDocumentId(id);
-  const payload = await request<unknown>(
+  const payload = await requestWithColdStartRetry<unknown>(
     `/api/documents/${encodeURIComponent(documentId)}`,
+    undefined,
+    options,
   );
   const document = normalizeDocumentDetail(payload, documentId);
   if (document.pages.length === 0) {
@@ -563,6 +671,133 @@ export async function getDocument(id: string): Promise<DocumentDetail> {
     );
   }
   return document;
+}
+
+export function normalizeRestorePdfResponse(
+  payload: unknown,
+  fallbackId: string,
+): RestorePdfResponse {
+  const root = asRecord(payload) ?? {};
+  return {
+    document_id: firstString(root.document_id, root.id) ?? fallbackId,
+    storage_path: firstString(root.storage_path) ?? null,
+    file_available: firstBoolean(root.file_available) ?? true,
+    pdf_url: firstString(root.pdf_url) ?? null,
+  };
+}
+
+async function fetchPdfResponse(
+  target: string,
+  sendAuth: boolean,
+  signal?: AbortSignal,
+): Promise<Response> {
+  const headers = new Headers();
+  if (sendAuth) {
+    for (const [name, value] of Object.entries(getRequestHeaders())) {
+      headers.set(name, value);
+    }
+  }
+  try {
+    return await fetch(target, {
+      headers,
+      cache: sendAuth ? "no-store" : "force-cache",
+      signal,
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+    const detail = describeFetchError(cause);
+    throw new ApiError(`GET ${target} → network error: ${detail}`, 0);
+  }
+}
+
+/**
+ * Download the original PDF bytes as a raw `Blob`.
+ *
+ * Accepts a signed Storage URL or the API streaming route. If a signed URL
+ * fails, the API `/file` route (which uses the service-role key) is tried as a
+ * fallback. Throws `ApiError` with status 404 when the file is missing.
+ */
+export async function fetchDocumentPdfBlob(
+  documentId: string,
+  options: {
+    url?: string | null;
+    withAuth?: boolean;
+    signal?: AbortSignal;
+  } = {},
+): Promise<Blob> {
+  const id = requireDocumentId(documentId);
+  const apiPath = `/api/documents/${encodeURIComponent(id)}/file`;
+  const apiTarget = `${API_URL}${apiPath}`;
+  const requested = (options.url ?? "").trim();
+
+  const targets: Array<{ target: string; auth: boolean }> = [];
+  if (requested) {
+    const absolute = requested.startsWith("/")
+      ? `${API_URL}${requested}`
+      : requested;
+    targets.push({ target: absolute, auth: requested.startsWith("/") || Boolean(options.withAuth) });
+    const alreadyApiRoute =
+      absolute === apiTarget ||
+      absolute === `${API_URL}/api/documents/${encodeURIComponent(id)}/pdf`;
+    if (!alreadyApiRoute) targets.push({ target: apiTarget, auth: true });
+  } else {
+    targets.push({ target: apiTarget, auth: true });
+  }
+
+  let lastError: unknown = null;
+  for (let index = 0; index < targets.length; index += 1) {
+    const entry = targets[index];
+    try {
+      const response = await fetchPdfResponse(
+        entry.target,
+        entry.auth,
+        options.signal,
+      );
+      if (!response.ok) {
+        const detail = await readError(response);
+        const status = `HTTP ${response.status}`;
+        const message = detail.includes(status)
+          ? `GET ${entry.target} → ${detail}`
+          : `GET ${entry.target} → ${status}: ${detail}`;
+        lastError = new ApiError(message, response.status);
+        if (index < targets.length - 1) continue;
+        throw lastError;
+      }
+      const buffer = await response.arrayBuffer();
+      return new Blob([buffer], { type: "application/pdf" });
+    } catch (cause) {
+      lastError = cause;
+      if (cause instanceof DOMException && cause.name === "AbortError") throw cause;
+      if (index < targets.length - 1) continue;
+      throw cause;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error("Could not load the original PDF.");
+}
+
+/** Re-attach a replacement PDF to an existing document without losing data. */
+export async function restoreDocumentPdf(
+  id: string,
+  file: File,
+): Promise<RestorePdfResponse> {
+  const documentId = requireDocumentId(id);
+  await warmUpApi().catch((cause) => {
+    console.warn(
+      `[shaberu] health warm-up incomplete, attempting PDF restore anyway: ${describeFetchError(cause)}`,
+      cause,
+    );
+  });
+  return retryTransient(async () => {
+    const form = new FormData();
+    form.append("file", file);
+    const payload = await request<unknown>(
+      `/api/documents/${encodeURIComponent(documentId)}/file`,
+      { method: "POST", body: form },
+    );
+    return normalizeRestorePdfResponse(payload, documentId);
+  }, UPLOAD_MAX_ATTEMPTS, UPLOAD_RETRY_BASE_DELAY_MS);
 }
 
 export function updateProgress(

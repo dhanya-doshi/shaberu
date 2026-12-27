@@ -16,6 +16,7 @@ import {
   ingestUrl,
   uploadDocument,
 } from "@/lib/api";
+import { savePdfBlob } from "@/lib/pdf-blob-cache";
 import type { DocumentSummary } from "@/lib/types";
 
 type Mode = "pdf" | "document" | "url" | "paste";
@@ -198,6 +199,15 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
         setBusy(false);
         return null;
       }
+      const isPdfUpload =
+        result.kind === "pdf" ||
+        selectedFile.name.toLowerCase().endsWith(".pdf") ||
+        selectedFile.type === "application/pdf";
+      if (isPdfUpload && result.document_id) {
+        // Persist the raw PDF bytes on this device immediately so Document View
+        // opens instantly (even offline / while Render is cold-starting).
+        await savePdfBlob(result.document_id, selectedFile);
+      }
       return {
         message: `Added “${result.filename}” — ${result.page_count} page(s).`,
         document: result.document_id
@@ -214,6 +224,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
               last_opened_at: null,
               cover_url: `/api/documents/${result.document_id}/cover`,
               first_heading: result.first_heading ?? null,
+              file_available: isPdfUpload ? true : undefined,
             }
           : undefined,
       };
@@ -398,7 +409,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
             <div className="space-y-4">
               <div>
                 <p className="text-sm font-medium">Upload a PDF</p>
-                <p className="mt-1 text-xs text-white/45">Text-based PDFs up to 25 MB.</p>
+                <p className="mt-1 text-xs text-white/45">Text-based PDFs up to 50 MB.</p>
               </div>
               <label className="flex cursor-pointer flex-col items-center justify-center gap-2 rounded-xl border border-dashed border-line px-4 py-8 text-center transition hover:border-accent/60 hover:bg-accent/5">
                 <input

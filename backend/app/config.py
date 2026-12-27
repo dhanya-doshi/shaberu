@@ -65,7 +65,13 @@ class Settings:
 def get_settings() -> Settings:
     """Return cached settings derived from the environment."""
     origins = _split_csv(os.getenv("ALLOWED_ORIGINS")) or DEFAULT_ORIGINS
-    max_upload_mb = int(os.getenv("MAX_UPLOAD_MB", "25"))
+    # Supabase Free tier caps a single Storage object at 50 MB; never allow a
+    # larger upload to reach the bucket (it would fail there after parsing).
+    try:
+        requested_upload_mb = int(os.getenv("MAX_UPLOAD_MB", "50"))
+    except ValueError:
+        requested_upload_mb = 50
+    max_upload_mb = max(1, min(requested_upload_mb, 50))
     try:
         smtp_port = int(os.getenv("SMTP_PORT", "587"))
     except ValueError:

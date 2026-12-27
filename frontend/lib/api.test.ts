@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { ApiError, uploadDocument, warmUpApi } from "./api";
+import {
+  ApiError,
+  COLD_START_RETRY_DELAYS_MS,
+  listDocuments,
+  uploadDocument,
+  warmUpApi,
+} from "./api";
 
 /**
  * Cold-start resilience tests.
@@ -149,5 +155,135 @@ describe("uploadDocument", () => {
     // Health stays 200, so the warm-up succeeds; the upload itself is then
     // attempted exactly UPLOAD_MAX_ATTEMPTS (3) times before giving up.
     expect(getUploadCalls()).toBe(3);
+  });
+});
+
+describe("listDocuments cold-start retry", () => {
+  it("retries 503 with 2s → 4s → 8s → 12s backoff and reports waking status", async () => {
+    vi.useFakeTimers();
+    const attemptTimes: number[] = [];
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        attemptTimes.push(Date.now());
+        calls += 1;
+        if (calls <= 4) {
+          return jsonResponse({ detail: "Service Unavailable" }, 503);
+        }
+        return jsonResponse(
+          [
+            {
+              id: "doc-1",
+              title: "Saved book",
+              source_type: "pdf",
+              total_pages: 3,
+              created_at: null,
+              file_available: true,
+            },
+          ],
+          200,
+        );
+      }),
+    );
+
+    const waking: boolean[] = [];
+    const pending = listDocuments({
+      onWakingChange: (value) => waking.push(value),
+    });
+    const assertion = expect(pending).resolves.toHaveLength(1);
+    await settle(40_000);
+    await assertion;
+    const documents = await pending;
+
+    expect(calls).toBe(5);
+    expect(COLD_START_RETRY_DELAYS_MS).toEqual([2_000, 4_000, 8_000, 12_000]);
+    for (let index = 1; index < attemptTimes.length; index += 1) {
+      expect(attemptTimes[index] - attemptTimes[index - 1]).toBe(
+        COLD_START_RETRY_DELAYS_MS[index - 1],
+      );
+    }
+    expect(waking).toEqual([true, false]);
+    expect(documents[0]?.id).toBe("doc-1");
+    expect(documents[0]?.file_available).toBe(true);
+  });
+
+  it("retries a hung request after the per-attempt timeout", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn((_input: unknown, init?: RequestInit) => {
+        calls += 1;
+        if (calls === 1) {
+          return new Promise<Response>((_resolve, reject) => {
+            const signal = init?.signal;
+            const abort = () =>
+              reject(new DOMException("Aborted", "AbortError"));
+            if (signal?.aborted) abort();
+            else signal?.addEventListener("abort", abort);
+          });
+        }
+        return Promise.resolve(jsonResponse([], 200));
+      }),
+    );
+
+    const waking: boolean[] = [];
+    const pending = listDocuments({
+      onWakingChange: (value) => waking.push(value),
+    });
+    const assertion = expect(pending).resolves.toEqual([]);
+    await settle(15_000);
+    await assertion;
+
+    expect(calls).toBe(2);
+    expect(waking).toEqual([true, false]);
+  });
+
+  it("only resolves [] for a real 200 empty response; repeated 503 gives up bounded", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls += 1;
+        return emptyResponse(503);
+      }),
+    );
+
+    const waking: boolean[] = [];
+    const pending = listDocuments({
+      onWakingChange: (value) => waking.push(value),
+    });
+    const rejection = expect(pending).rejects.toBeInstanceOf(ApiError);
+    await settle(35_000);
+    await rejection;
+
+    // Initial attempt + 4 retries (2s, 4s, 8s, 12s).
+    expect(calls).toBe(5);
+    expect(waking).toEqual([true, false]);
+  });
+
+  it("does not retry a non-transient error", async () => {
+    vi.useFakeTimers();
+    let calls = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => {
+        calls += 1;
+        return emptyResponse(401);
+      }),
+    );
+
+    const waking: boolean[] = [];
+    const pending = listDocuments({
+      onWakingChange: (value) => waking.push(value),
+    });
+    const rejection = expect(pending).rejects.toBeInstanceOf(ApiError);
+    await settle(10_000);
+    await rejection;
+
+    expect(calls).toBe(1);
+    expect(waking).toEqual([]);
   });
 });

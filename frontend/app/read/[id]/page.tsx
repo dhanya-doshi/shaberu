@@ -24,16 +24,35 @@ export default function ReadPage() {
   const [error, setError] = useState<string | null>(null);
   const [stale, setStale] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [waking, setWaking] = useState(false);
 
   useEffect(() => {
     if (!documentId) return;
     let cancelled = false;
     setLoading(true);
-    getDocument(documentId)
+    setError(null);
+    setStale(false);
+    setWaking(false);
+
+    // Show this device's saved copy immediately so Document View opens even
+    // while Render is asleep/offline (the raw PDF blob lives in IndexedDB).
+    const initialCache = readCachedDocument(documentId);
+    if (initialCache) {
+      setDocument(initialCache);
+      setLoading(false);
+    }
+
+    getDocument(documentId, {
+      onWakingChange: (value) => {
+        if (!cancelled) setWaking(value);
+      },
+    })
       .then((data) => {
         if (cancelled) return;
         setDocument(data);
         writeCachedDocument(data);
+        setError(null);
+        setStale(false);
       })
       .catch((cause) => {
         if (cancelled) return;
@@ -43,8 +62,9 @@ export default function ReadPage() {
         if (cause instanceof ApiError && cause.status === 404) {
           const cached = readCachedDocument(documentId);
           if (cached) {
-            // The PDF proxy depends on the same missing record, so start in
-            // Clean Text View with the cached page text.
+            // The PDF route depends on the same missing record; the viewer
+            // still checks IndexedDB for cached bytes and shows Restore when
+            // the original is gone.
             setDocument({ ...cached, pdf_url: null });
             setStale(false);
             setError(null);
@@ -52,11 +72,21 @@ export default function ReadPage() {
             setStale(true);
           }
         } else {
-          setError(errorMessage(cause));
+          const cached = readCachedDocument(documentId);
+          if (cached) {
+            // Offline/asleep backend: keep the cached document readable.
+            setDocument(cached);
+            setError(null);
+          } else {
+            setError(errorMessage(cause));
+          }
         }
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!cancelled) {
+          setLoading(false);
+          setWaking(false);
+        }
       });
     return () => {
       cancelled = true;
@@ -82,6 +112,15 @@ export default function ReadPage() {
             />
           ))}
         </div>
+        {waking && (
+          <p
+            role="status"
+            data-waking-badge=""
+            className="mt-6 font-mono text-[10px] uppercase tracking-[0.18em] text-white/40"
+          >
+            Waking server…
+          </p>
+        )}
       </main>
     );
   }

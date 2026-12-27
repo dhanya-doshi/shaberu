@@ -1222,7 +1222,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
   }));
   const resumePage = resume.page;
 
-  const [mode, setMode] = useState<"clean" | "page">(book.pdf_url ? "page" : "clean");
+  const [mode, setMode] = useState<"clean" | "page">(
+    book.pdf_url || book.source_type === "pdf" ? "page" : "clean",
+  );
   const [currentPage, setCurrentPage] = useState(resumePage > 0 ? resumePage : 1);
   // The curated catalog ships with the app, so the voice picker is instant
   // and works offline; /api/voices mirrors the same copyright-clean list.
@@ -1563,7 +1565,13 @@ export function Reader({ book }: { book: DocumentDetail }) {
     ? pdfUrl.startsWith("/")
       ? `${API_URL}${pdfUrl}`
       : pdfUrl
-    : null;
+    : // PDF documents with a missing/legacy original still open Document View:
+      // the viewer checks IndexedDB first and otherwise shows the restore
+      // banner while Clean Text View keeps working.
+      book.source_type === "pdf"
+      ? `${API_URL}/api/documents/${book.id}/file`
+      : null;
+  const pdfUsesAuth = !pdfUrl || pdfUrl.startsWith("/");
   /**
    * True when the reader is showing a real PDF page. Only this mode gets the
    * app-like full-height shell (slim header + internal scroll container +
@@ -3326,7 +3334,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
               <PdfViewer
                 key={book.id}
                 url={pdfSource}
-                withAuth={pdfUrl?.startsWith("/") ?? false}
+                withAuth={pdfUsesAuth}
                 pageNumber={displayPage}
                 initialPage={resumePage > 0 ? resumePage : 1}
                 initialReady={resumeReady}
@@ -3345,6 +3353,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 onTextSelect={handlePdfSelection}
                 onVisiblePageChange={handleVisiblePageChange}
                 onSuspensionChange={handleSuspensionChange}
+                fileAvailable={book.file_available}
+                onRestored={() => showToast("Original PDF restored.")}
               />
             </div>
           </article>
