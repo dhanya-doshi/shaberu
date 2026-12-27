@@ -196,7 +196,7 @@ export function DepthCarousel({ documents }: DepthCarouselProps) {
                   document={document}
                   pdfUrl={
                     isPdfSource(document) && document.id
-                      ? `/api/documents/${document.id}/pdf`
+                      ? `/api/documents/${document.id}/file`
                       : null
                   }
                   durationLabel={durationLabel}

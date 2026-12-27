@@ -14,6 +14,7 @@ from fastapi import (
     File,
     Form,
     HTTPException,
+    Request,
     UploadFile,
     status,
 )
@@ -28,6 +29,7 @@ from app.schemas import (
     ClaimResponse,
     DeleteResponse,
     DocumentDetail,
+    DocumentFileRestoreResponse,
     DocumentSummary,
     DocumentUploadResponse,
     HighlightCreate,
@@ -51,6 +53,7 @@ from app.services.memory import (
     DocumentNotFoundError,
     MemoryError,
     MemoryService,
+    StorageUnavailableError,
     get_memory_service,
     normalize_toc,
 )
@@ -216,9 +219,13 @@ async def upload_document(
     data = await file.read()
     settings = get_settings()
     if len(data) > settings.max_upload_bytes:
+        limit_mb = settings.max_upload_bytes // (1024 * 1024)
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds the {settings.max_upload_bytes // (1024 * 1024)} MB limit.",
+            detail=(
+                f"File exceeds the {limit_mb} MB limit "
+                "(Supabase Storage Free-tier single-file maximum is 50 MB)."
+            ),
         )
 
     # --- Fast path: page 1 readable + playable within seconds --------------
@@ -249,6 +256,10 @@ async def upload_document(
 
     # Persist the fast document (documents row + ONE batched page-row insert)
     # so the library and reader work immediately — no inline embeddings.
+    # For PDFs the original bytes are uploaded to Supabase Storage inside
+    # ``ingest_document_fast`` before this returns; a missing storage
+    # configuration/upload failure becomes an explicit 503 instead of a fake
+    # 201 whose Document View dies on the next container restart.
     try:
         document_id = memory.ingest_document_fast(
             document,
@@ -258,9 +269,24 @@ async def upload_document(
             pdf_bytes=pdf_bytes,
             cover_bytes=cover_bytes,
         )
+    except StorageUnavailableError as exc:
+        logger.warning("PDF storage failed for %r: %s", filename, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     except MemoryError as exc:
         logger.warning("Document persistence failed: %s", exc)
         document_id = None
+
+    if suffix in PDF_SUFFIXES and document_id is None:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=(
+                "The original PDF could not be persisted to Supabase Storage. "
+                "Set SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY and try again."
+            ),
+        )
 
     # --- Slow path: everything below runs AFTER the 201 is sent ------------
     processing_status: Literal["ready", "enhancing"] = "ready"
@@ -514,39 +540,194 @@ def get_document_cover(
     )
 
 
-@router.get(
-    "/{document_id}/pdf",
-    summary="Stream the original uploaded PDF",
-    response_class=Response,
-)
-def get_document_pdf(
-    document_id: str,
-    service: MemoryDep,
-    identity: IdentityDep,
-) -> Response:
-    """Serve the original PDF bytes so the reader can render real pages.
+def _parse_byte_range(header: str, total: int) -> tuple[int, int]:
+    """Parse a single ``Range: bytes=start-end`` header into inclusive bounds."""
+    value = (header or "").strip()
+    if not value:
+        raise ValueError("Empty Range header.")
+    if not value.lower().startswith("bytes="):
+        raise ValueError("Only byte ranges are supported.")
+    spec = value[6:].split(",", 1)[0].strip()
+    if "-" not in spec:
+        raise ValueError("Malformed byte range.")
+    start_text, end_text = (part.strip() for part in spec.split("-", 1))
+    if start_text == "":
+        if not end_text:
+            raise ValueError("Malformed suffix range.")
+        suffix = int(end_text)
+        if suffix <= 0 or total <= 0:
+            raise ValueError("Invalid suffix range.")
+        start = max(total - suffix, 0)
+        end = total - 1
+    else:
+        start = int(start_text)
+        end = int(end_text) if end_text else total - 1
+    if total <= 0 or start < 0 or end < start or start >= total:
+        raise ValueError("Range is not satisfiable.")
+    return start, min(end, total - 1)
 
-    Supabase Storage is preferred when configured; the in-memory copy keeps
-    previews working while storage is unavailable or unconfigured.
-    """
+
+def _serve_document_pdf(
+    document_id: str,
+    request: Request,
+    service: MemoryService,
+    identity: Identity,
+) -> Response:
     try:
         data = service.get_pdf(document_id, identity)
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
     except MemoryError as exc:
         logger.warning("Could not load the PDF for %s: %s", document_id, exc)
         data = None
     if not data:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
-            detail=f"No PDF is stored for document {document_id}.",
+            detail=f"The original PDF for document {document_id} is missing from the server.",
         )
+    payload = bytes(data)
+    total = len(payload)
+    headers = {
+        "Cache-Control": "private, max-age=3600",
+        "Content-Disposition": 'inline; filename="document.pdf"',
+        "Accept-Ranges": "bytes",
+    }
+    range_header = request.headers.get("range")
+    if range_header:
+        try:
+            start, end = _parse_byte_range(range_header, total)
+        except ValueError as exc:
+            raise HTTPException(
+                status_code=status.HTTP_416_REQUESTED_RANGE_NOT_SATISFIABLE,
+                detail=str(exc),
+                headers={"Content-Range": f"bytes */{total}"},
+            ) from exc
+        chunk = payload[start : end + 1]
+        headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+        headers["Content-Length"] = str(len(chunk))
+        return Response(
+            content=chunk,
+            status_code=status.HTTP_206_PARTIAL_CONTENT,
+            media_type="application/pdf",
+            headers=headers,
+        )
+    headers["Content-Length"] = str(total)
     return Response(
-        content=data,
+        content=payload,
         media_type="application/pdf",
-        headers={
-            "Cache-Control": "private, max-age=3600",
-            "Content-Disposition": 'inline; filename="document.pdf"',
-        },
+        headers=headers,
     )
+
+
+@router.get(
+    "/{document_id}/file",
+    summary="Stream the original uploaded PDF (with range support)",
+    response_class=Response,
+)
+def get_document_file(
+    document_id: str,
+    request: Request,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> Response:
+    """Serve the original PDF from permanent Supabase Storage."""
+    return _serve_document_pdf(document_id, request, service, identity)
+
+
+@router.get(
+    "/{document_id}/pdf",
+    summary="Stream the original uploaded PDF (legacy alias)",
+    response_class=Response,
+    include_in_schema=False,
+)
+def get_document_pdf(
+    document_id: str,
+    request: Request,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> Response:
+    """Backward-compatible alias for ``GET /api/documents/{id}/file``."""
+    return _serve_document_pdf(document_id, request, service, identity)
+
+
+@router.post(
+    "/{document_id}/file",
+    response_model=DocumentFileRestoreResponse,
+    summary="Re-upload the original PDF for an existing document",
+)
+@router.post(
+    "/{document_id}/restore",
+    response_model=DocumentFileRestoreResponse,
+    include_in_schema=False,
+)
+@router.post(
+    "/{document_id}/pdf",
+    response_model=DocumentFileRestoreResponse,
+    include_in_schema=False,
+)
+async def restore_document_file(
+    document_id: str,
+    file: Annotated[UploadFile, File()],
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> DocumentFileRestoreResponse:
+    """Attach a replacement PDF to an existing document id.
+
+    Pages, reading progress, highlights, bookmarks and chats are left intact.
+    """
+    filename = Path(file.filename or "restore.pdf").name
+    if Path(filename).suffix.lower() not in PDF_SUFFIXES:
+        raise HTTPException(
+            status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+            detail="Only PDF files can be restored.",
+        )
+    data = await file.read()
+    settings = get_settings()
+    if len(data) > settings.max_upload_bytes:
+        limit_mb = settings.max_upload_bytes // (1024 * 1024)
+        raise HTTPException(
+            status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+            detail=(
+                f"File exceeds the {limit_mb} MB limit "
+                "(Supabase Storage Free-tier single-file maximum is 50 MB)."
+            ),
+        )
+    cover_bytes: bytes | None = None
+    try:
+        fast = parser.extract_pdf_fast(data)
+        cover_bytes = fast.cover_bytes
+    except parser.ParserError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    try:
+        result = service.restore_pdf(
+            document_id,
+            data,
+            identity=identity,
+            cover_bytes=cover_bytes,
+        )
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+    return DocumentFileRestoreResponse(**result)
 
 
 @router.patch(
@@ -676,6 +857,14 @@ def _normalized_document(
     for key in ("created_at", "updated_at", "last_opened_at"):
         if row.get(key) in ("", 0):
             row[key] = None
+    raw_storage_path = row.get("storage_path") or row.get("pdf_path") or None
+    row["storage_path"] = raw_storage_path
+    raw_available = row.get("file_available")
+    if isinstance(raw_available, bool):
+        row["file_available"] = raw_available
+    else:
+        # Older schemas had no file_available column; infer from a path.
+        row["file_available"] = bool(raw_storage_path)
     return row
 
 

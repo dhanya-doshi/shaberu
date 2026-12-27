@@ -32,13 +32,19 @@ import {
   normalizePageText,
   selectionPageRange,
 } from "@/lib/annotations";
-import { getRequestHeaders } from "@/lib/identity";
+import {
+  ApiError,
+  errorMessage,
+  fetchDocumentPdfBlob,
+  restoreDocumentPdf,
+} from "@/lib/api";
+import { getPdfBlob, savePdfBlob } from "@/lib/pdf-blob-cache";
 import {
   getActiveWord,
   subscribeActiveWord,
   type ActiveWordPosition,
 } from "@/lib/word-highlight";
-import type { Highlight } from "@/lib/types";
+import type { Highlight, RestorePdfResponse } from "@/lib/types";
 
 // The worker is bundled by Next so the reader renders real PDF pages without a
 // CDN (which would break offline/PWA use and strict CSP deployments).
@@ -792,6 +798,10 @@ export interface PdfViewerProps {
   onVisiblePageChange?: (page: number) => void;
   /** The user deliberately scrolled the spoken line out of view. */
   onSuspensionChange?: (suspended: boolean) => void;
+  /** Server-reported availability of the original PDF (false = legacy missing). */
+  fileAvailable?: boolean;
+  /** Called after a missing PDF was re-uploaded onto the existing document id. */
+  onRestored?: (result: RestorePdfResponse) => void;
 }
 
 export function PdfViewer({
@@ -811,6 +821,8 @@ export function PdfViewer({
   onTextSelect,
   onVisiblePageChange,
   onSuspensionChange,
+  fileAvailable = true,
+  onRestored,
 }: PdfViewerProps) {
   const { settings: appearance } = useAppearance();
   const pdfThemeClass = resolvePdfThemeClass(
@@ -839,6 +851,10 @@ export function PdfViewer({
   const [source, setSource] = useState<ArrayBuffer | null>(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [missingFile, setMissingFile] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
   const [documentProxy, setDocumentProxy] = useState<PdfDocumentProxy | null>(null);
   const [numPages, setNumPages] = useState(0);
   /**
@@ -900,6 +916,8 @@ export function PdfViewer({
     setSource(null);
     setLoading(true);
     setError(null);
+    setMissingFile(false);
+    setRestoreError(null);
     setDocumentProxy(null);
     setNumPages(0);
     setPageSizes(null);
@@ -918,45 +936,99 @@ export function PdfViewer({
       trackRef.current.scrollLeft = 0;
     }
 
-    const options: RequestInit = withAuth
-      ? { headers: getRequestHeaders(), cache: "no-store" }
-      : { cache: "force-cache" };
-
     const target = requestPath(url);
-    fetch(url, options)
-      .then((response) => {
-        if (!response.ok) {
-          throw new Error(
-            response.status === 404
-              ? `GET ${target} → HTTP 404: The original PDF is not stored for this document.`
-              : `GET ${target} → HTTP ${response.status}: Could not load the PDF.`,
-          );
+    const applyBuffer = (buffer: ArrayBuffer) => {
+      if (cancelled) return;
+      setSource(buffer);
+      setError(null);
+      setMissingFile(false);
+      setLoading(false);
+    };
+    const load = async () => {
+      // Cache-first: raw PDF bytes live in IndexedDB keyed by document.id, so
+      // Document View opens instantly even offline or while Render wakes.
+      try {
+        const cached = await getPdfBlob(documentId);
+        if (cached) {
+          const buffer = await cached.arrayBuffer();
+          applyBuffer(buffer);
+          return;
         }
-        return response.arrayBuffer();
-      })
-      .then((buffer) => {
-        if (!cancelled) {
-          setSource(buffer);
+      } catch {
+        // Cache unavailable/corrupt: fall through to the network.
+      }
+      if (cancelled) return;
+      // The server already told us the original PDF is gone and there is no
+      // cached copy on this device: show the restore banner right away.
+      if (fileAvailable === false) {
+        setMissingFile(true);
+        setLoading(false);
+        return;
+      }
+      try {
+        const blob = await fetchDocumentPdfBlob(documentId, {
+          url,
+          withAuth,
+        });
+        if (cancelled) return;
+        // Cache on first successful download for instant offline reopening.
+        void savePdfBlob(documentId, blob);
+        const buffer = await blob.arrayBuffer();
+        applyBuffer(buffer);
+      } catch (cause) {
+        if (cancelled) return;
+        if (cause instanceof ApiError && cause.status === 404) {
+          setMissingFile(true);
+          setError(null);
           setLoading(false);
+          return;
         }
-      })
-      .catch((cause: unknown) => {
-        if (!cancelled) {
-          const message =
-            cause instanceof Error ? cause.message : "Could not load the PDF.";
-          setError(
-            message.startsWith("GET ")
-              ? message
-              : `GET ${target} → network error: ${message}`,
-          );
-          setLoading(false);
-        }
-      });
+        const message =
+          cause instanceof Error ? cause.message : "Could not load the PDF.";
+        setError(
+          message.startsWith("GET ")
+            ? message
+            : `GET ${target} → network error: ${message}`,
+        );
+        setLoading(false);
+      }
+    };
+    void load();
 
     return () => {
       cancelled = true;
     };
-  }, [url, withAuth, documentId, docKey]);
+  }, [url, withAuth, documentId, docKey, fileAvailable]);
+
+  // ---- Restore missing original PDF ------------------------------------------
+  const handleRestoreFile = useCallback(
+    async (file: File) => {
+      setRestoreBusy(true);
+      setRestoreError(null);
+      try {
+        const result = await restoreDocumentPdf(documentId, file);
+        await savePdfBlob(documentId, file);
+        const buffer = await file.arrayBuffer();
+        setMissingFile(false);
+        setRestoreError(null);
+        setError(null);
+        setLoading(false);
+        setDocumentProxy(null);
+        setNumPages(0);
+        setPageSizes(null);
+        setSingleSize(null);
+        setVerticalWindow(null);
+        setSwipeWindow(null);
+        setSource(buffer);
+        onRestored?.(result);
+      } catch (cause) {
+        setRestoreError(errorMessage(cause));
+      } finally {
+        setRestoreBusy(false);
+      }
+    },
+    [documentId, onRestored],
+  );
 
   // ---- Shell measurement -----------------------------------------------------
   useEffect(() => {
@@ -1582,6 +1654,54 @@ export function PdfViewer({
     return () => window.cancelAnimationFrame(frame);
   }, [searchTerm, pageNumber, viewMode]);
 
+  const missingPdfBanner = (
+    <div
+      data-pdf-missing-banner=""
+      role="status"
+      className="mx-auto my-6 w-full max-w-md rounded-2xl border border-ochre/40 bg-ochre/10 px-4 py-5 text-center"
+    >
+      <p className="text-sm font-medium text-ochre">
+        Original PDF missing from server — re-upload to restore Document View
+      </p>
+      <p className="mt-1.5 text-xs leading-relaxed text-white/50">
+        Highlights, bookmarks and reading progress are safe. Clean Text View
+        stays available while the file is missing.
+      </p>
+      {restoreBusy && (
+        <p className="mt-2 font-mono text-[10px] uppercase tracking-[0.16em] text-white/45">
+          Restoring original PDF…
+        </p>
+      )}
+      {restoreError && (
+        <p role="alert" className="mt-2 text-xs text-red-300">
+          {restoreError}
+        </p>
+      )}
+      <input
+        ref={restoreInputRef}
+        type="file"
+        accept=".pdf,application/pdf"
+        className="sr-only"
+        aria-label="Choose PDF to restore"
+        disabled={restoreBusy}
+        onChange={(event) => {
+          const file = event.target.files?.[0] ?? null;
+          event.target.value = "";
+          if (file) void handleRestoreFile(file);
+        }}
+      />
+      <button
+        type="button"
+        className="btn-primary mt-3 rounded-full"
+        disabled={restoreBusy}
+        aria-busy={restoreBusy}
+        onClick={() => restoreInputRef.current?.click()}
+      >
+        Restore PDF
+      </button>
+    </div>
+  );
+
   if (error && viewMode !== "vertical") {
     return (
       <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
@@ -1646,7 +1766,11 @@ export function PdfViewer({
         role="group"
         aria-label={`PDF page ${pageNumber}${numPages ? ` of ${numPages}` : ""}`}
       >
-        {loading || !source ? (
+        {missingFile ? (
+          <div className="flex h-full w-full items-center justify-center px-2">
+            {missingPdfBanner}
+          </div>
+        ) : loading || !source ? (
           <div className="flex h-full w-full items-center justify-center px-2">
             <span
               className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
@@ -1711,19 +1835,23 @@ export function PdfViewer({
           className="reader-pdf-scroll min-h-0 h-full w-full flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-2 pt-2"
           style={{ WebkitOverflowScrolling: "touch" }}
         >
-          {error ? (
-            <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
-              {error}
-            </div>
-          ) : loading || !source ? (
-            renderLoading("Loading PDF…")
+          {missingFile ? (
+            missingPdfBanner
           ) : (
-            <Document
-              file={file}
-              onLoadSuccess={handleDocLoad}
-              onLoadError={() => setError("Could not render this PDF.")}
-              loading={null}
-            >
+            <>
+              {error ? (
+                <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
+                  {error}
+                </div>
+              ) : loading || !source ? (
+                renderLoading("Loading PDF…")
+              ) : (
+                <Document
+                  file={file}
+                  onLoadSuccess={handleDocLoad}
+                  onLoadError={() => setError("Could not render this PDF.")}
+                  loading={null}
+                >
               {verticalGeometry ? (
                 <div
                   className="relative mx-auto w-full"
@@ -1772,10 +1900,12 @@ export function PdfViewer({
                     );
                   })}
                 </div>
-              ) : (
-                renderLoading("Preparing continuous view…")
+                  ) : (
+                    renderLoading("Preparing continuous view…")
+                  )}
+                </Document>
               )}
-            </Document>
+            </>
           )}
         </div>
       </div>
@@ -1793,7 +1923,11 @@ export function PdfViewer({
       role="group"
       aria-label={`PDF page ${pageNumber}${numPages ? ` of ${numPages}` : ""}`}
     >
-      {loading || !source ? (
+      {missingFile ? (
+        <div className="flex h-full w-full items-center justify-center px-2">
+          {missingPdfBanner}
+        </div>
+      ) : loading || !source ? (
         renderLoading("Loading PDF…")
       ) : (
         <Document

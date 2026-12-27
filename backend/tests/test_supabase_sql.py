@@ -34,7 +34,11 @@ REQUIRED_TABLES = [
 
 def _read_migrations() -> str:
     parts = []
-    for name in ("011_rls_grants.sql", "012_voice_chunk_grants_rls.sql"):
+    for name in (
+        "011_rls_grants.sql",
+        "012_voice_chunk_grants_rls.sql",
+        "013_private_pdf_storage.sql",
+    ):
         path = SUPABASE_DIR / "migrations" / name
         assert path.exists(), f"missing migration file {path}"
         parts.append(path.read_text(encoding="utf-8"))
@@ -129,3 +133,33 @@ def test_library_policies_key_on_auth_uid() -> None:
         assert f"{child}.document_id" in lowered, (
             f"{child} must be scoped through its parent document"
         )
+
+
+def test_private_pdf_bucket_and_storage_columns() -> None:
+    """Migration 013 makes the bucket private, caps objects at 50 MB, and
+    records storage_path + file_available on documents."""
+    bucket_pattern = re.compile(
+        r"insert\s+into\s+storage\.buckets[^;]*'documents'[^;]*;",
+        re.IGNORECASE | re.DOTALL,
+    )
+    for sql in (MIGRATIONS, SCHEMA):
+        lowered = sql.lower()
+        assert "storage_path" in lowered
+        assert "file_available" in lowered
+        assert "52428800" in lowered
+        assert "file_size_limit" in lowered
+        matches = bucket_pattern.findall(sql)
+        assert matches, "missing documents bucket definition"
+        bucket_block = matches[-1].lower()
+        assert "false" in bucket_block, "documents bucket must be private"
+        assert ", true" not in bucket_block, "documents bucket must not be public"
+
+
+def test_storage_objects_policies_scoped_to_owner_or_service_role() -> None:
+    lowered = MIGRATIONS.lower()
+    for action in ("select", "insert", "update", "delete"):
+        marker = f"create policy shaberu_documents_storage_{action} on storage.objects"
+        assert marker in lowered, f"missing storage.objects {action} policy"
+    assert "auth.role() = 'service_role'" in lowered
+    assert "storage.foldername(name)" in lowered
+    assert "bucket_id = 'documents'" in lowered

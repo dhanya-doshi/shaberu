@@ -181,7 +181,7 @@ function DocumentCardBase({
           {isPdf ? (
             <DocumentCover
               document={document}
-              pdfUrl={docId ? `/api/documents/${docId}/pdf` : null}
+              pdfUrl={docId ? `/api/documents/${docId}/file` : null}
               durationLabel={durationLabel}
               className="document-cover"
             />

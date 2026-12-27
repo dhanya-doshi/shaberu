@@ -116,6 +116,23 @@ class DocumentSummary(BaseModel):
         default=None,
         description="URL for the rendered page-1 cover image when one is stored",
     )
+    storage_path: str | None = Field(
+        default=None,
+        description="Object path of the original PDF inside the documents bucket",
+    )
+    file_available: bool = Field(
+        default=False,
+        description="Whether the original PDF file is expected to exist in Storage",
+    )
+
+
+class DocumentFileRestoreResponse(BaseModel):
+    """Result of re-attaching an original PDF to an existing document."""
+
+    document_id: str
+    storage_path: str | None = None
+    file_available: bool = True
+    pdf_url: str | None = None
 
 
 class RenameRequest(BaseModel):

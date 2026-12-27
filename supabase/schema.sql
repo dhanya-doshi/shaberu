@@ -31,6 +31,8 @@ alter table public.documents
     add column if not exists toc jsonb not null default '[]'::jsonb,
     add column if not exists pdf_path text,
     add column if not exists cover_path text,
+    add column if not exists storage_path text,
+    add column if not exists file_available boolean not null default false,
     add column if not exists updated_at timestamptz not null default now();
 
 -- Word documents join the source types accepted by the parser.
@@ -236,10 +238,88 @@ insert into storage.buckets (id, name, public)
 values ('voice-samples', 'voice-samples', true)
 on conflict (id) do update set public = true;
 
--- Original PDFs rendered by the reader.
-insert into storage.buckets (id, name, public)
-values ('documents', 'documents', true)
-on conflict (id) do update set public = true;
+-- Original PDFs rendered by the reader (private bucket, 50 MB Free-tier cap).
+insert into storage.buckets (id, name, public, file_size_limit, allowed_mime_types)
+values (
+    'documents',
+    'documents',
+    false,
+    52428800,
+    array['application/pdf', 'image/webp']
+)
+on conflict (id) do update
+set public = false,
+    file_size_limit = 52428800,
+    allowed_mime_types = array['application/pdf', 'image/webp'];
+
+update public.documents
+set storage_path = pdf_path
+where storage_path is null
+  and pdf_path is not null;
+
+update public.documents
+set file_available = true
+where file_available = false
+  and coalesce(storage_path, pdf_path) is not null;
+
+-- ---------------------------------------------------------------------------
+-- storage.objects policies for the private ``documents`` bucket (migration
+-- 013). Objects live at ``{owner_id}/{document_id}.pdf``; only the owner's
+-- folder or the backend's service_role key may touch them.
+-- ---------------------------------------------------------------------------
+drop policy if exists shaberu_documents_storage_select on storage.objects;
+create policy shaberu_documents_storage_select on storage.objects
+    for select to authenticated, service_role
+    using (
+        bucket_id = 'documents'
+        and (
+            auth.role() = 'service_role'
+            or (storage.foldername(name))[1] = auth.uid()::text
+            or owner = auth.uid()
+        )
+    );
+
+drop policy if exists shaberu_documents_storage_insert on storage.objects;
+create policy shaberu_documents_storage_insert on storage.objects
+    for insert to authenticated, service_role
+    with check (
+        bucket_id = 'documents'
+        and (
+            auth.role() = 'service_role'
+            or (storage.foldername(name))[1] = auth.uid()::text
+        )
+    );
+
+drop policy if exists shaberu_documents_storage_update on storage.objects;
+create policy shaberu_documents_storage_update on storage.objects
+    for update to authenticated, service_role
+    using (
+        bucket_id = 'documents'
+        and (
+            auth.role() = 'service_role'
+            or (storage.foldername(name))[1] = auth.uid()::text
+            or owner = auth.uid()
+        )
+    )
+    with check (
+        bucket_id = 'documents'
+        and (
+            auth.role() = 'service_role'
+            or (storage.foldername(name))[1] = auth.uid()::text
+        )
+    );
+
+drop policy if exists shaberu_documents_storage_delete on storage.objects;
+create policy shaberu_documents_storage_delete on storage.objects
+    for delete to authenticated, service_role
+    using (
+        bucket_id = 'documents'
+        and (
+            auth.role() = 'service_role'
+            or (storage.foldername(name))[1] = auth.uid()::text
+            or owner = auth.uid()
+        )
+    );
 
 -- ---------------------------------------------------------------------------
 -- Explicit grants + row level security (see migrations/011_rls_grants.sql).

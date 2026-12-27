@@ -17,6 +17,10 @@ import { KittenAutoRetryToggle } from "@/components/kitten-auto-retry-toggle";
 import { ReportIssueButton } from "@/components/report-issue";
 import { Toggle } from "@/components/toggle";
 import {
+  clearPdfBlobCache,
+  getPdfBlobCacheStats,
+} from "@/lib/pdf-blob-cache";
+import {
   DEFAULT_AUTO_SKIP_OVERRIDES,
   readGlobalAutoSkipOverrides,
   writeGlobalAutoSkipOverrides,
@@ -222,6 +226,9 @@ export function AppearanceSettingsPanel({
   const [autoSkipDefaults, setAutoSkipDefaults] = useState<AutoSkipOverrides>(
     () => ({ ...DEFAULT_AUTO_SKIP_OVERRIDES }),
   );
+  const [pdfCacheBytes, setPdfCacheBytes] = useState<number | null>(null);
+  const [pdfCacheBusy, setPdfCacheBusy] = useState(false);
+  const [pdfCacheMessage, setPdfCacheMessage] = useState<string | null>(null);
 
   useEffect(() => {
     setColorDraft(settings.cursorColor);
@@ -230,6 +237,33 @@ export function AppearanceSettingsPanel({
   useEffect(() => {
     setAutoSkipDefaults(readGlobalAutoSkipOverrides());
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    getPdfBlobCacheStats()
+      .then((stats) => {
+        if (!cancelled) setPdfCacheBytes(stats.totalBytes);
+      })
+      .catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  const handleClearPdfCache = async () => {
+    setPdfCacheBusy(true);
+    setPdfCacheMessage(null);
+    try {
+      await clearPdfBlobCache();
+      const stats = await getPdfBlobCacheStats();
+      setPdfCacheBytes(stats.totalBytes);
+      setPdfCacheMessage("Offline PDF cache cleared.");
+    } catch {
+      setPdfCacheMessage("Could not clear the offline PDF cache.");
+    } finally {
+      setPdfCacheBusy(false);
+    }
+  };
 
   const changeAutoSkipDefaults = (next: AutoSkipOverrides) => {
     setAutoSkipDefaults(writeGlobalAutoSkipOverrides(next));
@@ -525,6 +559,34 @@ export function AppearanceSettingsPanel({
         </p>
         <div className="mt-2.5 rounded-xl border border-line bg-white/[0.02] px-3 py-2">
           <KittenAutoRetryToggle />
+        </div>
+      </section>
+
+      <section aria-label="Offline PDF cache" className="border-t border-line pt-4">
+        <h3 className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/45">
+          Offline PDFs
+        </h3>
+        <p className="mt-1.5 text-[10px] leading-relaxed text-white/45">
+          Original PDFs are cached on this device (up to 250 MB) so Document
+          View opens instantly, even offline or while the server wakes up.
+          {pdfCacheBytes !== null
+            ? ` Currently using ${(pdfCacheBytes / (1024 * 1024)).toFixed(1)} MB.`
+            : ""}
+        </p>
+        <div className="mt-2.5 flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            className="btn-ghost px-3 py-2 text-xs"
+            disabled={pdfCacheBusy}
+            onClick={() => void handleClearPdfCache()}
+          >
+            Clear offline PDF cache
+          </button>
+          {pdfCacheMessage && (
+            <span role="status" className="text-[11px] text-white/50">
+              {pdfCacheMessage}
+            </span>
+          )}
         </div>
       </section>
 

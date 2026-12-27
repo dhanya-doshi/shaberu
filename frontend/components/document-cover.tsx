@@ -104,7 +104,7 @@ export function DocumentCover({
           return;
         }
       }
-      const target = pdfUrl ?? (docId ? `/api/documents/${docId}/pdf` : null);
+      const target = pdfUrl ?? (docId ? `/api/documents/${docId}/file` : null);
       if (!target) {
         if (!cancelled) setStage("fallback");
         return;
