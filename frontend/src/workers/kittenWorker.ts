@@ -77,6 +77,59 @@ let runtime: Awaited<ReturnType<typeof createBrowserKittenTts>> | null = null;
 const activeRequests = new Map<number, AbortController>();
 let ortSessionPatched = false;
 
+/**
+ * The session options actually handed to `ort.InferenceSession.create` by the
+ * SDK (after our patch merges them). Captured at init time so the main thread
+ * can prove — and report — that `graphOptimizationLevel: "all"` really
+ * reached the ONNX Runtime session instead of being silently dropped.
+ */
+let appliedSessionOptions: {
+  graphOptimizationLevel: string | null;
+  executionProviders: string[];
+} = { graphOptimizationLevel: null, executionProviders: [] };
+
+/** Per-synthesis inference timing accumulator (see `synthesize` handler). */
+interface RunTiming {
+  /** Sum of every `session.run` duration (the actual ONNX inference). */
+  inferMs: number;
+  /** Number of `session.run` calls (one per model chunk). */
+  runs: number;
+  /** When the first `session.run` started relative to the worker clock. */
+  firstRunStartedAt: number | null;
+}
+let currentRunTiming: RunTiming | null = null;
+
+/**
+ * Phase split for one synthesis, measured in-worker:
+ * - `phonemizeMs`: from request start until the first `session.run` begins
+ *   (text cleaning, phonemization, and feed building).
+ * - `inferMs`: the sum of all `session.run` durations (ONNX WASM inference).
+ * - `postMs`: everything after inference (model-audio trim + segment concat).
+ */
+function buildSynthesisTiming(
+  startedAt: number,
+  timing: RunTiming,
+): {
+  phonemizeMs: number;
+  inferMs: number;
+  postMs: number;
+  totalMs: number;
+  runs: number;
+} {
+  const totalMs = Math.max(Date.now() - startedAt, 0);
+  const inferMs = Math.round(Math.max(timing.inferMs, 0));
+  const firstRunOffset =
+    timing.firstRunStartedAt === null
+      ? totalMs
+      : Math.max(0, timing.firstRunStartedAt - startedAt);
+  const phonemizeMs = Math.max(
+    0,
+    Math.min(Math.round(firstRunOffset), Math.max(totalMs - inferMs, 0)),
+  );
+  const postMs = Math.max(0, totalMs - inferMs - phonemizeMs);
+  return { phonemizeMs, inferMs, postMs, totalMs, runs: timing.runs };
+}
+
 interface IncomingMessage {
   id?: number;
   type?: string;
@@ -156,6 +209,9 @@ workerScope.addEventListener("message", async (event: MessageEvent) => {
         if (!ortSessionPatched) {
           // @biwills/kittentts only passes `executionProviders` to ORT; merge
           // the full graph optimization level so wasm kernels get fused.
+          // Every `create` call is captured (proving the options actually
+          // reached the session) and every session's `run` is wrapped so the
+          // synthesize handler can report real phonemize/infer/post timings.
           const sessionClass = ort.InferenceSession as unknown as {
             create: (
               model: unknown,
@@ -166,12 +222,53 @@ workerScope.addEventListener("message", async (event: MessageEvent) => {
           sessionClass.create = (
             model: unknown,
             sessionOptions?: Record<string, unknown>,
-          ) =>
-            originalCreate(model, {
+          ) => {
+            const merged: Record<string, unknown> = {
               graphOptimizationLevel: "all",
               ...(sessionOptions ?? {}),
               executionProviders: ["wasm"],
+            };
+            appliedSessionOptions = {
+              graphOptimizationLevel:
+                typeof merged.graphOptimizationLevel === "string"
+                  ? merged.graphOptimizationLevel
+                  : null,
+              executionProviders: Array.isArray(merged.executionProviders)
+                ? merged.executionProviders.map((provider) => String(provider))
+                : [],
+            };
+            return Promise.resolve(
+              originalCreate(model, merged),
+            ).then((session) => {
+              const runnable = session as {
+                run?: (
+                  feeds: unknown,
+                  fetches?: unknown,
+                ) => Promise<unknown>;
+              };
+              if (runnable && typeof runnable.run === "function") {
+                const originalRun = runnable.run.bind(runnable);
+                runnable.run = async (feeds: unknown, fetches?: unknown) => {
+                  const startedAt = Date.now();
+                  if (
+                    currentRunTiming &&
+                    currentRunTiming.firstRunStartedAt === null
+                  ) {
+                    currentRunTiming.firstRunStartedAt = startedAt;
+                  }
+                  try {
+                    return await originalRun(feeds, fetches);
+                  } finally {
+                    if (currentRunTiming) {
+                      currentRunTiming.inferMs += Date.now() - startedAt;
+                      currentRunTiming.runs += 1;
+                    }
+                  }
+                };
+              }
+              return session;
             });
+          };
           ortSessionPatched = true;
         }
         runtime = await createBrowserKittenTts({
@@ -210,6 +307,9 @@ workerScope.addEventListener("message", async (event: MessageEvent) => {
             manifestUrl: runtime.manifestUrl,
             modelUrl: runtime.modelUrl,
             voicesUrl: runtime.voicesUrl,
+            // The ONNX session options actually applied by the patched
+            // `InferenceSession.create` (graphOptimizationLevel + providers).
+            sessionOptions: { ...appliedSessionOptions },
           },
         });
         return;
@@ -219,14 +319,27 @@ workerScope.addEventListener("message", async (event: MessageEvent) => {
         const controller = new AbortController();
         if (id !== undefined) activeRequests.set(id, controller);
         const request = (payload ?? {}) as BrowserSynthesisRequest;
+        // Phase timing: phonemize (pre-first-run) / infer (session.run) /
+        // post (trim + concat). The run wrapper fills `currentRunTiming`.
+        const timingState: RunTiming = {
+          inferMs: 0,
+          runs: 0,
+          firstRunStartedAt: null,
+        };
+        currentRunTiming = timingState;
+        const synthStartedAt = Date.now();
         const result = await runtime.synthesize({
           ...request,
           signal: controller.signal,
         });
+        const timing = buildSynthesisTiming(synthStartedAt, timingState);
+        currentRunTiming = null;
         if (id !== undefined) activeRequests.delete(id);
         controller.signal.throwIfAborted();
+        // Timing travels alongside the transferable PCM; the transfer list
+        // still moves only the audio buffers (zero copy preserved).
         workerScope.postMessage(
-          { id, ok: true, result },
+          { id, ok: true, result: { ...result, timing } },
           audioTransferList(result),
         );
         return;

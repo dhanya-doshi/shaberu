@@ -52,9 +52,15 @@ import {
 } from "@/lib/api";
 import {
   preloadLocalTts,
+  prefetchKittenSpeech,
+  resolveSentenceEngine,
   synthesizeChapter,
 } from "@/lib/local-tts";
-import { SHABERU_VOICE_CATALOG } from "@/lib/voices";
+import {
+  prepareKittenPage,
+  warmKittenEngine,
+} from "@/lib/kitten-tts";
+import { SHABERU_VOICE_CATALOG, findVoice } from "@/lib/voices";
 import {
   applyAutoSkip,
   blockSentenceCount,
@@ -1762,7 +1768,25 @@ export function Reader({ book }: { book: DocumentDetail }) {
     // opens. Local WASM is only preloaded after an explicit desktop-only
     // opt-in — phones never download the model automatically.
     preloadLocalTts();
-  }, []);
+    // Speculative KittenTTS warm-up on document open: initialize the engine
+    // from the verified Cache API only (never a surprise download) and
+    // pre-synthesize the first clauses of the active page so the first
+    // neural chunk lands quickly when Play is pressed.
+    const preset = findVoice(voiceId);
+    if (preset && resolveSentenceEngine(preset) === "kitten") {
+      warmKittenEngine();
+      const pageEntry =
+        playbackPageLists.find((entry) => entry.page === displayPage) ??
+        playbackPageLists[0];
+      const readable = (pageEntry?.sentences ?? []).filter((s) => s.trim());
+      if (readable.length > 0) {
+        prefetchKittenSpeech(
+          readable.slice(0, 3).map((text) => ({ text, voiceId })),
+        );
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [book.id]);
 
   useEffect(() => {
     lastReadingActivityRef.current = Date.now();
@@ -2250,6 +2274,70 @@ export function Reader({ book }: { book: DocumentDetail }) {
     ],
   );
 
+  // Batch 13: speculative neural warm-up + one-tap "Prepare this page"
+  // pre-rendering. Only relevant while a KittenTTS voice is selected.
+  const kittenModelVoiceId = useMemo(() => {
+    const preset = findVoice(voiceId);
+    return preset && resolveSentenceEngine(preset) === "kitten"
+      ? preset.voice_id
+      : null;
+  }, [voiceId]);
+  const kittenVoiceSelected = kittenModelVoiceId !== null;
+  const [pagePrep, setPagePrep] = useState<{
+    done: number;
+    total: number;
+  } | null>(null);
+  const pagePrepAbortRef = useRef<AbortController | null>(null);
+  const scrubWarmTimerRef = useRef<number | null>(null);
+
+  /**
+   * Warm the KittenTTS worker from the verified cache and pre-synthesize the
+   * clauses at/after a reading position (document open, or ~250 ms after a
+   * scrub release). Bounded to a few clauses; the worker serializes them.
+   */
+  const warmNeuralForPosition = useCallback(
+    (page: number, sentenceIndex: number) => {
+      if (!kittenModelVoiceId) return;
+      warmKittenEngine();
+      const pageEntry = playbackPageLists.find(
+        (entry) => entry.page === page,
+      );
+      const readable = (pageEntry?.sentences ?? []).filter((s) =>
+        s.trim(),
+      );
+      if (readable.length === 0) return;
+      const start = Math.min(Math.max(sentenceIndex, 0), readable.length - 1);
+      const upcoming = readable.slice(start, start + 4);
+      prefetchKittenSpeech(
+        upcoming.map((text) => ({ text, voiceId })),
+      );
+    },
+    [kittenModelVoiceId, playbackPageLists, voiceId],
+  );
+
+  /** One-tap: render every readable sentence of the active page to cache. */
+  const prepareCurrentPage = useCallback(async () => {
+    if (!kittenModelVoiceId || pagePrepAbortRef.current) return;
+    const controller = new AbortController();
+    pagePrepAbortRef.current = controller;
+    setPagePrep({ done: 0, total: 0 });
+    try {
+      await prepareKittenPage(sentences, kittenModelVoiceId, {
+        signal: controller.signal,
+        onProgress: (done, total) => setPagePrep({ done, total }),
+      });
+    } catch {
+      // Engine failures stay inside the KittenTTS status store.
+    } finally {
+      pagePrepAbortRef.current = null;
+      setPagePrep(null);
+    }
+  }, [kittenModelVoiceId, sentences]);
+
+  const cancelPagePreparation = useCallback(() => {
+    pagePrepAbortRef.current?.abort();
+  }, []);
+
   const clearScrubTimers = useCallback(() => {
     if (scrubKeyTimerRef.current !== null) {
       window.clearTimeout(scrubKeyTimerRef.current);
@@ -2258,6 +2346,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
     if (scrubClearTimerRef.current !== null) {
       window.clearTimeout(scrubClearTimerRef.current);
       scrubClearTimerRef.current = null;
+    }
+    if (scrubWarmTimerRef.current !== null) {
+      window.clearTimeout(scrubWarmTimerRef.current);
+      scrubWarmTimerRef.current = null;
     }
   }, []);
 
@@ -2307,6 +2399,15 @@ export function Reader({ book }: { book: DocumentDetail }) {
         page: preview.page,
         seconds: preview.seconds,
       });
+      // ~250 ms after scrub release: warm the neural worker and
+      // pre-synthesize the clause at the landing position.
+      if (scrubWarmTimerRef.current !== null) {
+        window.clearTimeout(scrubWarmTimerRef.current);
+      }
+      scrubWarmTimerRef.current = window.setTimeout(() => {
+        scrubWarmTimerRef.current = null;
+        warmNeuralForPosition(preview.page, preview.sentenceIndex);
+      }, 250);
       // Keep the preview pinned briefly so the bar doesn't snap backwards
       // before the provider publishes the seeked position.
       if (scrubClearTimerRef.current !== null) {
@@ -2318,7 +2419,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         scrubClearTimerRef.current = null;
       }, 500);
     },
-    [seekToReadingPosition],
+    [seekToReadingPosition, warmNeuralForPosition],
   );
 
   const handleScrubPointerDown = (
@@ -3548,6 +3649,52 @@ export function Reader({ book }: { book: DocumentDetail }) {
               </span>
             </div>
 
+            {/* Batch 13: one-tap "Prepare this page" pre-renderer (KittenTTS
+                voices only) with inline done/total progress + Cancel, and the
+                neural-only buffering indicator ("Buffering neural audio…"). */}
+            {kittenVoiceSelected && (
+              <div className="flex items-center justify-center gap-2 pb-1">
+                {pagePrep ? (
+                  <>
+                    <span
+                      role="status"
+                      aria-live="polite"
+                      className="font-mono text-[10px] tabular-nums text-white/60"
+                    >
+                      Preparing page… {pagePrep.done} / {pagePrep.total}
+                    </span>
+                    <button
+                      type="button"
+                      data-cancel-page-prep
+                      onClick={cancelPagePreparation}
+                      className="inline-flex min-h-7 items-center rounded-full border border-line px-2.5 py-0.5 font-label text-[10px] text-white/60 transition hover:border-ochre/50 hover:text-ochre motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                    >
+                      Cancel
+                    </button>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    data-prepare-page
+                    onClick={() => void prepareCurrentPage()}
+                    className="inline-flex min-h-7 items-center rounded-full border border-accent/40 bg-accent/10 px-2.5 py-0.5 font-label text-[10px] font-semibold text-accent transition hover:bg-accent/20 motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+                  >
+                    Prepare this page
+                  </button>
+                )}
+              </div>
+            )}
+            {player.neuralBuffering && (
+              <p
+                role="status"
+                aria-live="polite"
+                data-neural-buffering
+                className="pb-1 text-center font-mono text-[10px] text-accent motion-safe:animate-pulse"
+              >
+                Buffering neural audio…
+              </p>
+            )}
+
             {/* Controls: evenly spaced primary row on mobile (avatar ·
                 prev/play/next · TOC · speed) with 44px touch targets; on
                 desktop the wrapper dissolves into the single row
@@ -3595,11 +3742,28 @@ export function Reader({ book }: { book: DocumentDetail }) {
                   type="button"
                   onClick={() => void handlePlay()}
                   disabled={player.loading}
-                  aria-label={player.playing ? "Pause" : "Play"}
-                  className="flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50 sm:h-10 sm:w-10"
+                  aria-label={
+                    player.neuralBuffering
+                      ? "Buffering neural audio — press Play to resume"
+                      : player.playing
+                        ? "Pause"
+                        : "Play"
+                  }
+                  className={`flex h-12 w-12 shrink-0 items-center justify-center rounded-full bg-accent transition hover:bg-accent-strong disabled:opacity-50 sm:h-10 sm:w-10 ${
+                    player.neuralBuffering
+                      ? "motion-safe:animate-pulse ring-2 ring-accent/50"
+                      : ""
+                  }`}
                 >
                   {player.loading ? (
                     <span className="h-4 w-4 animate-spin rounded-full border-2 border-white/40 border-t-white" />
+                  ) : player.neuralBuffering && !player.playing ? (
+                    // Gentle breathing pulse while neural-only playback waits
+                    // for the next chunk (never a Browser TTS substitution).
+                    <span
+                      className="h-4 w-4 rounded-full bg-white/80 motion-safe:animate-pulse"
+                      aria-hidden="true"
+                    />
                   ) : player.playing ? (
                     <PauseIcon className="h-5 w-5" />
                   ) : (

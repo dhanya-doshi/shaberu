@@ -4,7 +4,10 @@ import {
   computeKittenNumThreads,
   detectKittenMobile,
   KITTEN_CLAUSE_MAX_WORDS,
+  KITTEN_CLAUSE_MIN_WORDS,
   KITTEN_DESKTOP_THREAD_CAP,
+  KITTEN_FIRST_CLAUSE_MAX_WORDS,
+  KITTEN_FIRST_CLAUSE_MIN_WORDS,
   KITTEN_MOBILE_THREAD_CAP,
   KITTEN_PREFETCH_CLAUSES,
   KITTEN_THREAD_OPTIONS,
@@ -160,9 +163,10 @@ describe("detectKittenMobile", () => {
 });
 
 /**
- * Clause splitting keeps each inference request small (~10–14 words) so the
- * worker can pre-buffer upcoming clauses instead of choking on one giant
- * sentence.
+ * Two-tier clause splitting (Batch 13): the first clause after Play/Seek is
+ * deliberately short (4–7 words) so the first neural audio arrives quickly,
+ * and prefetched follow-ups widen to 12–16 words so the worker needs fewer
+ * inference calls. Each clause stays small enough for the rolling pre-buffer.
  */
 describe("splitKittenClauses", () => {
   it("leaves short sentences as a single clause", () => {
@@ -188,13 +192,41 @@ describe("splitKittenClauses", () => {
     expect(clauses.join(" ")).toBe(long.replace(/\s+/g, " "));
   });
 
-  it("prefers punctuation boundaries for clause breaks", () => {
-    const text =
-      "alpha beta gamma delta epsilon zeta eta theta iota kappa lambda, " +
-      "mu nu xi omicron pi rho sigma tau upsilon phi chi psi omega ";
-    const clauses = splitKittenClauses(text.trim());
+  it("uses a short 4–7 word first clause for a fast start", () => {
+    const long =
+      "the quick brown fox jumps over the lazy dog and then it runs away quickly " +
+      "because the hunter is approaching from the other side of the forest tonight";
+    const clauses = splitKittenClauses(long);
     expect(clauses.length).toBeGreaterThan(1);
-    // The first clause ends on the comma boundary.
+    const firstWords = clauses[0].split(" ").length;
+    expect(firstWords).toBeGreaterThanOrEqual(KITTEN_FIRST_CLAUSE_MIN_WORDS);
+    expect(firstWords).toBeLessThanOrEqual(KITTEN_FIRST_CLAUSE_MAX_WORDS);
+  });
+
+  it("widens prefetched follow-up clauses to 12–16 words", () => {
+    const long =
+      "the quick brown fox jumps over the lazy dog, and then it runs away quickly " +
+      "because the hunter is approaching from the other side of the forest tonight " +
+      "while the trees are shaking in the cold winter wind and the snow begins to fall";
+    const clauses = splitKittenClauses(long);
+    expect(clauses.length).toBeGreaterThanOrEqual(2);
+    for (const clause of clauses.slice(1)) {
+      const words = clause.split(" ").length;
+      // Follow-ups target the 12–16 window (tiny-tail merges may overshoot
+      // by at most two words).
+      expect(words).toBeGreaterThanOrEqual(KITTEN_CLAUSE_MIN_WORDS - 2);
+      expect(words).toBeLessThanOrEqual(KITTEN_CLAUSE_MAX_WORDS + 2);
+    }
+  });
+
+  it("prefers punctuation boundaries for clause breaks", () => {
+    // The comma sits inside the short first-clause window, so the first
+    // clause breaks on it.
+    const text =
+      "alpha beta gamma delta epsilon zeta, eta theta iota kappa lambda mu nu " +
+      "xi omicron pi rho sigma tau upsilon phi chi psi omega";
+    const clauses = splitKittenClauses(text);
+    expect(clauses.length).toBeGreaterThan(1);
     expect(clauses[0].endsWith(",")).toBe(true);
   });
 

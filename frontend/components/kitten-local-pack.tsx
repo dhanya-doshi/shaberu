@@ -12,6 +12,7 @@ import { CheckIcon, DownloadIcon, SparklesIcon } from "@/components/icons";
 import {
   KITTEN_ENGINE_LABEL_ACTIVE,
   describeKittenBadge,
+  describeKittenDiagnostics,
   downloadKittenPack,
   getKittenStatus,
   getPreferredKittenVoice,
@@ -131,13 +132,9 @@ export function KittenLocalPackCard({
     [],
   );
 
-  const diagnostics = `RTF: ${
-    kitten.rtf !== null ? `${kitten.rtf.toFixed(1)}x` : "—"
-  } · Threads: ${kitten.threads ?? "—"} · SIMD: ${
-    kitten.simd === null ? "—" : kitten.simd ? "on" : "off"
-  } · Isolated: ${
-    kitten.isolated === null ? "—" : kitten.isolated ? "yes" : "no"
-  }`;
+  // RTF · Threads · SIMD · Isolated · Phonemize · Infer · Post — the phase
+  // timings are measured in-worker around the ONNX `session.run` calls.
+  const diagnostics = describeKittenDiagnostics(kitten);
 
   const statusChip = (
     <span

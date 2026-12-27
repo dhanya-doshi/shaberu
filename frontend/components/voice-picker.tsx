@@ -30,6 +30,7 @@ import {
   getLocalTtsStatus,
   getLocalWasmOptIn,
   getPreferDeviceEngine,
+  isCloudTtsReady,
   retryLocalKokoro,
   setLocalWasmOptIn,
   setPreferDeviceEngine,
@@ -41,8 +42,24 @@ import { isFemaleVoice } from "@/lib/voice-avatars";
 import {
   createWebSpeechUtterance,
   isWebSpeechSupported,
+  listDeviceVoices,
+  listDeviceVoiceInfos,
   pickWebSpeechLocale,
+  previewDeviceVoice,
+  stopDeviceVoicePreview,
+  subscribeVoicesChanged,
+  getBrowserVoiceUri,
+  setBrowserVoiceUri,
+  type DeviceVoiceGender,
 } from "@/lib/web-speech";
+import {
+  ensureNeuralOnlyPersisted,
+  setNeuralOnlyPreference,
+} from "@/lib/neural-only";
+import {
+  clearTtsAudioCache,
+  getTtsAudioCacheSize,
+} from "@/lib/tts-audio-cache";
 import type { VoicePreset } from "@/lib/types";
 
 const MOBILE_BREAKPOINT = 640;
@@ -55,6 +72,32 @@ const FOCUS_RING =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
 type GenderFilter = "all" | "female" | "male";
+
+/**
+ * Honest background-playback note (exact wording, Batch 13): media playback
+ * survives screen-off and app switching; only swiping the app away stops it.
+ */
+export const BACKGROUND_PLAYBACK_NOTE =
+  "Screen off and app switching stay active via media playback. Swiping the app closed from Recents stops any web app. On Android/HiOS phones, set browser Battery to Unrestricted / Allow background activity.";
+
+/** Gender filter for the Browser TTS (Device Voices) section. */
+type DeviceGenderFilter = "all" | DeviceVoiceGender;
+
+/**
+ * Device voice list, read synchronously from `speechSynthesis.getVoices()`
+ * on mount and refreshed whenever the browser fires `voiceschanged` (Chrome
+ * populates the list only after that event).
+ */
+function useDeviceVoices(): SpeechSynthesisVoice[] {
+  const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  useEffect(() => {
+    setVoices(listDeviceVoices());
+    return subscribeVoicesChanged(() => {
+      setVoices(listDeviceVoices());
+    });
+  }, []);
+  return voices;
+}
 
 /** Single shared preview utterance so a new preview cancels the previous one. */
 let previewUtterance: SpeechSynthesisUtterance | null = null;
@@ -110,6 +153,209 @@ function previewKittenPresetVoice(voice: VoicePreset): void {
   });
 }
 
+/**
+ * "Browser TTS (Device Voices)" section: every voice the device actually
+ * exposes through `window.speechSynthesis.getVoices()`, grouped by
+ * Language/Accent and Gender, with a subtle Offline/Network indicator and a
+ * working ▶ Preview on every row. Selecting a row persists the exact
+ * `voiceURI` (`shaberu_browser_voice_uri`) and playback honors it — a chosen
+ * device voice is never silently substituted.
+ */
+function DeviceVoicesSection({
+  mobile,
+}: {
+  mobile: boolean;
+}) {
+  const deviceVoices = useDeviceVoices();
+  const [language, setLanguage] = useState<string>("all");
+  const [gender, setGender] = useState<DeviceGenderFilter>("all");
+  const [selectedUri, setSelectedUri] = useState<string | null>(null);
+
+  useEffect(() => {
+    setSelectedUri(getBrowserVoiceUri());
+    return () => stopDeviceVoicePreview();
+  }, []);
+
+  const infos = useMemo(
+    () => listDeviceVoiceInfos(deviceVoices),
+    [deviceVoices],
+  );
+  const languageLabels = useMemo(() => {
+    const seen: string[] = [];
+    for (const info of infos) {
+      if (info.languageLabel && !seen.includes(info.languageLabel)) {
+        seen.push(info.languageLabel);
+      }
+    }
+    seen.sort((left, right) => left.localeCompare(right));
+    return seen;
+  }, [infos]);
+
+  const filtered = useMemo(
+    () =>
+      infos.filter((info) => {
+        if (language !== "all" && info.languageLabel !== language) return false;
+        if (gender !== "all" && info.gender !== gender) return false;
+        return true;
+      }),
+    [infos, language, gender],
+  );
+
+  const chooseDeviceVoice = (voiceURI: string) => {
+    setBrowserVoiceUri(voiceURI);
+    setSelectedUri(voiceURI);
+  };
+
+  const genderPills: Array<{ id: DeviceGenderFilter; label: string }> = [
+    { id: "all", label: "All" },
+    { id: "female", label: "Female" },
+    { id: "male", label: "Male" },
+    { id: "device", label: "Device/Other" },
+  ];
+
+  return (
+    <section
+      data-device-voices-section
+      aria-label="Browser TTS (Device Voices)"
+      className="flex flex-col gap-1.5"
+    >
+      <h3 className="font-title text-[11px] font-semibold uppercase tracking-wide text-white/55">
+        Browser TTS (Device Voices)
+      </h3>
+      <p className="font-label text-[9px] leading-snug text-white/40">
+        Voices installed on this device. Pick one and playback keeps using
+        exactly that voice.
+      </p>
+      <div
+        className="flex flex-wrap gap-1"
+        role="group"
+        aria-label="Filter device voices by gender"
+      >
+        {genderPills.map((pill) => {
+          const active = gender === pill.id;
+          return (
+            <button
+              key={pill.id}
+              type="button"
+              aria-pressed={active}
+              onClick={() => setGender(pill.id)}
+              className={`rounded-full px-2.5 py-0.5 font-label text-[9px] transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+                active
+                  ? "bg-accent"
+                  : "border border-line text-white/60 hover:text-white"
+              }`}
+            >
+              {pill.label}
+            </button>
+          );
+        })}
+      </div>
+      {languageLabels.length > 1 && (
+        <HorizontalScrollStrip
+          ariaLabel="Filter device voices by language or accent"
+          className="pb-0.5"
+        >
+          {["all", ...languageLabels].map((value) => {
+            const active = language === value;
+            return (
+              <button
+                key={value}
+                type="button"
+                aria-pressed={active}
+                onClick={() => setLanguage(value)}
+                className={`shrink-0 rounded-full px-2.5 py-0.5 font-label text-[9px] transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+                  active
+                    ? "bg-accent"
+                    : "border border-line text-white/60 hover:text-white"
+                }`}
+              >
+                {value === "all" ? "All languages" : value}
+              </button>
+            );
+          })}
+        </HorizontalScrollStrip>
+      )}
+      {filtered.length === 0 ? (
+        <p className="py-2 text-center font-label text-[9px] text-white/40">
+          {isWebSpeechSupported()
+            ? "No device voices match these filters."
+            : "This browser does not expose Web Speech voices."}
+        </p>
+      ) : (
+        <ul className="flex flex-col gap-1">
+          {filtered.map((info) => {
+            const active = selectedUri === info.voiceURI;
+            return (
+              <li
+                key={info.voiceURI || info.name}
+                className={`flex items-center gap-2 rounded-xl border p-1.5 transition-colors duration-state-change motion-reduce:transition-none ${
+                  active
+                    ? "border-accent bg-accent/10 ring-1 ring-accent"
+                    : "border-line bg-surface-low hover:border-accent/50"
+                }`}
+              >
+                <button
+                  type="button"
+                  onClick={() => chooseDeviceVoice(info.voiceURI)}
+                  aria-pressed={active}
+                  className={`flex min-w-0 flex-1 items-center gap-2 rounded-lg text-left ${FOCUS_RING}`}
+                >
+                  <span className="min-w-0 flex-1">
+                    <span className="flex flex-wrap items-center gap-1.5">
+                      <span className="truncate font-title text-[11px] font-semibold text-white">
+                        {info.name}
+                      </span>
+                      <span
+                        title={
+                          info.localService
+                            ? "Installed on this device — works offline"
+                            : "Synthesized over the network by the browser"
+                        }
+                        className={`shrink-0 rounded-full border px-1.5 py-px font-mono text-[8px] uppercase tracking-wide ${
+                          info.localService
+                            ? "border-line bg-black/30 text-white/50"
+                            : "border-ochre/40 bg-ochre/10 text-ochre"
+                        }`}
+                      >
+                        {info.localService ? "Offline" : "Network"}
+                      </span>
+                    </span>
+                    <span className="mt-0.5 block font-label text-[9px] leading-snug text-white/45">
+                      {info.languageLabel} ·{" "}
+                      {info.gender === "device"
+                        ? "Device"
+                        : info.gender === "female"
+                          ? "Female"
+                          : "Male"}
+                    </span>
+                  </span>
+                  {active && (
+                    <CheckIcon className="h-3.5 w-3.5 shrink-0 text-accent" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  aria-label={`Preview ${info.name}`}
+                  title={`Preview ${info.name} (${info.languageLabel})`}
+                  onClick={() => previewDeviceVoice(info.voice)}
+                  className={`shrink-0 rounded-full border border-line px-1.5 py-0.5 text-[9px] text-white/55 transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none ${FOCUS_RING}`}
+                >
+                  ▶
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+      {mobile && (
+        <p className="font-mono text-[9px] leading-snug text-white/40">
+          {BACKGROUND_PLAYBACK_NOTE}
+        </p>
+      )}
+    </section>
+  );
+}
+
 interface VoicePickerPopoverProps {
   anchorRef: React.RefObject<HTMLElement | null>;
   selectedId: string;
@@ -147,6 +393,8 @@ function VoicePickerPopover({
   const [isMobile, setIsMobile] = useState(false);
   const [mounted, setMounted] = useState(false);
   const [showEngineDetail, setShowEngineDetail] = useState(false);
+  const [neuralOnly, setNeuralOnly] = useState(false);
+  const [cacheBytes, setCacheBytes] = useState(0);
   const panelRef = useRef<HTMLDivElement | null>(null);
   const ttsStatus = useLocalTtsStatus();
   const kittenStatus = useKittenStatus();
@@ -154,7 +402,43 @@ function VoicePickerPopover({
   useLayoutEffect(() => {
     setMounted(true);
     refreshKittenForceOverride();
+    // Persist the pack-aware neural-only default the first time the picker
+    // opens (an explicit earlier choice is never overwritten).
+    setNeuralOnly(ensureNeuralOnlyPersisted());
   }, []);
+
+  // Live size for the "Clear neural audio cache (X MB)" button.
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      getTtsAudioCacheSize()
+        .then((bytes) => {
+          if (active) setCacheBytes(bytes);
+        })
+        .catch(() => undefined);
+    };
+    refresh();
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  // Lazy voice visibility: neural voice cards only appear once their engine
+  // is actually loaded/ready — an unloaded Kokoro or KittenTTS never shows a
+  // playable card that would silently narrate through Browser TTS instead.
+  const kittenPackReady =
+    kittenStatus.state === "ready" && kittenStatus.packInstalled;
+  const kokoroLoaded = ttsStatus.state === "ready" || isCloudTtsReady();
+
+  const toggleNeuralOnly = (next: boolean) => {
+    setNeuralOnly(next);
+    setNeuralOnlyPreference(next);
+  };
+
+  const formatCacheSize = (bytes: number): string =>
+    bytes >= 1024 * 1024
+      ? `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+      : `${Math.round(bytes / 1024)} KB`;
 
   const selectedVoice =
     voices.find((voice) => voice.id === selectedId) ?? null;
@@ -184,9 +468,13 @@ function VoicePickerPopover({
         if (category !== "all" && (voice.category || voice.language) !== category) {
           return false;
         }
+        // Hide neural cards whose engine is not loaded/ready: selecting them
+        // must never silently narrate through a random Browser TTS voice.
+        if (voice.engine === "kitten" && !kittenPackReady) return false;
+        if (voice.engine === "kokoro" && !kokoroLoaded) return false;
         return true;
       }),
-    [voices, gender, category],
+    [voices, gender, category, kittenPackReady, kokoroLoaded],
   );
 
   // Measure the anchor and decide desktop popover vs. mobile sheet, then keep
@@ -283,33 +571,35 @@ function VoicePickerPopover({
 
   const content = (
     <div className="flex min-h-0 flex-col">
-      <div className="flex items-start justify-between gap-2 border-b border-line px-3.5 py-2.5">
-        <div className="flex min-w-0 items-start gap-2">
-          <span className="mt-0.5 flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
+      {/* Slim single-line pinned header: title + engine badge + close. Only
+          this row is `shrink-0`; the entire rest of the picker lives inside
+          one unified scrollable body so mouse-wheel and touch always reach
+          the last voice card (1440×900 laptop and 390×844 phone). */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-line px-3.5 py-2">
+        <div className="flex min-w-0 items-center gap-2">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-lg border border-accent/40 bg-accent/10 text-accent">
             <SparklesIcon className="h-3 w-3" />
           </span>
-          <div className="min-w-0">
-            <h2 className="font-title text-[13px] font-semibold text-white">
-              Choose a voice
-            </h2>
-            <button
-              type="button"
-              onClick={() => setShowEngineDetail((value) => !value)}
-              aria-expanded={showEngineDetail}
-              aria-label={`${engineBadge.label}${
-                engineBadge.reason ? `: ${engineBadge.reason}` : ""
-              }`}
-              title={engineBadge.detail}
-              data-engine-badge={engineBadge.kind}
-              className={`mt-0.5 inline-flex max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[9px] leading-none transition-colors duration-state-change motion-reduce:transition-none ${badgeToneClass} ${FOCUS_RING}`}
-            >
-              <span
-                className={`h-1.5 w-1.5 shrink-0 rounded-full ${badgeDotClass}`}
-                aria-hidden="true"
-              />
-              <span className="truncate">{engineBadge.label}</span>
-            </button>
-          </div>
+          <h2 className="shrink-0 font-title text-[13px] font-semibold text-white">
+            Choose a voice
+          </h2>
+          <button
+            type="button"
+            onClick={() => setShowEngineDetail((value) => !value)}
+            aria-expanded={showEngineDetail}
+            aria-label={`${engineBadge.label}${
+              engineBadge.reason ? `: ${engineBadge.reason}` : ""
+            }`}
+            title={engineBadge.detail}
+            data-engine-badge={engineBadge.kind}
+            className={`inline-flex min-w-0 max-w-full items-center gap-1.5 rounded-full border px-2 py-0.5 font-mono text-[9px] leading-none transition-colors duration-state-change motion-reduce:transition-none ${badgeToneClass} ${FOCUS_RING}`}
+          >
+            <span
+              className={`h-1.5 w-1.5 shrink-0 rounded-full ${badgeDotClass}`}
+              aria-hidden="true"
+            />
+            <span className="truncate">{engineBadge.label}</span>
+          </button>
         </div>
         <button
           type="button"
@@ -321,19 +611,24 @@ function VoicePickerPopover({
         </button>
       </div>
 
-      {showEngineDetailLine && (
-        <p
-          role={engineBadge.kind === "fallback" ? "alert" : "status"}
-          className={`border-b border-line px-3.5 py-1.5 font-mono text-[9px] leading-snug ${
-            engineBadge.kind === "fallback" ? "text-ochre" : "text-white/55"
-          }`}
-          title={engineDetailText}
-        >
-          {engineDetailText}
-        </p>
-      )}
+      {/* One unified scrollable body: engine detail, settings, banners,
+          pack card, filters, voice grid, device voices, and cache tools. */}
+      <div
+        data-voice-picker-body
+        className="hide-scrollbar flex min-h-0 flex-1 flex-col gap-2 overflow-y-auto overscroll-contain touch-pan-y px-3.5 py-2.5"
+      >
+        {showEngineDetailLine && (
+          <p
+            role={engineBadge.kind === "fallback" ? "alert" : "status"}
+            className={`rounded-lg border border-line bg-surface-low px-2.5 py-1.5 font-mono text-[9px] leading-snug ${
+              engineBadge.kind === "fallback" ? "text-ochre" : "text-white/55"
+            }`}
+            title={engineDetailText}
+          >
+            {engineDetailText}
+          </p>
+        )}
 
-      <div className="flex flex-col gap-2 px-3.5 py-2.5">
         <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
           <Toggle
             checked={preferDeviceEngine}
@@ -361,6 +656,21 @@ function VoicePickerPopover({
               {LOCAL_WASM_MOBILE_NOTE}
             </p>
           )}
+        </div>
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <Toggle
+            checked={neuralOnly}
+            onChange={(next) => toggleNeuralOnly(next)}
+            aria-label="Neural voices only (no browser fallback)"
+            label="Neural voices only (no browser fallback)"
+            hint="Pause and buffer instead of swapping in Browser TTS"
+          />
+          <p
+            data-background-playback-note
+            className="mt-1 font-mono text-[9px] leading-snug text-white/45"
+          >
+            {BACKGROUND_PLAYBACK_NOTE}
+          </p>
         </div>
         {/* Slow-device / session-breaker fallback banner: when KittenTTS was
             flagged slow or tripped, offer "Use KittenTTS Anyway" instead of
@@ -429,6 +739,33 @@ function VoicePickerPopover({
         <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
           <KittenAutoRetryToggle />
         </div>
+        {/* Compact lazy-load card: Kokoro-82M cards stay hidden until the
+            desktop WASM engine (or Cloud Neural) is actually loaded, so a
+            Kokoro voice can never silently narrate through Browser TTS. */}
+        {!kokoroLoaded && (
+          <div
+            data-kokoro-not-loaded
+            className="rounded-xl border border-line bg-surface-low px-3 py-2"
+          >
+            <p className="font-title text-[11px] font-semibold text-white">
+              Kokoro-82M (Desktop WASM) · Not loaded
+            </p>
+            <p className="mt-0.5 font-label text-[9px] leading-snug text-white/45">
+              {mobile
+                ? "Desktop-only ~90 MB neural engine — Browser TTS or the local KittenTTS pack narrate on this device."
+                : "In-browser Kokoro-82M (~90 MB, desktop only). Load it to unlock the Kokoro voice cards below."}
+            </p>
+            {!mobile && (
+              <button
+                type="button"
+                onClick={() => onToggleLocalWasm()}
+                className={`mt-1.5 inline-flex min-h-8 items-center rounded-full bg-accent px-2.5 py-1 font-label text-[10px] font-semibold transition hover:opacity-90 motion-reduce:transition-none ${FOCUS_RING}`}
+              >
+                Load &amp; Enable
+              </button>
+            )}
+          </div>
+        )}
         <div className="flex flex-wrap gap-1" role="group" aria-label="Filter by voice">
           {genderPills.map((pill) => {
             const active = gender === pill.id;
@@ -472,9 +809,8 @@ function VoicePickerPopover({
             );
           })}
         </HorizontalScrollStrip>
-      </div>
 
-      <div className="hide-scrollbar grid min-h-0 flex-1 grid-cols-1 content-start gap-1.5 overflow-y-auto px-3.5 pb-3.5 sm:grid-cols-2">
+        <div className="grid grid-cols-1 content-start gap-1.5 sm:grid-cols-2">
         {filtered.map((voice) => {
           const active = voice.id === selectedId;
           const kittenVoice = voice.engine === "kitten";
@@ -572,6 +908,28 @@ function VoicePickerPopover({
             No voices match these filters.
           </p>
         )}
+        </div>
+
+        {/* Browser TTS (Device Voices): real getVoices() list, language/
+            accent + gender filters, Offline/Network badge, per-row preview,
+            and the persisted exact voiceURI choice. */}
+        <DeviceVoicesSection mobile={isMobile} />
+
+        {/* Speed-agnostic neural audio cache tools. */}
+        <button
+          type="button"
+          data-clear-tts-cache
+          onClick={() => {
+            void clearTtsAudioCache().then(() => {
+              getTtsAudioCacheSize()
+                .then(setCacheBytes)
+                .catch(() => undefined);
+            });
+          }}
+          className={`self-start rounded-full border border-line px-2.5 py-1 font-label text-[10px] text-white/55 transition hover:border-ochre/50 hover:text-ochre motion-reduce:transition-none ${FOCUS_RING}`}
+        >
+          Clear neural audio cache ({formatCacheSize(cacheBytes)})
+        </button>
       </div>
     </div>
   );
@@ -592,7 +950,7 @@ function VoicePickerPopover({
         />
         <div
           ref={panelRef}
-          className="absolute inset-x-0 bottom-0 mx-auto flex max-h-[80vh] w-full flex-col overflow-hidden rounded-t-3xl border border-line bg-black"
+          className="absolute inset-x-0 bottom-0 mx-auto flex max-h-[min(82dvh,700px)] w-full flex-col overflow-hidden rounded-t-3xl border border-line bg-black"
         >
           <div className="mx-auto mt-2 h-1 w-10 rounded-full bg-white/20" aria-hidden="true" />
           {content}
@@ -607,7 +965,7 @@ function VoicePickerPopover({
       ref={panelRef}
       role="dialog"
       aria-label="Choose a voice"
-      className="fixed z-[80] hidden w-[min(92vw,440px)] max-h-[26rem] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
+      className="fixed z-[80] hidden w-[min(92vw,440px)] max-h-[min(82dvh,700px)] flex-col overflow-hidden rounded-2xl border border-line bg-black shadow-dock lg:flex"
       style={{
         left: placement?.left ?? VIEWPORT_MARGIN,
         bottom: placement?.bottom ?? 96,

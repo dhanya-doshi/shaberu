@@ -37,6 +37,30 @@ export interface KittenWorkerRuntimeInfo {
   manifestUrl?: string;
   modelUrl?: string;
   voicesUrl?: string;
+  /**
+   * The ONNX session options actually applied by the patched
+   * `InferenceSession.create` — proves `graphOptimizationLevel: "all"` and
+   * `executionProviders: ["wasm"]` really reached the runtime session.
+   */
+  sessionOptions?: {
+    graphOptimizationLevel?: string | null;
+    executionProviders?: string[];
+  };
+}
+
+/**
+ * Per-synthesis phase timing measured inside the worker:
+ * - `phonemizeMs`: text cleaning + phonemization + feed building (before the
+ *   first `session.run`).
+ * - `inferMs`: the sum of all ONNX `session.run` durations.
+ * - `postMs`: model-audio trim + segment concatenation after inference.
+ */
+export interface KittenSynthesisTiming {
+  phonemizeMs: number;
+  inferMs: number;
+  postMs: number;
+  totalMs: number;
+  runs: number;
 }
 
 export interface KittenWorkerClientOptions {

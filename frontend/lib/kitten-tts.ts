@@ -3,6 +3,7 @@ import { stripMarkdownForSpeech } from "./formatting";
 import { makeProportionalWordBoundaries } from "./words";
 import {
   KittenWorkerClient,
+  type KittenSynthesisTiming,
   type KittenWorkerProgressDetails,
   type KittenWorkerRuntimeInfo,
 } from "./kitten-worker-client";
@@ -19,6 +20,16 @@ import {
   KITTEN_SAMPLE_RATE,
   isValidKittenVoice,
 } from "./kitten-voices";
+import {
+  concatKittenClauses,
+  decodePcm16Wav,
+  pcmToWavBlob,
+} from "./pcm-wav";
+import {
+  getTtsAudioBlob,
+  saveTtsAudioBlob,
+  type TtsAudioCacheKeyInput,
+} from "./tts-audio-cache";
 
 /**
  * KittenTTS 0.8 "nano" local voice pack manager.
@@ -102,6 +113,20 @@ export interface KittenTtsStatus {
   simd: boolean | null;
   /** Whether the page was cross-origin isolated (SharedArrayBuffer available). */
   isolated: boolean | null;
+  /**
+   * In-worker phase timings of the latest synthesis (ms): text cleaning +
+   * phonemization before the first ONNX `session.run`, the summed
+   * `session.run` inference time, and the post-inference trim/concat tail.
+   */
+  phonemizeMs: number | null;
+  inferMs: number | null;
+  postMs: number | null;
+  /**
+   * The ONNX `graphOptimizationLevel` actually applied to the runtime
+   * session (captured from the patched `InferenceSession.create`), e.g.
+   * "all" — proves the optimization level is not silently dropped.
+   */
+  graphOptimizationLevel: string | null;
   /** Persisted thread selector choice ("auto" | 1 | 2 | 4). */
   threadPreference: KittenThreadPreference;
   /**
@@ -455,6 +480,10 @@ function initialStatus(): KittenTtsStatus {
     threads: null,
     simd: null,
     isolated: null,
+    phonemizeMs: null,
+    inferMs: null,
+    postMs: null,
+    graphOptimizationLevel: null,
     threadPreference: "auto",
     forceOverride: false,
   };
@@ -513,7 +542,15 @@ interface KittenRawResult {
   sampleRate: number;
   cleanedText: string;
   audio: Float32Array;
+  /** In-worker phase timing (phonemize / infer / post), when reported. */
+  timing?: KittenSynthesisTiming;
 }
+
+/**
+ * Version tag for the cached neural renders. Part of the speed-agnostic
+ * IndexedDB cache key: a model upgrade invalidates old renders automatically.
+ */
+export const KITTEN_MODEL_VERSION = "kitten-nano-0.8-int8";
 
 let client: KittenWorkerClient | null = null;
 let ensurePromise: Promise<KittenTtsStatus> | null = null;
@@ -768,6 +805,10 @@ async function runEnsure(allowDownload: boolean): Promise<KittenTtsStatus> {
     threads: null,
     simd: null,
     isolated: null,
+    phonemizeMs: null,
+    inferMs: null,
+    postMs: null,
+    graphOptimizationLevel: null,
     threadPreference: getKittenThreadPreference(),
     forceOverride: getKittenForceOverride(),
   });
@@ -995,12 +1036,23 @@ async function runWarmUp(
     }
     const rtf = Math.round((elapsedMs / audioMs) * 100) / 100;
     const device = info?.executionProviders?.[0] ?? "wasm";
+    const warmTiming = result?.timing;
     setStatus({
       rtf,
       device,
       threads: typeof info?.numThreads === "number" ? info.numThreads : null,
       simd: typeof info?.simd === "boolean" ? info.simd : null,
       isolated: typeof info?.isolated === "boolean" ? info.isolated : null,
+      graphOptimizationLevel:
+        info?.sessionOptions?.graphOptimizationLevel ?? null,
+      phonemizeMs:
+        typeof warmTiming?.phonemizeMs === "number"
+          ? warmTiming.phonemizeMs
+          : null,
+      inferMs:
+        typeof warmTiming?.inferMs === "number" ? warmTiming.inferMs : null,
+      postMs:
+        typeof warmTiming?.postMs === "number" ? warmTiming.postMs : null,
     });
     if (rtf > SLOW_ENGINE_RTF_THRESHOLD && !getKittenForceOverride()) {
       throw new KittenTtsError(
@@ -1192,12 +1244,50 @@ export function synthesizeKittenSentence(
     if (!spoken.trim()) {
       throw new KittenTtsError("synthesis-failed", "Empty sentence.");
     }
-    const clauses = splitKittenClauses(spoken);
-    if (clauses.length <= 1) {
-      return synthesizeKittenSentenceOnce(spoken, voiceId);
+
+    // Speed-agnostic IndexedDB cache: one rendered 24 kHz WAV per
+    // (voice, model version, normalized text) serves every playback speed.
+    // Reads and writes are best-effort — a miss (or no IndexedDB) simply
+    // synthesizes fresh audio.
+    const cacheInput: TtsAudioCacheKeyInput = {
+      voiceId: String(voiceId ?? "").trim(),
+      modelVersion: KITTEN_MODEL_VERSION,
+      text: spoken,
+    };
+    let cachedBlob: Blob | null = null;
+    try {
+      cachedBlob = await getTtsAudioBlob(cacheInput);
+    } catch {
+      cachedBlob = null;
     }
-    // Long sentences are rendered in ~10–14-word clauses so each inference is
-    // small and the playback pre-buffer can keep the narrator fed.
+    if (cachedBlob) {
+      try {
+        const decoded = decodePcm16Wav(await cachedBlob.arrayBuffer());
+        if (decoded && decoded.pcm.length > 0) {
+          const cachedDurationMs = Math.max(
+            Math.round((decoded.pcm.length / decoded.sampleRate) * 1000),
+            50,
+          );
+          return {
+            kind: "kitten",
+            audio: decoded.pcm,
+            sampleRate: decoded.sampleRate,
+            durationMs: cachedDurationMs,
+            wordBoundaries: makeProportionalWordBoundaries(
+              spoken,
+              cachedDurationMs,
+            ),
+          };
+        }
+      } catch {
+        // Corrupt cache entry: fall through to a fresh synthesis.
+      }
+    }
+
+    const clauses = splitKittenClauses(spoken);
+    // Long sentences are rendered clause-by-clause (short first clause for a
+    // fast start, 12–16 word follow-ups) so each inference is small and the
+    // playback pre-buffer can keep the narrator fed.
     const parts: KittenSpeech[] = [];
     for (const clause of clauses) {
       if (generation !== synthesisGeneration) {
@@ -1208,21 +1298,33 @@ export function synthesizeKittenSentence(
       }
       parts.push(await synthesizeKittenSentenceOnce(clause, voiceId));
     }
-    const totalSamples = parts.reduce(
-      (count, part) => count + part.audio.length,
-      0,
+    const sampleRate = parts[0]?.sampleRate || KITTEN_SAMPLE_RATE;
+    // Controlled breath pacing: edge-trim near-silence (~20 ms pad), ~15 ms
+    // raised-cosine fades, ~40 ms mid-sentence joins, ~150 ms sentence end.
+    // Synthetic/silent test audio trims to nothing — keep the raw join then.
+    const prepared = concatKittenClauses(
+      parts.map((part) => part.audio),
+      sampleRate,
     );
-    const audio = new Float32Array(totalSamples);
-    let offset = 0;
-    for (const part of parts) {
-      audio.set(part.audio, offset);
-      offset += part.audio.length;
+    let audio = prepared;
+    if (audio.length === 0) {
+      const totalSamples = parts.reduce(
+        (count, part) => count + part.audio.length,
+        0,
+      );
+      audio = new Float32Array(totalSamples);
+      let offset = 0;
+      for (const part of parts) {
+        audio.set(part.audio, offset);
+        offset += part.audio.length;
+      }
     }
     const durationMs = Math.max(
-      parts.reduce((total, part) => total + part.durationMs, 0),
+      Math.round((audio.length / sampleRate) * 1000),
       50,
     );
-    const sampleRate = parts[0]?.sampleRate || KITTEN_SAMPLE_RATE;
+    // Cache the finished render (fire-and-forget; quota errors are no-ops).
+    void saveTtsAudioBlob(cacheInput, pcmToWavBlob(audio, sampleRate));
     return {
       kind: "kitten",
       audio,
@@ -1316,6 +1418,19 @@ async function synthesizeKittenSentenceOnce(
     }
     clearKittenNonEnglishRouting();
     const patch: Partial<KittenTtsStatus> = { rtf };
+    // In-worker phase timing (phonemize / infer / post) for the diagnostics
+    // line: RTF · Threads · SIMD · Isolated · Phonemize · Infer · Post.
+    if (result.timing) {
+      if (typeof result.timing.phonemizeMs === "number") {
+        patch.phonemizeMs = result.timing.phonemizeMs;
+      }
+      if (typeof result.timing.inferMs === "number") {
+        patch.inferMs = result.timing.inferMs;
+      }
+      if (typeof result.timing.postMs === "number") {
+        patch.postMs = result.timing.postMs;
+      }
+    }
     if (rtf > SLOW_ENGINE_RTF_THRESHOLD) {
       sustainedSlowCount += 1;
       if (sustainedSlowCount >= SLOW_SUSTAINED_LIMIT && !force) {
@@ -1653,4 +1768,94 @@ export function describeKittenBadge(
     percent: null,
     loadingText: null,
   };
+}
+
+/**
+ * One-line engine diagnostics for the Local Pack card:
+ * `RTF · Threads · SIMD · Isolated · Phonemize · Infer · Post`.
+ *
+ * Phonemize/Infer/Post are measured inside the worker around the ONNX
+ * `session.run` calls, so a slow device can be told apart from a slow
+ * phonemizer or a slow post-processing tail at a glance.
+ */
+export function describeKittenDiagnostics(
+  current: KittenTtsStatus = status,
+): string {
+  const formatMs = (value: number | null): string =>
+    value !== null && Number.isFinite(value) ? `${Math.round(value)} ms` : "—";
+  return (
+    `RTF: ${current.rtf !== null ? `${current.rtf.toFixed(1)}x` : "—"} · ` +
+    `Threads: ${current.threads ?? "—"} · ` +
+    `SIMD: ${current.simd === null ? "—" : current.simd ? "on" : "off"} · ` +
+    `Isolated: ${current.isolated === null ? "—" : current.isolated ? "yes" : "no"} · ` +
+    `Phonemize: ${formatMs(current.phonemizeMs)} · ` +
+    `Infer: ${formatMs(current.inferMs)} · ` +
+    `Post: ${formatMs(current.postMs)}`
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Speculative warm-up + one-tap page pre-rendering (Batch 13)
+// ---------------------------------------------------------------------------
+
+/**
+ * Speculative worker warm-up: initialize the engine from the verified Cache
+ * API only (never downloads mid-read) when a KittenTTS voice is about to be
+ * used — document open, or ~250 ms after a scrub release. Fire-and-forget;
+ * failures stay inside the status store.
+ */
+export function warmKittenEngine(): void {
+  if (status.state === "ready") return;
+  if (typeof window === "undefined" || typeof Worker === "undefined") return;
+  void ensureKittenTts({ allowDownload: false }).catch(() => undefined);
+}
+
+export interface KittenPagePreparation {
+  /** Clauses/sentences successfully rendered + cached. */
+  done: number;
+  /** Total readable sentences on the page. */
+  total: number;
+  cancelled: boolean;
+}
+
+/**
+ * One-tap "Prepare this page": render every readable sentence of the active
+ * page into the speed-agnostic IndexedDB audio cache up front, reporting
+ * inline `done / total` progress. Aborts cleanly via the signal (Cancel);
+ * completed clauses stay cached.
+ */
+export async function prepareKittenPage(
+  sentences: string[],
+  voiceId: string,
+  options: {
+    onProgress?: (done: number, total: number) => void;
+    signal?: AbortSignal;
+  } = {},
+): Promise<KittenPagePreparation> {
+  const cleanVoice = String(voiceId ?? "").trim();
+  if (!isValidKittenVoice(cleanVoice)) {
+    throw new KittenTtsError("unknown-voice", `Unknown KittenTTS voice "${voiceId}".`);
+  }
+  const readable = (sentences ?? []).filter((sentence) =>
+    String(sentence ?? "").trim(),
+  );
+  const total = readable.length;
+  let done = 0;
+  options.onProgress?.(0, total);
+  for (const sentence of readable) {
+    if (options.signal?.aborted) {
+      return { done, total, cancelled: true };
+    }
+    try {
+      await synthesizeKittenSentence(sentence, cleanVoice);
+      done += 1;
+      options.onProgress?.(done, total);
+    } catch (cause) {
+      if (cause instanceof KittenTtsError && cause.code === "cancelled") {
+        return { done, total, cancelled: true };
+      }
+      // A failing sentence never blocks the rest of the page.
+    }
+  }
+  return { done, total, cancelled: Boolean(options.signal?.aborted) };
 }

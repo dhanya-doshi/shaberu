@@ -41,8 +41,17 @@ import {
   isWebSpeechSupported,
   pauseWebSpeech,
   resumeWebSpeech,
+  resumeWebSpeechRobust,
   startWebSpeechWatchdog,
 } from "@/lib/web-speech";
+import {
+  MEDIA_SESSION_ARTIST,
+  buildMediaSessionAlbum,
+  createScreenWakeLock,
+  type ScreenWakeLock,
+  type WakeLockHolder,
+} from "@/lib/dual-audio-player";
+import { isNeuralOnlyEnforced } from "@/lib/neural-only";
 import { DEFAULT_SHABERU_VOICE_ID, isKnownVoice } from "@/lib/voices";
 import { applyAutoSkip, readAutoSkipOverrides } from "@/lib/annotations";
 import { moveQueueItemToIndex } from "@/lib/queue";
@@ -114,6 +123,8 @@ interface ActiveSpeech {
 export interface PlaybackMeta {
   title: string;
   docTitle?: string;
+  /** Total pages, for the lock-screen `Page X/Y` album line. */
+  pageCount?: number;
 }
 
 export interface PlaybackDocument {
@@ -168,6 +179,13 @@ interface PlayBlobOptions {
 export interface PlaybackApi {
   playing: boolean;
   loading: boolean;
+  /**
+   * True while a neural-only playback is paused waiting for the next neural
+   * chunk (pre-buffer underrun / synthesis timeout with "Neural voices only"
+   * enforced). The UI shows a gentle breathing pulse + "Buffering neural
+   * audio…" instead of any Browser TTS fallback.
+   */
+  neuralBuffering: boolean;
   rate: number;
   voiceId: string;
   /** Index of the active item in the current queue (-1 when idle). */
@@ -302,6 +320,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const [playing, setPlaying] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [neuralBuffering, setNeuralBuffering] = useState(false);
   const [rate, setRateState] = useState(1);
   const [voiceId, setVoiceIdState] = useState(DEFAULT_VOICE_ID);
   const [sentenceIndex, setSentenceIndex] = useState(-1);
@@ -516,6 +535,47 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     [stopSpeechWordTimer],
   );
 
+  /** Last metadata handed to Media Session (kept for page-line refreshes). */
+  const mediaMetaRef = useRef<PlaybackMeta | null>(null);
+  /** Last album line written, so per-page refreshes skip redundant writes. */
+  const mediaAlbumRef = useRef<string | null>(null);
+
+  const applyMediaSession = useCallback((meta?: PlaybackMeta) => {
+    mediaMetaRef.current = meta ?? null;
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    // Complete lock-screen metadata: title, artist (always "Shaberu"), and a
+    // live `Page X/Y` album line that follows the spoken page.
+    const page = positionRef.current.page;
+    const pageCount = Number(meta?.pageCount);
+    const album =
+      Number.isFinite(pageCount) && pageCount > 0
+        ? buildMediaSessionAlbum(page, pageCount)
+        : (meta?.docTitle ?? "");
+    if (mediaAlbumRef.current === album) return;
+    mediaAlbumRef.current = album;
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: meta?.title ?? "Shaberu",
+      artist: MEDIA_SESSION_ARTIST,
+      album,
+      artwork: [
+        { src: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
+        { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
+      ],
+    });
+  }, []);
+
+  /** Re-write the `Page X/Y` album line as playback crosses a page. */
+  const refreshMediaSessionAlbum = useCallback(() => {
+    const meta = mediaMetaRef.current;
+    if (!meta) return;
+    const pageCount = Number(meta.pageCount);
+    if (!Number.isFinite(pageCount) || pageCount <= 0) return;
+    const album = buildMediaSessionAlbum(positionRef.current.page, pageCount);
+    if (mediaAlbumRef.current === album) return;
+    mediaAlbumRef.current = null;
+    applyMediaSession(meta);
+  }, [applyMediaSession]);
+
   const applyPosition = useCallback(
     (index: number, item: PlaybackQueueItem) => {
       indexRef.current = index;
@@ -538,22 +598,12 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         );
       }
       remember(item.page, item.sentence);
+      // Keep the lock-screen `Page X/Y` album line in sync with the page
+      // being spoken (no-op unless a pageCount-aware meta is active).
+      refreshMediaSessionAlbum();
     },
-    [remember],
+    [remember, refreshMediaSessionAlbum],
   );
-
-  const applyMediaSession = useCallback((meta?: PlaybackMeta) => {
-    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
-    navigator.mediaSession.metadata = new MediaMetadata({
-      title: meta?.title ?? "Shaberu",
-      artist: "Shaberu (喋る)",
-      album: meta?.docTitle ?? "",
-      artwork: [
-        { src: "/icons/icon-192.png", sizes: "192x192", type: "image/png" },
-        { src: "/icons/icon-512.png", sizes: "512x512", type: "image/png" },
-      ],
-    });
-  }, []);
 
   const waitForEnd = useCallback((audio: HTMLAudioElement): Promise<void> => {
     return new Promise<void>((resolve) => {
@@ -1088,6 +1138,8 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       primedRef.current = null;
       setHasQueue(true);
       setLoading(true);
+      // A fresh queue always clears any previous neural-buffering pause.
+      setNeuralBuffering(false);
 
       const primeNext = (from: number): Promise<PrimedSentence | null> | null => {
         const nextIndex = nextReadableSentenceIndex(items, from, 1);
@@ -1186,10 +1238,12 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
               primed = await primeAudio(active, item, voices[cursor], token);
             } catch (cause) {
               if (token !== playbackTokenRef.current) return;
-              if (getKittenForceOverride()) {
-                // "Use KittenTTS Anyway": the pre-buffer ran dry. Pause
-                // gracefully instead of falling back or locking the engine out.
+              if (getKittenForceOverride() || isNeuralOnlyEnforced()) {
+                // "Use KittenTTS Anyway" / neural-only: the pre-buffer ran
+                // dry. Pause smoothly with the gentle buffering pulse instead
+                // of falling back to Browser TTS or locking the engine out.
                 setLoading(false);
+                setNeuralBuffering(true);
                 isPlayingRef.current = false;
                 userPausedRef.current = true;
                 setPlaying(false);
@@ -1528,6 +1582,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       applyMediaSession({
         title: track.document.title,
         docTitle: track.document.title,
+        pageCount: track.pages.length,
       });
       setLoading(true);
 
@@ -1706,6 +1761,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   // KittenTTS auto-retry lifecycle: sync the persisted opt-in preference once
   // on mount and cancel pending retry timers whenever the tab is hidden (the
   // listener left; nothing should recycle the worker in the background).
+  // NOTE: hiding the tab never pauses playback, never cancels an in-flight
+  // synthesis, and never pauses the audio queue — background narration keeps
+  // running through the dual `<audio>` ping-pong elements.
   useEffect(() => {
     refreshKittenAutoRetry();
     const onVisibilityChange = () => {
@@ -1715,6 +1773,43 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     return () =>
       document.removeEventListener("visibilitychange", onVisibilityChange);
   }, []);
+
+  // Screen wake lock (progressive enhancement): keep the display awake while
+  // narrating in the foreground, release it the moment the tab is hidden (the
+  // OS owns the screen then, and `<audio>` keeps playing regardless), and
+  // re-acquire it when the tab becomes visible again while playback
+  // continues. Browsers without `navigator.wakeLock` simply no-op.
+  const wakeLockRef = useRef<ScreenWakeLock | null>(null);
+  useEffect(() => {
+    const nav = typeof navigator === "undefined" ? null : navigator;
+    wakeLockRef.current = createScreenWakeLock(
+      (nav ?? {}) as WakeLockHolder,
+    );
+    const lock = wakeLockRef.current;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        void lock.release();
+      } else if (isPlayingRef.current) {
+        void lock.acquire();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      void lock.release();
+      wakeLockRef.current = null;
+    };
+  }, []);
+
+  useEffect(() => {
+    const lock = wakeLockRef.current;
+    if (!lock) return;
+    if (playing && typeof document !== "undefined" && document.visibilityState === "visible") {
+      void lock.acquire();
+    } else if (!playing) {
+      void lock.release();
+    }
+  }, [playing]);
 
   useEffect(() => {
     playQueueEntryRef.current = playQueueEntry;
@@ -1881,6 +1976,9 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
 
   const resume = useCallback(() => {
     unlockAudioOnGesture();
+    // Pressing Play clears a neural-buffering pause: the queue re-arms and
+    // the next neural chunk resumes from the same sentence.
+    setNeuralBuffering(false);
     // 0. Pressing Play after the queue finished naturally restarts cleanly
     // from the first readable sentence instead of replaying the last one.
     if (completedRef.current && queueRef.current) {
@@ -1908,6 +2006,21 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         activeSpeech.pausedMs += Date.now() - activeSpeech.pausedAt;
         activeSpeech.pausedAt = null;
         startSpeechWordTimer();
+      }
+      // Android/HiOS sticky-pause workaround: `speechSynthesis.resume()`
+      // can silently no-op after the app returns from background and the
+      // engine stays paused forever. When that happens, cancel and restart
+      // the current sentence instead of trusting resume().
+      if (resumeWebSpeechRobust() === "restart-needed") {
+        const queue = queueRef.current;
+        cancelWebSpeech();
+        if (queue) {
+          playbackTokenRef.current += 1;
+          const token = playbackTokenRef.current;
+          cancelPending();
+          void runQueue(queue.items, queue.voices, token, indexRef.current, true);
+          return;
+        }
       }
       resumeWebSpeech();
       isPlayingRef.current = true;
@@ -2086,6 +2199,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     completedRef.current = false;
     setPlaying(false);
     setLoading(false);
+    setNeuralBuffering(false);
     setSentenceIndex(-1);
     setSentenceCount(0);
     setCurrentPage(1);
@@ -2199,6 +2313,19 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       );
       session.setActionHandler("nexttrack", () => nextSentence());
       session.setActionHandler("previoustrack", () => previousSentence());
+      // Absolute seek within the current chunk (lock-screen scrubber).
+      session.setActionHandler("seekto", (details) => {
+        const audio = audioRef.current;
+        const seekTime = Number(details?.seekTime);
+        if (
+          audio &&
+          Number.isFinite(seekTime) &&
+          Number.isFinite(audio.duration) &&
+          audio.duration > 0
+        ) {
+          audio.currentTime = Math.min(Math.max(seekTime, 0), audio.duration);
+        }
+      });
     } catch {
       // Unsupported actions are ignored by the browser.
     }
@@ -2210,6 +2337,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
         session.setActionHandler("stop", null);
         session.setActionHandler("seekbackward", null);
         session.setActionHandler("seekforward", null);
+        session.setActionHandler("seekto", null);
         session.setActionHandler("nexttrack", null);
         session.setActionHandler("previoustrack", null);
       } catch {
@@ -2271,6 +2399,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     () => ({
       playing,
       loading,
+      neuralBuffering,
       rate,
       voiceId,
       sentenceIndex,
@@ -2314,6 +2443,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
     [
       playing,
       loading,
+      neuralBuffering,
       rate,
       voiceId,
       sentenceIndex,
