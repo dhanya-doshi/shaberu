@@ -345,17 +345,19 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    0→100% bar (`Downloading ~25 MB… N%`), preferred male/female voice selects,
    voice chips, a compact **thread selector** (`Auto`, `1`, `2`, `4`, persisted
    under `shaberu_kittentts_threads`), live diagnostics readout (e.g.
-   `RTF: 0.7x · Threads: 2 · SIMD: on · Isolated: yes`), `Retry KittenTTS`
+   `RTF: 0.7x · Threads: 2 · SIMD: on · Isolated: yes · Phonemize: 12 ms · Infer: 340 ms · Post: 8 ms` —
+    `describeKittenDiagnostics()` in `lib/kitten-tts.ts`, phase timings
+    measured in-worker around the ONNX `session.run` calls), `Retry KittenTTS`
    with the exact per-session fallback reason, and *Remove Downloaded Model*
    (two-tap confirm). The worker enables ORT WASM SIMD and requests
-   `graphOptimizationLevel: "all"` with `executionProviders: ["wasm"]`;
+   `graphOptimizationLevel: "all"` with `executionProviders: ["wasm"]` by patching `ort.InferenceSession.create`, capturing the options actually applied so the status store can prove the session received them (`sessionOptions.graphOptimizationLevel`);
    threading is `1` when the page is not cross-origin isolated and otherwise
    capped at 2 on mobile / 4 on desktop (respecting the selector and
    `navigator.hardwareConcurrency`). The benchmark uses a throwaway warm-up
    synthesis before timing a short ~6–10-word phrase (`RTF = elapsedMs /
    audioDurationMs`); the pack stays active while `RTF <= 1.35`, warns only on
-   sustained deficit, and splits long sentences into ~10–14-word clauses with
-   a rolling pre-buffer of up to 3 clauses. Engine badges:
+   sustained deficit, and splits long sentences with a two-tier clause plan (`splitKittenClauses` in `lib/kitten-runtime.ts`): a short 4–7-word first clause after Play/Seek for a fast neural start, then 12–16-word prefetched follow-ups (punctuation/conjunction boundaries preferred) ~10–14-word clauses with
+   a rolling pre-buffer of up to 3 clauses. Each clause is edge-trimmed of near-silence (~20 ms safety pad), faded with ~15 ms raised-cosine edges, and joined with controlled breath pacing (~40 ms mid-sentence, ~150 ms sentence end) before WAV encoding (`concatKittenClauses` in `lib/pcm-wav.ts`). Engine badges:
    `KittenTTS Local · Active` when the pack narrates, `Browser TTS · Instant`
    (+ reason) when the pack is missing or tripped by the warm-up timing test
    (slower than real-time) — KittenTTS is `en-us` only, so Japanese,
@@ -376,6 +378,41 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    `preservesPitch` enabled, so playback speed is applied once by the element
    (`applyPlaybackSpeed`) without resampling pitch. Blob URLs are revoked on
    end/seek/cancel/eviction.
+
+    **Background & screen-off playback (Batch 13):** narration survives
+    screen-off and app switching. A dual `HTMLAudioElement` ping-pong
+    (`lib/dual-audio-player.ts`, `createDualAudioSwapController`) pre-loads
+    the next chunk on a spare `<audio>` element and swaps roles the instant
+    the active element fires `ended` — no `AudioContext` timers, no synthesis
+    gap. `navigator.mediaSession` metadata is complete (`title`,
+    `artist: "Shaberu"`, `album: "Page X/Y"` that follows the spoken page)
+    with `play`, `pause`, `stop`, `previoustrack`, `nexttrack`,
+    `seekbackward`, `seekforward`, and `seekto` handlers. On
+    `visibilitychange === "hidden"` playback is NEVER paused, synthesis is
+    never cancelled, and the audio queue is never touched; the only
+    background-side action is releasing the (progressive-enhancement)
+    `navigator.wakeLock` screen lock (`createScreenWakeLock`), re-acquired
+    when the tab is visible again while playing. Android/HiOS sticky
+    `speechSynthesis.pause()` is handled by cancel-and-restart on resume
+    (`resumeWebSpeechRobust()` in `lib/web-speech.ts`). Rendered neural audio
+    is cached speed-agnostically in IndexedDB (`lib/tts-audio-cache.ts`,
+    `shaberu-tts-audio`): 24 kHz WAV blobs keyed by
+    `(voiceId, modelVersion, normalizedTextHash)` — never
+    `playbackSpeed` — with a ~60 MB LRU ceiling, quota-error no-ops, and a
+    **Clear neural audio cache (X MB)** button in the picker. A one-tap
+    **Prepare this page** action pre-renders every readable sentence of the
+    active page into that cache with inline `done / total` progress and
+    Cancel; the worker is speculatively warmed on document open and ~250 ms
+    after scrub release. **Neural voices only (no browser fallback)** is a
+    `Toggle` persisted under `shaberu_neural_only` (default on when the
+    KittenTTS pack is downloaded/ready): when enforced, a synthesis timeout,
+    pre-buffer underrun, or slow-RTF verdict NEVER calls
+    `window.speechSynthesis` — playback pauses smoothly with a gentle
+    breathing pulse on Play plus `Buffering neural audio…` until the next
+    neural chunk arrives. The picker also carries the exact honesty note:
+    `Screen off and app switching stay active via media playback. Swiping the
+    app closed from Recents stops any web app. On Android/HiOS phones, set
+    browser Battery to Unrestricted / Allow background activity.`
 
 The slim sticky header (h-11 / ~44px) carries: back, title + mono timeline
 meta, `Offline cached` pill, timeline toggle, bookmark, study assistant
@@ -421,10 +458,10 @@ programmatic-scroll guard, and only then enables scroll-spy and auto-follow
 | `RecapBody` / `RecapPanel` | `components/recap-panel.tsx` | Grounded recap body / legacy modal |
 | `CompanionChatPanel` / `CompanionDrawer` | `components/companion-drawer.tsx` | Grounded chat body / legacy drawer |
 | `VoiceStudioModal` | `components/voice-studio-modal.tsx` | Preset + cloned voice studio: category pills in a `HorizontalScrollStrip`, Auto-Detect Language `Toggle`, honest cloning-status badge (from `GET /api/voices/clone/status`), WAV/MP3/M4A reference clip with local audition, and a cloned-voice list with delete |
-| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices and a **KittenTTS** chip on the eight local-pack voices (preview auditions the local engine once installed, disabled with an honest title before), gender-matched preview, live engine badge (`Cloud Neural · Active`, `Local Neural · Desktop`, `KittenTTS Local · Active`, `Downloading ~25 MB… N%`, `Loading neural model... N%`, `Warming up...`, `Browser TTS · Instant` + reason), a **Use KittenTTS Anyway** override in the slow-device fallback banner (persisted `shaberu_force_kittentts`), explicit opt-in Fast Native Voice `Toggle` (off by default), explicit desktop-only **Local Browser Kokoro WASM** `Toggle` (off by default, disabled on mobile with `Desktop only — heavy on mobile`), and the collapsible **Local Neural Pack** card |
-| `KittenLocalPackCard` | `components/kitten-local-pack.tsx` | KittenTTS 0.8 Nano pack lifecycle inside Choose a voice: auto-expands once per device (dismissible), `Download & Enable (~25 MB)` with live progress bar, `Skip for now (use Browser TTS)`, preferred male/female voice selects (persisted to `shaberu.preferred_male_voice_id` / `shaberu.preferred_female_voice_id`), eight voice chips that select the matching catalog preset, compact thread selector (`Auto`/`1`/`2`/`4`, persisted `shaberu_kittentts_threads`), live diagnostics readout (`RTF: 0.7x · Threads: 2 · SIMD: on · Isolated: yes`), force override toggle when the device is flagged slow, `Retry KittenTTS` with the exact per-session fallback reason, and two-tap *Remove Downloaded Model* |
+| `VoicePicker` | `components/voice-picker.tsx` | Dock voice trigger + anchored popover (`w-[min(92vw,440px)]`, mobile bottom sheet): gender/accent filters (accent row is a `HorizontalScrollStrip`), `grid-cols-1 sm:grid-cols-2` cards with a **Browser TTS** badge on device-only voices and a **KittenTTS** chip on the eight local-pack voices (preview auditions the local engine once installed, disabled with an honest title before), gender-matched preview, live engine badge (`Cloud Neural · Active`, `Local Neural · Desktop`, `KittenTTS Local · Active`, `Downloading ~25 MB… N%`, `Loading neural model... N%`, `Warming up...`, `Browser TTS · Instant` + reason), a **Use KittenTTS Anyway** override in the slow-device fallback banner (persisted `shaberu_force_kittentts`), explicit opt-in Fast Native Voice `Toggle` (off by default), explicit desktop-only **Local Browser Kokoro WASM** `Toggle` (off by default, disabled on mobile with `Desktop only — heavy on mobile`), the collapsible **Local Neural Pack** card, plus a **Neural voices only (no browser fallback)** `Toggle` (persisted `shaberu_neural_only`, default on when the pack is downloaded/ready) with the exact background-playback honesty note, a **Clear neural audio cache (X MB)** button, and the **Browser TTS (Device Voices)** section: real `getVoices()` synced via `voiceschanged`, Language/Accent + Gender (All/Female/Male/Device) filters, strict token gender classification (`female` never matches `male`), subtle Offline/Network badges from `localService`, per-row `▶` preview, and the chosen `voiceURI` persisted under `shaberu_browser_voice_uri`. Layout: height-capped `max-h-[min(82dvh,700px)] flex flex-col` panel with only the slim single-line header pinned (`shrink-0`); engine cards, voice grid, and the device-voice list all live inside ONE unified scrollable body (`min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y`) so wheel/touch always reaches the last card. Unloaded neural engines hide their voice cards: KittenTTS cards appear only once the pack is downloaded+ready (compact ~25 MB setup card otherwise), Kokoro cards only once the desktop WASM engine or Cloud Neural is loaded (compact `Kokoro-82M (Desktop WASM) · Not loaded` card with Load & Enable otherwise) — a neural voice card can never silently substitute a Browser TTS voice |
+| `KittenLocalPackCard` | `components/kitten-local-pack.tsx` | KittenTTS 0.8 Nano pack lifecycle inside Choose a voice: auto-expands once per device (dismissible), `Download & Enable (~25 MB)` with live progress bar, `Skip for now (use Browser TTS)`, preferred male/female voice selects (persisted to `shaberu.preferred_male_voice_id` / `shaberu.preferred_female_voice_id`), eight voice chips that select the matching catalog preset, compact thread selector (`Auto`/`1`/`2`/`4`, persisted `shaberu_kittentts_threads`), live diagnostics readout (`RTF: 0.7x · Threads: 2 · SIMD: on · Isolated: yes · Phonemize: 12 ms · Infer: 340 ms · Post: 8 ms`, in-worker phase timings around the ONNX `session.run` calls), force override toggle when the device is flagged slow, `Retry KittenTTS` with the exact per-session fallback reason, and two-tap *Remove Downloaded Model* |
 | `KittenAutoRetryToggle` | `components/kitten-auto-retry-toggle.tsx` | Shared opt-in **Auto-retry KittenTTS on timeout** `Toggle` (persisted `shaberu_kittentts_auto_retry`, default off) with live `Retrying KittenTTS (N/3)…` status and exhausted-state copy; shown in Choose a voice and Settings |
-| `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, KittenTTS auto-retry, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
+| `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Neural voices only (no browser fallback), KittenTTS auto-retry, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |

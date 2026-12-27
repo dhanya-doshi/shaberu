@@ -203,6 +203,356 @@ export function cancelWebSpeech(): void {
   }
 }
 
+// ---------------------------------------------------------------------------
+// Batch 13: device-voice catalog, filters, preview, and persistence
+// ---------------------------------------------------------------------------
+
+/**
+ * Gender classification for the Browser TTS (Device Voices) section.
+ *
+ * Strict exact-token matching with word boundaries: `"female"` can NEVER be
+ * classified as `"male"` (the token sets are disjoint and matched whole).
+ * Voices with no unambiguous marker classify as `"device"` (Device/Other) —
+ * never a guess.
+ */
+export type DeviceVoiceGender = "female" | "male" | "device";
+
+const DEVICE_FEMALE_TOKENS = new Set([
+  "female",
+  "woman",
+  "girl",
+  "lady",
+  "madam",
+  "ms",
+  "mrs",
+  "miss",
+  "f",
+  "fem",
+  "zira",
+  "hazel",
+  "susan",
+  "samantha",
+  "victoria",
+  "karen",
+  "moira",
+  "tessa",
+  "fiona",
+  "veena",
+  "lekha",
+  "swara",
+  "kalpana",
+]);
+const DEVICE_MALE_TOKENS = new Set([
+  "male",
+  "man",
+  "boy",
+  "gentleman",
+  "sir",
+  "mr",
+  "m",
+  "masc",
+  "daniel",
+  "alex",
+  "fred",
+  "tom",
+  "mark",
+  "james",
+  "george",
+  "arthur",
+  "oliver",
+  "thomas",
+  "ravi",
+  "hemant",
+  "madhur",
+]);
+
+export function classifyDeviceVoiceGender(
+  voice: Pick<SpeechSynthesisVoice, "name"> & { voiceURI?: string },
+): DeviceVoiceGender {
+  const raw = `${voice.name ?? ""} ${voice.voiceURI ?? ""}`.toLowerCase();
+  if (!raw.trim()) return "device";
+  // Split on every non-alphanumeric character (hyphens included) so
+  // "female-1" tokenizes to "female" + "1" — exact whole-token matching,
+  // never substring matching.
+  const tokens = raw.split(/[^a-z0-9]+/).filter(Boolean);
+  let female = false;
+  let male = false;
+  for (const token of tokens) {
+    if (DEVICE_FEMALE_TOKENS.has(token)) female = true;
+    if (DEVICE_MALE_TOKENS.has(token)) male = true;
+  }
+  // Exact-token matching: "female" only ever hits the female set, so it can
+  // never satisfy the male check even though it contains the letters "male".
+  if (female && !male) return "female";
+  if (male && !female) return "male";
+  return "device";
+}
+
+const LANGUAGE_LABELS: Record<string, string> = {
+  en: "English",
+  ja: "Japanese",
+  hi: "Hindi",
+  zh: "Chinese",
+  "zh-cmn": "Mandarin",
+  "zh-yue": "Cantonese",
+  ko: "Korean",
+  fr: "French",
+  de: "German",
+  es: "Spanish",
+  it: "Italian",
+  pt: "Portuguese",
+  ru: "Russian",
+  ar: "Arabic",
+  bn: "Bengali",
+  ta: "Tamil",
+  te: "Telugu",
+  mr: "Marathi",
+  ur: "Urdu",
+  vi: "Vietnamese",
+  th: "Thai",
+  id: "Indonesian",
+  nl: "Dutch",
+  pl: "Polish",
+  tr: "Turkish",
+  sw: "Swahili",
+};
+
+const REGION_LABELS: Record<string, string> = {
+  us: "US",
+  gb: "UK",
+  uk: "UK",
+  in: "India",
+  au: "Australia",
+  ca: "Canada",
+  ie: "Ireland",
+  za: "South Africa",
+  cn: "China",
+  hk: "Hong Kong",
+  tw: "Taiwan",
+  sg: "Singapore",
+  my: "Malaysia",
+};
+
+/**
+ * Human-readable Language/Accent label parsed from `voice.lang`
+ * (e.g. `en-US` → "English (US)", `en-GB` → "English (UK)", `en-IN` →
+ * "English (India)", `ja-JP` → "Japanese"). Unknown tags fall back to the
+ * raw BCP-47 tag so the picker never shows an empty label.
+ */
+export function deviceVoiceLanguageLabel(lang: string): string {
+  const raw = String(lang ?? "").trim();
+  if (!raw) return "Unknown";
+  const parts = raw.split(/[-_]/).filter(Boolean);
+  const primary = (parts[0] ?? "").toLowerCase();
+  const language = LANGUAGE_LABELS[primary];
+  if (!language) return raw;
+  if (parts.length < 2) return language;
+  const region = (parts[1] ?? "").toLowerCase();
+  const regionLabel = REGION_LABELS[region];
+  return regionLabel ? `${language} (${regionLabel})` : language;
+}
+
+export interface DeviceVoiceInfo {
+  voice: SpeechSynthesisVoice;
+  voiceURI: string;
+  name: string;
+  gender: DeviceVoiceGender;
+  /** Language/Accent label, e.g. "English (US)". */
+  languageLabel: string;
+  /** BCP-47 tag from `voice.lang`. */
+  lang: string;
+  /** True for on-device voices; false for network-synthesized ones. */
+  localService: boolean;
+}
+
+/**
+ * Normalize the device voice list for the picker: strict gender
+ * classification, language/accent labels, and the subtle Offline/Network
+ * indicator derived from `voice.localService`.
+ */
+export function listDeviceVoiceInfos(
+  voices: SpeechSynthesisVoice[] = listDeviceVoices(),
+): DeviceVoiceInfo[] {
+  return (voices ?? []).map((voice) => ({
+    voice,
+    voiceURI: voice.voiceURI ?? voice.name ?? "",
+    name: voice.name || voice.voiceURI || "Device voice",
+    gender: classifyDeviceVoiceGender(voice),
+    languageLabel: deviceVoiceLanguageLabel(voice.lang),
+    lang: voice.lang ?? "",
+    localService: voice.localService === true,
+  }));
+}
+
+/**
+ * Subscribe to the browser's asynchronous `voiceschanged` event (Chrome
+ * populates the voice list only after this fires). Returns an unsubscribe
+ * function; safe to call before the engine exists.
+ */
+export function subscribeVoicesChanged(listener: () => void): () => void {
+  if (!isWebSpeechSupported()) return () => undefined;
+  const handler = () => {
+    try {
+      listener();
+    } catch {
+      // A listener error must never break the voice list.
+    }
+  };
+  try {
+    window.speechSynthesis.addEventListener("voiceschanged", handler);
+  } catch {
+    return () => undefined;
+  }
+  return () => {
+    try {
+      window.speechSynthesis.removeEventListener("voiceschanged", handler);
+    } catch {
+      // Ignore teardown races.
+    }
+  };
+}
+
+/** Persisted exact `voiceURI` chosen in the Browser TTS section. */
+export const BROWSER_VOICE_URI_KEY = "shaberu_browser_voice_uri";
+
+export function getBrowserVoiceUri(): string | null {
+  if (typeof window === "undefined") return null;
+  try {
+    const stored = window.localStorage.getItem(BROWSER_VOICE_URI_KEY);
+    return stored && stored.trim() ? stored.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+export function setBrowserVoiceUri(voiceURI: string | null): void {
+  if (typeof window === "undefined") return;
+  try {
+    const clean = String(voiceURI ?? "").trim();
+    if (clean) window.localStorage.setItem(BROWSER_VOICE_URI_KEY, clean);
+    else window.localStorage.removeItem(BROWSER_VOICE_URI_KEY);
+  } catch {
+    // Persisting is best-effort.
+  }
+}
+
+/** Find a device voice by its exact `voiceURI` (null when absent). */
+export function findDeviceVoiceByUri(
+  voiceURI: string | null | undefined,
+  voices: SpeechSynthesisVoice[] = listDeviceVoices(),
+): SpeechSynthesisVoice | null {
+  const clean = String(voiceURI ?? "").trim();
+  if (!clean) return null;
+  return (
+    (voices ?? []).find((voice) => (voice.voiceURI ?? "") === clean) ?? null
+  );
+}
+
+/**
+ * Locale pick that honors the reader's explicitly chosen device `voiceURI`
+ * (persisted under `shaberu_browser_voice_uri`) whenever it exists and its
+ * language matches one of the preferred locales. Falls back to
+ * `pickWebSpeechLocale` otherwise — the exact chosen voice is never silently
+ * substituted when it is still available.
+ */
+export function pickWebSpeechLocaleWithPreference(
+  preferredLocales: string[],
+  voices: SpeechSynthesisVoice[] = listDeviceVoices(),
+  gender: WebSpeechGender | null = null,
+): WebSpeechLocalePick {
+  const preferred = getBrowserVoiceUri();
+  const chosen = findDeviceVoiceByUri(preferred, voices);
+  if (chosen) {
+    const langPrimary = String(chosen.lang ?? "")
+      .toLowerCase()
+      .split(/[-_]/)[0];
+    const wanted = preferredLocales.some(
+      (locale) =>
+        String(locale ?? "").toLowerCase().split(/[-_]/)[0] === langPrimary,
+    );
+    const genderOk =
+      !gender || webSpeechVoiceGender(chosen) === null ||
+      webSpeechVoiceGender(chosen) === gender;
+    if (wanted && genderOk) {
+      return { lang: chosen.lang, voice: chosen };
+    }
+  }
+  return pickWebSpeechLocale(preferredLocales, voices, gender);
+}
+
+// ---------------------------------------------------------------------------
+// Device-voice preview (one-shot; cancels any previous preview cleanly)
+// ---------------------------------------------------------------------------
+
+let devicePreviewUtterance: SpeechSynthesisUtterance | null = null;
+
+/** Stop an in-flight device-voice preview (idempotent). */
+export function stopDeviceVoicePreview(): void {
+  if (!isWebSpeechSupported()) return;
+  const utterance = devicePreviewUtterance;
+  devicePreviewUtterance = null;
+  if (!utterance) return;
+  try {
+    utterance.onend = null;
+    utterance.onerror = null;
+    window.speechSynthesis.cancel();
+  } catch {
+    // Cancellation failures must never break the picker.
+  }
+}
+
+/**
+ * Audition one device voice with a short sample, canceling any active
+ * preview first. Returns false when the engine or voice is unavailable.
+ */
+export function previewDeviceVoice(
+  voice: SpeechSynthesisVoice | null,
+  text = "Hi, this is how I sound.",
+): boolean {
+  if (!isWebSpeechSupported() || !voice) return false;
+  stopDeviceVoicePreview();
+  try {
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = voice.lang || "en-US";
+    utterance.voice = voice;
+    utterance.rate = 1;
+    devicePreviewUtterance = utterance;
+    utterance.onend = () => {
+      if (devicePreviewUtterance === utterance) devicePreviewUtterance = null;
+    };
+    utterance.onerror = () => {
+      if (devicePreviewUtterance === utterance) devicePreviewUtterance = null;
+    };
+    window.speechSynthesis.speak(utterance);
+    return true;
+  } catch {
+    devicePreviewUtterance = null;
+    return false;
+  }
+}
+
+/**
+ * Android/HiOS sticky-pause workaround: after the app returns from
+ * background, `speechSynthesis.resume()` can silently no-op and the engine
+ * stays `paused` forever. Call this on resume; when it reports
+ * `"restart-needed"` the caller must cancel and restart the current
+ * utterance instead of trusting `resume()`.
+ */
+export function resumeWebSpeechRobust(): "resumed" | "restart-needed" {
+  if (!isWebSpeechSupported()) return "resumed";
+  try {
+    window.speechSynthesis.resume();
+  } catch {
+    // Ignore engines that reject a resume without a paused utterance.
+  }
+  try {
+    if (window.speechSynthesis.paused) return "restart-needed";
+  } catch {
+    return "resumed";
+  }
+  return "resumed";
+}
+
 /**
  * Chrome/Android can silently stop a long utterance without firing ``end``.
  * Nudge the queue periodically and report a stalled engine so playback can

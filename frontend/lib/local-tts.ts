@@ -10,7 +10,8 @@ import {
   normalizeVoiceGender,
 } from "./voices";
 import { isMobileTtsDevice } from "./tts-device";
-import { pickWebSpeechLocale } from "./web-speech";
+import { pickWebSpeechLocaleWithPreference } from "./web-speech";
+import { isNeuralOnlyEnforced } from "./neural-only";
 import { stripMarkdownForSpeech } from "./formatting";
 import {
   KittenTtsError,
@@ -881,7 +882,10 @@ function deviceSpeech(
       ? preset.web_speech_locales
       : [preset.language];
   const gender = normalizeVoiceGender(preset.gender);
-  const pick = pickWebSpeechLocale(locales, undefined, gender);
+  // Honor the reader's explicitly chosen device `voiceURI` (persisted under
+  // `shaberu_browser_voice_uri`) whenever it still matches the locale; never
+  // silently substitute a different Browser TTS voice over the choice.
+  const pick = pickWebSpeechLocaleWithPreference(locales, undefined, gender);
   const safeSpeed = Number.isFinite(speed) ? Math.min(Math.max(speed, 0.5), 3) : 1;
   const durationMs = Math.max(
     Math.round(estimateSentenceDurationMs(spoken) / safeSpeed),
@@ -1008,29 +1012,48 @@ async function synthesizeKittenForPlayback(
   speed: number,
 ): Promise<LocalSpeech> {
   const spoken = speechText(text);
+  // "Neural voices only (no browser fallback)": when strictly enforced, a
+  // neural voice must NEVER degrade to `window.speechSynthesis` — playback
+  // pauses smoothly ("Buffering neural audio…") until the next neural chunk
+  // arrives instead of silently swapping in a random device voice.
+  const neuralOnly = isNeuralOnlyEnforced();
+  const strictUnavailable = (reason: string): LocalSpeech => {
+    if (!neuralOnly) return deviceSpeech(text, preset, speed);
+    throw new KittenTtsError("synthesis-failed", reason);
+  };
   // Probe the Cache API first (cheap, cached): the routing decision must see
   // the real install state, not a stale idle snapshot.
   await refreshKittenPackInstalled();
   const route = routeKittenSentence(spoken, getKittenStatus());
   if (route === "non-english") {
+    // KittenTTS 0.8 Nano is `en-us` only: non-Latin scripts always stay on
+    // the device engine (a language constraint, not a fallback).
     noteKittenNonEnglishRouting();
     return deviceSpeech(text, preset, speed);
   }
   if (route === "not-installed") {
     noteKittenPackMissing();
-    return deviceSpeech(text, preset, speed);
+    return strictUnavailable(
+      "The local KittenTTS pack is not downloaded yet.",
+    );
   }
   if (route === "tripped" || route === "error") {
     // The exact reason already lives in the KittenTTS status store and is
     // surfaced by the picker badge + "Retry KittenTTS" button.
-    return deviceSpeech(text, preset, speed);
+    return strictUnavailable(
+      getKittenStatus().fallbackReason ??
+        getKittenStatus().error ??
+        "KittenTTS unavailable.",
+    );
   }
 
   const force = getKittenForceOverride();
   try {
     if (!getKittenStatus().packInstalled) {
       noteKittenPackMissing();
-      return deviceSpeech(text, preset, speed);
+      return strictUnavailable(
+        "The local KittenTTS pack is not downloaded yet.",
+      );
     }
     if (getKittenStatus().state !== "ready") {
       // Cache-backed init only (allowDownload=false): a vanished cache must
@@ -1039,9 +1062,10 @@ async function synthesizeKittenForPlayback(
     }
     const current = getKittenStatus();
     if (current.state !== "ready" || (!force && current.tripped)) {
-      if (force) {
-        // "Use KittenTTS Anyway": keep trying the local engine; pause
-        // gracefully upstream instead of silently falling back to Browser TTS.
+      if (force || neuralOnly) {
+        // "Use KittenTTS Anyway" / neural-only: keep trying the local engine;
+        // pause gracefully upstream instead of silently falling back to
+        // Browser TTS.
         throw new KittenTtsError(
           "synthesis-failed",
           current.fallbackReason ?? current.error ?? "KittenTTS unavailable.",
@@ -1063,7 +1087,7 @@ async function synthesizeKittenForPlayback(
       cause instanceof KittenTtsError
         ? `${cause.code}: ${cause.message}`
         : errorReason(cause);
-    if (force) {
+    if (force || neuralOnly) {
       // Keep KittenTTS active; the playback queue pauses instead of locking
       // the engine out or silently switching to Browser TTS.
       throw cause instanceof KittenTtsError
