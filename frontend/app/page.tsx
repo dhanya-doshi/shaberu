@@ -14,9 +14,11 @@ import {
   ChartIcon,
   HeadphonesIcon,
   ListIcon,
+  MoreIcon,
   PaletteIcon,
   PlusIcon,
 } from "@/components/icons";
+import { MobileMoreSheet } from "@/components/mobile-more-sheet";
 import { LibraryTabs } from "@/components/library-tabs";
 import { QueuePanel } from "@/components/queue-panel";
 import { usePlayback } from "@/components/playback-provider";
@@ -103,6 +105,9 @@ export default function LibraryPage() {
   // container restart. Never faked: driven by GET /health storage_mode.
   const [storageWarning, setStorageWarning] = useState<string | null>(null);
   const [addOpen, setAddOpen] = useState(false);
+  // Batch 14: mobile (<640px) More sheet for secondary header controls,
+  // badges, and the reading-mode filter.
+  const [homeMoreOpen, setHomeMoreOpen] = useState(false);
   const [tab, setTab] = useState<TabId>("library");
   const [modeFilter, setModeFilter] = useState<ModeFilter>("all");
   const [modes, setModes] = useState<ModeRegistry>({});
@@ -406,12 +411,14 @@ export default function LibraryPage() {
           <p className="truncate font-headline text-base font-semibold tracking-tight">
             Shaberu
           </p>
+          {/* Batch 14 (<640px): the waking badge tucks into the mobile More
+              sheet; the library-loading copy already announces it. */}
           {waking && (
             <span
               data-waking-badge=""
               role="status"
               aria-live="polite"
-              className="inline-flex shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface-low px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.14em] text-white/55"
+              className="hidden shrink-0 items-center gap-1.5 rounded-full border border-line bg-surface-low px-2.5 py-0.5 font-mono text-[10px] uppercase tracking-[0.14em] text-white/55 sm:inline-flex"
             >
               <span
                 aria-hidden="true"
@@ -423,6 +430,17 @@ export default function LibraryPage() {
         </div>
         <div className="flex items-center gap-2">
           <ReportIssueButton compact className="hidden sm:inline-flex" />
+          {/* Mobile More menu: secondary header controls, badges, and the
+              reading-mode filter live in this calm 80dvh sheet. */}
+          <button
+            type="button"
+            className="icon-button h-10 w-10 sm:hidden"
+            aria-label="More options"
+            aria-haspopup="dialog"
+            onClick={() => setHomeMoreOpen(true)}
+          >
+            <MoreIcon className="h-4 w-4" />
+          </button>
           <AuthButton />
           <button
             type="button"
@@ -436,6 +454,56 @@ export default function LibraryPage() {
           </button>
         </div>
       </header>
+
+      <MobileMoreSheet
+        open={homeMoreOpen}
+        onClose={() => setHomeMoreOpen(false)}
+        title="Shaberu"
+        label="Home more options"
+      >
+        <section className="mt-2" aria-label="Library filter">
+          <h3 className="px-1 pb-1.5 font-mono text-[9px] uppercase tracking-[0.18em] text-white/40">
+            Library filter
+          </h3>
+          <div className="flex flex-col gap-1.5">
+            {MODE_FILTERS.map((filter) => {
+              const active = modeFilter === filter.id;
+              return (
+                <button
+                  key={filter.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    setModeFilter(filter.id);
+                    setHomeMoreOpen(false);
+                  }}
+                  className={`min-h-11 rounded-xl border px-3 text-left text-[11px] font-medium transition ${
+                    active
+                      ? "border-accent bg-accent/10 text-accent"
+                      : "border-line text-white/75 hover:border-accent/50 hover:text-white"
+                  } focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent`}
+                >
+                  {filter.label}
+                </button>
+              );
+            })}
+          </div>
+        </section>
+        {waking && (
+          <p
+            role="status"
+            className="mt-4 rounded-xl border border-line bg-surface-low px-3 py-2 font-mono text-[10px] text-white/55"
+          >
+            Waking server… your library loads as soon as it is awake.
+          </p>
+        )}
+        <section className="mt-4" aria-label="Support">
+          <h3 className="px-1 pb-1.5 font-mono text-[9px] uppercase tracking-[0.18em] text-white/40">
+            Support
+          </h3>
+          <ReportIssueButton compact className="w-full justify-start" />
+        </section>
+      </MobileMoreSheet>
 
       <LibraryTabs
         className="mt-5"
@@ -545,10 +613,12 @@ export default function LibraryPage() {
               <h2 className="font-headline text-lg font-semibold tracking-tight">
                 All documents
               </h2>
+              {/* Batch 14 (<640px): the secondary mode filter tucks into the
+                  header's mobile More sheet. */}
               <div
                 role="tablist"
                 aria-label="Filter library by reading mode"
-                className="inline-flex flex-wrap items-center gap-1 rounded-full border border-line bg-surface-low p-1"
+                className="hidden inline-flex flex-wrap items-center gap-1 rounded-full border border-line bg-surface-low p-1 sm:flex"
               >
                 {MODE_FILTERS.map((filter) => {
                   const active = modeFilter === filter.id;

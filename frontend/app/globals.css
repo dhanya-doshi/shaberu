@@ -1428,6 +1428,24 @@ html[data-theme^="editorial"] :is(.chip, .library-tabs, .library-tab,
   border-radius: var(--radius-control);
 }
 
+/* ---- Batch 14: mobile More sheet (80dvh) -------------------------- */
+/* Black & Blue / Warm keep the rounded-t-2xl matte sheet untouched.
+   Editorial Light/Dark get a sharp 0–2px top edge, a 2px ink border, and
+   zero-blur square controls (#111110 ink on #FFD000 accents via tokens). */
+html[data-theme^="editorial"] .mobile-more-sheet {
+  border: 2px solid var(--border-strong);
+  border-radius: 2px 2px 0 0;
+  box-shadow: 4px 4px 0 rgba(17, 17, 16, 0.35);
+}
+
+html[data-theme^="editorial"] .mobile-more-sheet button.rounded-full {
+  border-radius: var(--radius-control);
+}
+
+html[data-theme^="editorial"] .mobile-more-sheet [role="switch"] {
+  border-radius: var(--radius-control);
+}
+
 /* Editorial: the voice avatar becomes a crisp flat monogram chip — square
    corners, a solid cobalt fill, sharp border, and the glossy gradient orb
    removed — so no circle ever sits inside the square dock/trigger frame.

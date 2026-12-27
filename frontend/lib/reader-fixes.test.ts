@@ -142,12 +142,15 @@ describe("TOC button lives in the player dock (fix: TOC relocation)", () => {
   });
 
   it("removes every duplicate TOC entry from the header chrome", () => {
-    // Old header aria-label, the View-settings popover row, and the More
-    // drawer hand-off are all gone — the dock is the single entry point.
+    // Old header aria-label and the View-settings popover row are gone.
+    // Desktop keeps the dock toggle as the single entry point; Batch 14 adds
+    // exactly one deliberate mobile hand-off: the More sheet's "TOC / Pages"
+    // button closes the sheet and opens the same TocDrawer (no second
+    // drawer, no header duplicate).
     expect(reader).not.toContain("Open table of contents");
-    expect(reader).not.toContain("onOpenToc");
-    // Only the dock toggle remains: no stray setTocOpen(true) calls.
-    expect(reader.match(/setTocOpen\(true\)/g)).toBeNull();
+    expect(reader).toContain("onOpenToc");
+    // Exactly one setTocOpen(true): the mobile sheet hand-off.
+    expect(reader.match(/setTocOpen\(true\)/g)).toHaveLength(1);
   });
 
   it("styles the dock TOC button per theme in the global stylesheet", () => {

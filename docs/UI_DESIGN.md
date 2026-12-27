@@ -244,7 +244,11 @@ editorial option.
 ### Library & Import Hub — `frontend/app/page.tsx`
 
 - **Header:** 喋 logo + "Shaberu", with compact report-issue, account auth,
-  and add-content actions.
+  and add-content actions. **Batch 14 (<640px):** the header stays calm and
+  open around the compact document covers — the "Waking server…" badge and
+  the secondary reading-mode filter tuck into a mobile `⋯` More button that
+  opens the shared `<MobileMoreSheet />` (Library filter + waking status +
+  report-issue); the inline filter tablist and waking badge are desktop-only.
 - **Hero:** "Your reading timelines" display heading + unified multi-format
   import strip (URL input → `ingestUrl` "Fetch article", plus "Upload PDF or
   TXT" → `AddContentModal`).
@@ -253,7 +257,8 @@ editorial option.
   position, progress bar, *Resume chapter* action. Progress comes from
   `readDocumentProgress()` (`frontend/lib/library-cache.ts`).
 - **Recently viewed:** `DepthCarousel` (existing 3D carousel).
-- **Collection:** "All documents" + mode filter tabs; grid of `DocumentCard`s
+- **Collection:** "All documents" + mode filter tabs (desktop; mobile filter
+  lives in the header's More sheet); grid of `DocumentCard`s
   capped to four signals (Hick's law): mode badge, `FORMAT · %`, title +
   current segment, `speed · time left` + one *Listen* action.
 
@@ -306,7 +311,7 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    or Auto-Skip overrides change (skipped sentences count 0 words); never
    store upload-time estimates. The dock is a **two-tier full-width dock on
    mobile** (<640px): the timeline scrubber spans the top edge-to-edge, with
-   the transport row (avatar · prev/play/next · TOC · speed) evenly spaced
+   the transport row — Batch 14 trims it to avatar · prev/play/next · More (TOC/speed live in the More sheet) — evenly spaced
    beneath it on 44px touch targets and
    `pb-[max(0.5rem,env(safe-area-inset-bottom))]`. On mobile, More tools
    (offline download, sleep timer, highlights, search) is reachable from the
@@ -334,6 +339,56 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    ~90 MB WASM model. Device-only catalog voices (Cantonese `zh-HK`, Indian
    English `en-IN`) are badged **Browser TTS** in the picker grid and are the
    only other browser-TTS paths.
+**Decluttered mobile chrome (Batch 14, <640px):** Desktop (`sm:+`)
+layouts are untouched. Mobile gets:
+
+- **Ultra-slim top bar (~42px, `pt-[env(safe-area-inset-top)]`):** ONLY
+  `[< Back]`, the single-line truncated title (with a tiny `Page X/Y`
+  when space fits — hidden below 421px and on `sm:+`), and a compact
+  `[Focus]` icon. View Mode (Clean/PDF), Layout Mode (Single/Vertical/
+  Horizontal), Auto-scroll, Theme, Bookmarks, Highlights, Search, and
+  Document actions all move into the More sheet.
+- **Minimal bottom dock (`dvh` + `env(safe-area-inset-bottom)`):** the
+  edge-to-edge interactive Timeline Scrubber along the dock's top edge,
+  and ONLY five spacious 44px controls underneath — `[Voice Avatar]`
+  `[Prev]` `[Play/Pause]` `[Next]` `[More ⋯]` — with a subtle tiny speed
+  label badged on the More button so the current rate is always visible.
+  TOC / Pages, Speed, and Sleep Timer move into the More sheet. The
+  reader root uses `min-h-[100dvh]` (no `vh` jumps).
+- **`<MobileMoreSheet />` (`frontend/components/mobile-more-sheet.tsx`)**
+  — the reusable 80dvh/20dvh sheet, portaled with dynamic viewport units
+  (`dvh`, never `vh`):
+  - *Top 20% stationary blurred backdrop* (`fixed top-0 inset-x-0
+    h-[20dvh]`, `backdrop-filter: blur(10px) saturate(1.08)` + subtle
+    theme-aware tint). Completely fixed while the sheet body scrolls,
+    applied strictly while the sheet is open (zero blur during normal
+    reading/scrolling); tapping anywhere inside it dismisses the sheet.
+  - *Bottom 80% scrollable sheet* (`fixed bottom-0 inset-x-0
+    h-[80dvh]`): smooth `translateY` slide-up, fixed grab/header strip
+    (title + `X` + current speed/page pill), swipe-down-to-dismiss on
+    the grab handle (pointer capture + snap-back past 90px, pure rule
+    in `lib/mobile-sheet.ts`), and an independently scrollable inner
+    body (`min-h-0 flex-1 overflow-y-auto overscroll-contain
+    touch-pan-y pb-[max(1.5rem,env(safe-area-inset-bottom))]`).
+  - `Esc` dismisses, a subtle haptic tick fires (`navigator.vibrate?.(10)`),
+    focus returns to the trigger, and the body scroll-lock is always
+    restored in the effect cleanup (close / Back / route switch) so
+    `document.body` or the PDF viewer's `overflow-y-auto` is never left
+    stuck locked.
+  - Theme fidelity: `rounded-t-2xl` + solid matte fills on Black &
+    Blue / Warm; Editorial Light/Dark get a sharp 2px top edge, 2px
+    ink border, and zero-blur square controls (`globals.css`
+    `.mobile-more-sheet` rules).
+  - Sections: **Quick Strip** (0.75x–2.00x speed slider, TOC / Pages
+    hand-off into the TOC drawer, Auto-scroll, Focus mode),
+    **Reading & Layout** (Clean/Document switch, Single/Vertical/
+    Horizontal selector, Apply theme to PDF), **Book & Study** (Search,
+    Bookmarks, Highlights, Sleep Timer, Prepare this page with
+    progress + Cancel, Voice studio, Document tools), **Appearance**
+    (theme swatches), **Audio & Storage** (voice shortcut, Neural
+    voices only toggle, thread selector, Auto-retry, Force KittenTTS,
+    `RTF · Threads · SIMD · Isolated · Phonemize · Infer · Post`
+    diagnostics, Clear neural audio cache, Clear offline PDF cache).
 
    **KittenTTS local pack (optional, desktop + mobile):** the eight
    Apache-2.0 `KittenML/kitten-tts-nano-0.8` voices live under the picker
@@ -462,6 +517,7 @@ programmatic-scroll guard, and only then enables scroll-spy and auto-follow
 | `KittenLocalPackCard` | `components/kitten-local-pack.tsx` | KittenTTS 0.8 Nano pack lifecycle inside Choose a voice: auto-expands once per device (dismissible), `Download & Enable (~25 MB)` with live progress bar, `Skip for now (use Browser TTS)`, preferred male/female voice selects (persisted to `shaberu.preferred_male_voice_id` / `shaberu.preferred_female_voice_id`), eight voice chips that select the matching catalog preset, compact thread selector (`Auto`/`1`/`2`/`4`, persisted `shaberu_kittentts_threads`), live diagnostics readout (`RTF: 0.7x · Threads: 2 · SIMD: on · Isolated: yes · Phonemize: 12 ms · Infer: 340 ms · Post: 8 ms`, in-worker phase timings around the ONNX `session.run` calls), force override toggle when the device is flagged slow, `Retry KittenTTS` with the exact per-session fallback reason, and two-tap *Remove Downloaded Model* |
 | `KittenAutoRetryToggle` | `components/kitten-auto-retry-toggle.tsx` | Shared opt-in **Auto-retry KittenTTS on timeout** `Toggle` (persisted `shaberu_kittentts_auto_retry`, default off) with live `Retrying KittenTTS (N/3)…` status and exhausted-state copy; shown in Choose a voice and Settings |
 | `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Neural voices only (no browser fallback), KittenTTS auto-retry, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
+| `MobileMoreSheet` | `components/mobile-more-sheet.tsx` (+ pure rules in `lib/mobile-sheet.ts`) | Reusable 80dvh/20dvh mobile More sheet portaled with `dvh` units: stationary blurred top-20% backdrop (`blur(10px) saturate(1.08)`, tap-to-dismiss, blur strictly while open) + bottom 80% slide-up sheet with grab strip (title + X + speed/page pill), swipe-down dismiss (>90px, snap-back), Esc, `navigator.vibrate?.(10)` haptics, focus return, and always-restored body scroll-lock. Inner body: `min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y pb-[max(1.5rem,env(safe-area-inset-bottom))]`. `ReaderMoreSheet` composes the five reader sections (Quick Strip / Reading & Layout / Book & Study / Appearance / Audio & Storage); the home page uses the bare shell for its mobile filter + support menu |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |
