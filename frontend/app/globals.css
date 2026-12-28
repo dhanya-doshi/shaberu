@@ -2171,9 +2171,13 @@ html[data-theme^="editorial"] .bg-accent.text-white {
   -webkit-overflow-scrolling: touch;
 }
 
-/* Prev/Next page buttons for Single Page + Horizontal Swipe modes. */
+/* Prev/Next page buttons for Single Page + Horizontal Swipe modes.
+   Batch 16: hidden on touch/mobile (<768px) where swiping is native — the
+   floating arrows used to cover PDF text margins. Desktop (md:+) keeps the
+   subtle buttons, parked outside the page margin in the gutter (the viewer
+   positions them with a gutter-aware inset). */
 .pdf-mode-nav {
-  display: inline-flex;
+  display: none;
   height: 2.5rem;
   width: 2.5rem;
   align-items: center;
@@ -2183,6 +2187,12 @@ html[data-theme^="editorial"] .bg-accent.text-white {
   background: rgb(var(--shaberu-bg-rgb) / 0.92);
   color: rgb(var(--shaberu-ink-rgb) / 0.8);
   transition: color 150ms ease, border-color 150ms ease;
+}
+
+@media (min-width: 768px) {
+  .pdf-mode-nav {
+    display: inline-flex;
+  }
 }
 
 .pdf-mode-nav:hover:not(:disabled) {

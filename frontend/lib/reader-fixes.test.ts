@@ -25,30 +25,38 @@ const route = readSource("../app/read/[id]/page.tsx");
 const globals = readSource("../app/globals.css");
 const worker = readSource("../src/workers/kittenWorker.ts");
 
-/** Extract the vertical-mode render branch of the viewer. */
+/**
+ * Extract the Batch 16 unified render region of the viewer: one hoisted
+ * <Document> + the always-mounted scroll container that serves every layout
+ * mode (the per-mode `if (viewMode === ...)` branches were unified so the
+ * pdfjs instance survives view-mode switches).
+ */
 function verticalBranch(source: string): string {
-  const start = source.indexOf('if (viewMode === "vertical")');
+  const start = source.indexOf("// ---- Batch 16: one hoisted <Document>");
   expect(start).toBeGreaterThan(-1);
-  const end = source.indexOf("// ---- Horizontal Swipe mode", start);
-  expect(end).toBeGreaterThan(start);
-  return source.slice(start, end);
+  return source.slice(start);
 }
 
 describe("vertical Document View scroll surface (fix: scroll lock)", () => {
   it("mounts the scroll container immediately with the full scrollable class set", () => {
     const branch = verticalBranch(viewer);
-    // The container is always mounted — no mode toggle, no load gate.
-    expect(branch).toContain('data-reader-pdf-scroll="vertical"');
-    expect(branch).toMatch(
-      /className="[^"]*min-h-0[^"]*flex-1[^"]*overflow-y-auto[^"]*overscroll-contain[^"]*touch-pan-y[^"]*"/,
+    // The container is always mounted — no mode toggle, no load gate. In
+    // vertical mode it carries the full scrollable class set; the attribute
+    // gates on the mode so swipe/single never inherit overflow scrolling.
+    expect(branch).toContain("data-reader-pdf-scroll={");
+    expect(branch).toContain('"vertical" ? "vertical" : undefined');
+    expect(branch).toContain(
+      "reader-pdf-scroll min-h-0 h-full w-full flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y",
     );
     // The container opening tag comes BEFORE any loading/content conditional:
     // the surface exists from the first frame, even while the PDF downloads.
-    const containerAt = branch.indexOf('data-reader-pdf-scroll="vertical"');
+    const containerAt = branch.indexOf("data-reader-pdf-scroll");
     expect(branch.indexOf("renderLoading(", containerAt)).toBeGreaterThan(
       containerAt,
     );
-    expect(branch.indexOf("loading || !source")).toBeGreaterThan(containerAt);
+    expect(
+      branch.indexOf("loading || !source", containerAt),
+    ).toBeGreaterThan(containerAt);
   });
 
   it("renders loading and error states inside the scroll surface", () => {
@@ -57,8 +65,8 @@ describe("vertical Document View scroll surface (fix: scroll lock)", () => {
     // surface never swaps out from under the user's finger/wheel.
     expect(branch).toContain('renderLoading("Loading PDF…")');
     expect(branch).toContain('renderLoading("Preparing continuous view…")');
-    const errorAt = branch.indexOf("{error ? (");
-    const containerAt = branch.indexOf('data-reader-pdf-scroll="vertical"');
+    const errorAt = branch.indexOf('{error && viewMode === "vertical" ? (');
+    const containerAt = branch.indexOf("data-reader-pdf-scroll");
     expect(errorAt).toBeGreaterThan(containerAt);
   });
 

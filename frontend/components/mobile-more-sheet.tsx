@@ -8,29 +8,37 @@ import {
   type ReactNode,
 } from "react";
 import { createPortal } from "react-dom";
+import { useRouter } from "next/navigation";
 
 import { useAppearance } from "@/components/appearance-provider";
 import {
-  ArrowDownIcon,
-  BookmarkIcon,
   CheckIcon,
+  ChevronLeftIcon,
+  ChevronRightIcon,
   DownloadIcon,
-  FocusIcon,
-  HighlightIcon,
   ListIcon,
+  MicIcon,
   SearchIcon,
   SparklesIcon,
-  TimerIcon,
   TrashIcon,
   XIcon,
 } from "@/components/icons";
+import { AutoSkipSettingsPanel } from "@/components/auto-skip-settings";
+import { HoldToConfirmButton } from "@/components/hold-to-confirm-button";
 import { KittenAutoRetryToggle } from "@/components/kitten-auto-retry-toggle";
 import { SleepTimerPanel } from "@/components/sleep-timer-control";
 import { Toggle } from "@/components/toggle";
 import { usePlayback } from "@/components/playback-provider";
 import {
-  getKittenStatus,
+  ApiError,
+  deleteDocument,
+  errorMessage,
+  getBookUsageStats,
+  renameDocument,
+} from "@/lib/api";
+import {
   describeKittenDiagnostics,
+  getKittenStatus,
   setKittenForceOverride,
   setKittenThreadPreference,
   subscribeKittenTts,
@@ -48,23 +56,47 @@ import {
   clearPdfBlobCache,
   getPdfBlobCacheStats,
 } from "@/lib/pdf-blob-cache";
-import { THEME_OPTIONS, type ThemeId } from "@/lib/appearance";
-import type { SearchMatch } from "@/lib/annotations";
+import { removeCachedDocument, updateCachedDocument } from "@/lib/library-cache";
+import {
+  CURSOR_COLOR_PRESETS,
+  MAX_READER_FONT_SIZE,
+  MIN_READER_FONT_SIZE,
+  READER_FONTS,
+  THEME_OPTIONS,
+  clampReaderFontSize,
+  type ThemeId,
+} from "@/lib/appearance";
+import {
+  HIGHLIGHT_COLORS,
+  filterHighlights,
+  type SearchMatch,
+} from "@/lib/annotations";
+import {
+  formatUsageDuration,
+  formatUsageWords,
+} from "@/lib/usage-analytics";
 import {
   SHEET_MAX_SPEED,
   SHEET_MIN_SPEED,
   sheetSwipeDismisses,
 } from "@/lib/mobile-sheet";
 import type { PdfViewMode } from "@/lib/pdf-view";
-import type { Bookmark, Highlight } from "@/lib/types";
+import type {
+  AutoSkipOverrides,
+  BookUsageStats,
+  Bookmark,
+  Highlight,
+  HighlightColor,
+} from "@/lib/types";
 
 const FOCUS_RING =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent";
 
-
+/** Quick-strip speed presets (0.75x – 2.00x band). */
+const SPEED_PRESETS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 
 // ---------------------------------------------------------------------------
-// Generic 80dvh / 20dvh sheet shell (Batch 14)
+// Generic 80dvh / 20dvh sheet shell (Batch 14, unchanged contract)
 // ---------------------------------------------------------------------------
 
 export interface MobileMoreSheetProps {
@@ -200,7 +232,7 @@ export function MobileMoreSheet({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-[90] lg:hidden"
+      className="fixed inset-0 z-[90]"
       role="dialog"
       aria-modal="true"
       aria-label={label ?? "More"}
@@ -281,8 +313,43 @@ export function MobileMoreSheet({
 }
 
 // ---------------------------------------------------------------------------
-// Reader-specific sections
+// Unified reader sheet (Batch 16): ONE 80/20 sheet, six sticky tabs
 // ---------------------------------------------------------------------------
+
+export type MoreTabId = "quick" | "look" | "study" | "skip" | "audio" | "file";
+
+const MORE_TABS: Array<{ id: MoreTabId; label: string }> = [
+  { id: "quick", label: "Quick" },
+  { id: "look", label: "Look" },
+  { id: "study", label: "Study" },
+  { id: "skip", label: "Skip" },
+  { id: "audio", label: "Audio" },
+  { id: "file", label: "File" },
+];
+
+/** Last-opened tab persistence (brief; defaults to Quick). */
+const MORE_TAB_STORAGE_KEY = "shaberu_more_tab";
+
+function readStoredMoreTab(): MoreTabId {
+  if (typeof window === "undefined") return "quick";
+  try {
+    const stored = window.localStorage.getItem(MORE_TAB_STORAGE_KEY);
+    return MORE_TABS.some((tab) => tab.id === stored)
+      ? (stored as MoreTabId)
+      : "quick";
+  } catch {
+    return "quick";
+  }
+}
+
+function writeStoredMoreTab(tab: MoreTabId): void {
+  if (typeof window === "undefined") return;
+  try {
+    window.localStorage.setItem(MORE_TAB_STORAGE_KEY, tab);
+  } catch {
+    // Best effort.
+  }
+}
 
 function SheetSection({
   title,
@@ -338,10 +405,13 @@ export interface ReaderMoreSheetProps {
   open: boolean;
   onClose: () => void;
   title: string;
+  bookId: string;
   page: number;
   pageCount: number;
+  /** Tab to open on (quick actions / deep links); defaults to the last tab. */
+  openTab?: MoreTabId;
+  // Quick
   onOpenToc: () => void;
-  onOpenTimeline: () => void;
   autoScroll: boolean;
   onToggleAutoScroll: () => void;
   focusMode: boolean;
@@ -351,9 +421,13 @@ export interface ReaderMoreSheetProps {
   hasPdf: boolean;
   pdfViewMode: PdfViewMode;
   onPdfViewModeChange: (mode: PdfViewMode) => void;
+  quickStripVisible: boolean;
+  onQuickStripChange: (next: boolean) => void;
+  // Study
   searchQuery: string;
   onSearchQueryChange: (query: string) => void;
   searchMatches: SearchMatch[];
+  activeMatchIndex: number;
   onSelectMatch: (index: number) => void;
   bookmarks: Bookmark[];
   currentBookmarkPage: number | null;
@@ -363,38 +437,78 @@ export interface ReaderMoreSheetProps {
   highlights: Highlight[];
   onJumpToHighlight: (highlight: Highlight) => void;
   onRemoveHighlight: (highlightId: string) => void;
+  onOpenRecap: () => void;
+  onOpenCompanion: () => void;
+  onOpenVoiceStudio: () => void;
+  // Skip
+  autoSkipOverrides: AutoSkipOverrides;
+  onAutoSkipChange: (overrides: AutoSkipOverrides) => void;
+  onAutoSkipReset?: () => void;
+  // Audio
   kittenVoiceSelected: boolean;
   pagePrep: { done: number; total: number } | null;
   onPreparePage: () => void;
   onCancelPagePrep: () => void;
-  onOpenVoiceStudio: () => void;
-  onOpenDocumentTools: () => void;
+  // File
+  onTitleChange: (title: string) => void;
   offline: boolean;
   downloading: boolean;
   onDownloadChapter: () => void;
+  fileAvailable: boolean;
+  onRestoreFile: (file: File) => void;
+  onDeleted: () => void;
 }
 
 /**
- * The five Batch 14 sections inside the 80% sheet: Quick Strip, Reading &
- * Layout, Book & Study, Appearance, and Audio & Storage. Everything the
- * decluttered mobile header/dock shifted into the sheet lives here.
+ * The ONE unified reader More sheet (Batch 16): six sticky category tabs —
+ * Quick / Look / Study / Skip / Audio / File — so every tool is reachable in
+ * one tap with zero duplicates and NO separate document-tools screen. The
+ * old full-screen drawer is retired; its rename / delete / offline / stats /
+ * search / annotation flows live here as tabs.
  */
 export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
   const player = usePlayback();
   const appearance = useAppearance();
+  const router = useRouter();
   const kitten = useSyncExternalStore(
     subscribeKittenTts,
     getKittenStatus,
     getKittenStatus,
   );
+  const [tab, setTab] = useState<MoreTabId>("quick");
   const [neuralOnly, setNeuralOnly] = useState(false);
   const [neuralCacheBytes, setNeuralCacheBytes] = useState(0);
   const [pdfCacheBytes, setPdfCacheBytes] = useState(0);
+  const [highlightFilter, setHighlightFilter] = useState<
+    HighlightColor | "all"
+  >("all");
+  const [titleDraft, setTitleDraft] = useState(props.title);
+  const [renaming, setRenaming] = useState(false);
+  const [fileError, setFileError] = useState<string | null>(null);
+  const [fileNotice, setFileNotice] = useState<string | null>(null);
+  const [bookStats, setBookStats] = useState<BookUsageStats | null>(null);
+  const [bookStatsLoading, setBookStatsLoading] = useState(false);
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
+  const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
+  // Restore the briefly-persisted last tab (or an explicit deep-link tab)
+  // whenever the sheet opens.
   useEffect(() => {
+    if (!props.open) return;
+    setTab(props.openTab ?? readStoredMoreTab());
     setNeuralOnly(getNeuralOnlyPreference());
-  }, [props.open]);
+    setTitleDraft(props.title);
+    setFileError(null);
+    setFileNotice(null);
+    setQueueNotice(null);
+  }, [props.open, props.openTab, props.title]);
 
+  const changeTab = (next: MoreTabId) => {
+    setTab(next);
+    writeStoredMoreTab(next);
+  };
+
+  // Cache sizes for the two clear buttons (Audio + File tabs).
   useEffect(() => {
     if (!props.open) return;
     let active = true;
@@ -413,6 +527,72 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
     };
   }, [props.open]);
 
+  // Book stats (Active / Passive) for the Study tab.
+  useEffect(() => {
+    if (!props.open || tab !== "study") return;
+    let cancelled = false;
+    setBookStatsLoading(true);
+    getBookUsageStats(props.bookId)
+      .then((stats) => {
+        if (!cancelled) setBookStats(stats);
+      })
+      .catch(() => {
+        if (!cancelled) setBookStats(null);
+      })
+      .finally(() => {
+        if (!cancelled) setBookStatsLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [props.open, props.bookId, tab]);
+
+  const visibleHighlights = filterHighlights(props.highlights, highlightFilter);
+
+  const submitRename = async () => {
+    const next = titleDraft.trim();
+    if (!next || next === props.title || renaming) return;
+    setRenaming(true);
+    setFileError(null);
+    setFileNotice(null);
+    try {
+      await renameDocument(props.bookId, next);
+      updateCachedDocument(props.bookId, { title: next });
+      props.onTitleChange(next);
+      setFileNotice("Book renamed.");
+    } catch (cause) {
+      setFileError(errorMessage(cause));
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const confirmDeleteBook = async () => {
+    setFileError(null);
+    try {
+      try {
+        await deleteDocument(props.bookId);
+      } catch (cause) {
+        if (!(cause instanceof ApiError && cause.status === 404)) throw cause;
+      }
+      removeCachedDocument(props.bookId);
+      props.onClose();
+      props.onDeleted();
+      router.push("/");
+    } catch (cause) {
+      setFileError(errorMessage(cause));
+      throw cause;
+    }
+  };
+
+  const addToQueue = () => {
+    const added = player.addToQueue({
+      title: props.title,
+      documentId: props.bookId,
+    });
+    setQueueNotice(added ? "Added to the playback queue." : "Already queued.");
+  };
+
   const { onClose } = props;
   const pill = (
     <>
@@ -428,10 +608,122 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
       pill={pill}
       label="Reader more options"
     >
-      {/* 1. Quick Strip -------------------------------------------------- */}
-      <SheetSection title="Quick strip">
-        {/* Speed selector: 0.75x – 2.00x slider (the comfortable reading
-            band; the desktop dock keeps the full 0.5x–3.0x SpeedPopover). */}
+      {/* Sticky compact category tab bar: pinned right beneath the sheet
+          header so every tool is one tap away — zero endless scrolling. */}
+      <div
+        data-sheet-tabs=""
+        className="sticky top-0 z-20 -mx-4 mb-1 border-b border-line bg-black/95 px-4 py-1.5"
+      >
+        <div
+          role="tablist"
+          aria-label="More sheet categories"
+          className="hide-scrollbar flex items-center gap-1 overflow-x-auto"
+        >
+          {MORE_TABS.map((entry) => {
+            const active = tab === entry.id;
+            return (
+              <button
+                key={entry.id}
+                type="button"
+                role="tab"
+                aria-selected={active}
+                data-more-tab={entry.id}
+                onClick={() => changeTab(entry.id)}
+                className={`shrink-0 rounded-full px-3 py-1 font-label text-[10px] font-semibold transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+                  active
+                    ? "bg-accent text-black"
+                    : "border border-line text-white/60 hover:text-white"
+                }`}
+              >
+                {entry.label}
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {tab === "quick" && (
+        <QuickTab
+          player={player}
+          props={props}
+          onClose={onClose}
+        />
+      )}
+      {tab === "look" && <LookTab appearance={appearance} />}
+      {tab === "study" && (
+        <StudyTab
+          props={props}
+          visibleHighlights={visibleHighlights}
+          highlightFilter={highlightFilter}
+          onHighlightFilterChange={setHighlightFilter}
+          bookStats={bookStats}
+          bookStatsLoading={bookStatsLoading}
+          queueNotice={queueNotice}
+          onAddToQueue={addToQueue}
+          onOpenQueue={player.openQueue}
+        />
+      )}
+      {tab === "skip" && (
+        <SheetSection title="Auto-skip rules">
+          <AutoSkipSettingsPanel
+            overrides={props.autoSkipOverrides}
+            onChange={props.onAutoSkipChange}
+          />
+          {props.onAutoSkipReset && (
+            <SheetButton onClick={props.onAutoSkipReset}>
+              Use global defaults
+            </SheetButton>
+          )}
+        </SheetSection>
+      )}
+      {tab === "audio" && (
+        <AudioTab
+          props={props}
+          kitten={kitten}
+          neuralOnly={neuralOnly}
+          onNeuralOnlyChange={(next) => {
+            setNeuralOnly(next);
+            setNeuralOnlyPreference(next);
+          }}
+          neuralCacheBytes={neuralCacheBytes}
+          onNeuralCacheCleared={setNeuralCacheBytes}
+        />
+      )}
+      {tab === "file" && (
+        <FileTab
+          props={props}
+          titleDraft={titleDraft}
+          onTitleDraftChange={setTitleDraft}
+          renaming={renaming}
+          onSubmitRename={() => void submitRename()}
+          fileError={fileError}
+          fileNotice={fileNotice}
+          pdfCacheBytes={pdfCacheBytes}
+          onPdfCacheCleared={setPdfCacheBytes}
+          onConfirmDelete={() => void confirmDeleteBook()}
+          restoreInputRef={restoreInputRef}
+        />
+      )}
+    </MobileMoreSheet>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: Quick
+// ---------------------------------------------------------------------------
+
+function QuickTab({
+  player,
+  props,
+  onClose,
+}: {
+  player: ReturnType<typeof usePlayback>;
+  props: ReaderMoreSheetProps;
+  onClose: () => void;
+}) {
+  return (
+    <>
+      <SheetSection title="Speed">
         <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-[0.18em] text-white/40">
@@ -454,39 +746,31 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             className="mt-2 h-6 w-full accent-accent"
             aria-label={`Playback speed ${player.rate.toFixed(2)} times`}
           />
-          <div className="mt-0.5 flex justify-between font-mono text-[9px] text-white/30">
-            <span>{SHEET_MIN_SPEED.toFixed(2)}x</span>
-            <span>{SHEET_MAX_SPEED.toFixed(2)}x</span>
+          <div className="mt-1 flex flex-wrap gap-1">
+            {SPEED_PRESETS.map((preset) => {
+              const active = Math.abs(player.rate - preset) < 0.001;
+              return (
+                <button
+                  key={preset}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => player.setRate(preset)}
+                  className={`rounded-full border px-2.5 py-0.5 font-mono text-[10px] tabular-nums transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+                    active
+                      ? "border-accent bg-accent/15 text-accent"
+                      : "border-line text-white/60 hover:text-white"
+                  }`}
+                >
+                  {preset.toFixed(2)}x
+                </button>
+              );
+            })}
           </div>
         </div>
-        <SheetButton onClick={props.onOpenToc}>
-          <ListIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          TOC / Pages
-        </SheetButton>
-        <SheetButton onClick={props.onOpenTimeline}>
-          <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Reading timeline
-        </SheetButton>
-        <SheetButton
-          onClick={props.onToggleAutoScroll}
-          pressed={props.autoScroll}
-        >
-          <ArrowDownIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Auto-scroll
-        </SheetButton>
-        <SheetButton onClick={props.onToggleFocus} pressed={props.focusMode}>
-          <FocusIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Focus mode
-        </SheetButton>
       </SheetSection>
 
-      {/* 2. Reading & Layout --------------------------------------------- */}
-      <SheetSection title="Reading & layout">
-        <div
-          className="flex items-center gap-1"
-          role="group"
-          aria-label="Reading view"
-        >
+      <SheetSection title="Reading">
+        <div className="flex items-center gap-1" role="group" aria-label="Reading view">
           {props.hasPdf && (
             <button
               type="button"
@@ -515,15 +799,15 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           </button>
         </div>
         <div
-          className="flex flex-col gap-1"
+          className="grid grid-cols-3 gap-1"
           role="group"
           aria-label="PDF layout mode"
         >
           {(
             [
-              { id: "single", label: "Single Page" },
-              { id: "vertical", label: "Vertical Scroll" },
-              { id: "swipe", label: "Horizontal Swipe" },
+              { id: "single", label: "Single" },
+              { id: "vertical", label: "Vertical" },
+              { id: "swipe", label: "Horizontal" },
             ] as Array<{ id: PdfViewMode; label: string }>
           ).map((option) => (
             <button
@@ -531,7 +815,7 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
               type="button"
               aria-pressed={props.pdfViewMode === option.id}
               onClick={() => props.onPdfViewModeChange(option.id)}
-              className={`min-h-10 rounded-xl border px-3 text-left text-[11px] font-medium transition ${FOCUS_RING} ${
+              className={`min-h-10 rounded-xl border px-2 text-[10px] font-medium transition ${FOCUS_RING} ${
                 props.pdfViewMode === option.id
                   ? "border-accent bg-accent/10 text-accent"
                   : "border-line text-white/70"
@@ -541,12 +825,95 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             </button>
           ))}
         </div>
+        <SheetButton onClick={props.onToggleAutoScroll} pressed={props.autoScroll}>
+          Auto-scroll
+        </SheetButton>
+        <SheetButton onClick={props.onToggleFocus} pressed={props.focusMode}>
+          Focus mode
+        </SheetButton>
         <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
           <Toggle
-            checked={appearance.settings.applyThemeToPdf}
-            onChange={(next) =>
-              appearance.updateSettings({ applyThemeToPdf: next })
-            }
+            checked={props.quickStripVisible}
+            onChange={props.onQuickStripChange}
+            aria-label="Show quick actions"
+            label="Show quick actions"
+            hint="Floating pill strip above the player (hidden in Focus Mode)"
+          />
+        </div>
+      </SheetSection>
+
+      <SheetSection title="TOC / Pages">
+        <SheetButton
+          onClick={() => {
+            onClose();
+            props.onOpenToc();
+          }}
+        >
+          <ListIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+          Open TOC / Pages
+        </SheetButton>
+      </SheetSection>
+
+      <SheetSection title="Sleep timer">
+        <SleepTimerPanel />
+      </SheetSection>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: Look (the single canonical theme set + typography + cursor)
+// ---------------------------------------------------------------------------
+
+function LookTab({
+  appearance,
+}: {
+  appearance: ReturnType<typeof useAppearance>;
+}) {
+  const { settings, updateSettings } = appearance;
+  return (
+    <>
+      <SheetSection title="Theme">
+        <div className="grid grid-cols-2 gap-1.5" role="group" aria-label="Theme">
+          {THEME_OPTIONS.map((option) => {
+            const active = settings.theme === option.id;
+            return (
+              <button
+                key={option.id}
+                type="button"
+                aria-pressed={active}
+                data-theme-card={option.id}
+                onClick={() => updateSettings({ theme: option.id as ThemeId })}
+                className={`flex min-h-11 flex-col items-start gap-1 rounded-xl border px-3 py-2 text-left transition ${FOCUS_RING} ${
+                  active
+                    ? "border-accent bg-accent/10"
+                    : "border-line hover:border-accent/50"
+                }`}
+              >
+                <span className="flex items-center gap-1" aria-hidden="true">
+                  {option.swatches.map((swatch) => (
+                    <span
+                      key={swatch}
+                      className="h-2.5 w-2.5 rounded-full border border-white/20"
+                      style={{ backgroundColor: swatch }}
+                    />
+                  ))}
+                </span>
+                <span
+                  className={`text-[11px] font-semibold ${
+                    active ? "text-accent" : "text-white/80"
+                  }`}
+                >
+                  {option.label}
+                </span>
+              </button>
+            );
+          })}
+        </div>
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <Toggle
+            checked={settings.applyThemeToPdf}
+            onChange={(next) => updateSettings({ applyThemeToPdf: next })}
             aria-label="Apply theme to PDF"
             label="Apply theme to PDF"
             hint="Tint the document surface with the active theme"
@@ -554,8 +921,125 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
         </div>
       </SheetSection>
 
-      {/* 3. Book & Study -------------------------------------------------- */}
-      <SheetSection title="Book & study">
+      <SheetSection title="Reader typography">
+        <label className="flex min-h-11 items-center gap-2 rounded-xl border border-line bg-surface-low px-3">
+          <span className="shrink-0 font-mono text-[9px] uppercase tracking-wide text-white/40">
+            Font
+          </span>
+          <select
+            value={settings.font}
+            onChange={(event) =>
+              updateSettings({
+                font: event.target.value as (typeof READER_FONTS)[number]["id"],
+              })
+            }
+            aria-label="Reader font family"
+            className={`min-w-0 flex-1 bg-transparent py-2 text-[12px] text-white focus:outline-none ${FOCUS_RING}`}
+          >
+            {READER_FONTS.map((font) => (
+              <option key={font.id} value={font.id} className="bg-black">
+                {font.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <div className="flex items-center justify-between gap-2">
+            <span className="font-mono text-[9px] uppercase tracking-wide text-white/40">
+              Font size
+            </span>
+            <span className="font-mono text-[11px] tabular-nums text-white">
+              {settings.fontSize}px
+            </span>
+          </div>
+          <input
+            type="range"
+            min={MIN_READER_FONT_SIZE}
+            max={MAX_READER_FONT_SIZE}
+            step={1}
+            value={settings.fontSize}
+            onChange={(event) =>
+              updateSettings({
+                fontSize: clampReaderFontSize(Number(event.target.value)),
+              })
+            }
+            className="mt-2 h-6 w-full accent-accent"
+            aria-label="Reader font size"
+          />
+        </div>
+      </SheetSection>
+
+      <SheetSection title="Cursor highlight style">
+        <div
+          className="flex flex-wrap gap-1.5"
+          role="group"
+          aria-label="Cursor highlight color"
+        >
+          {CURSOR_COLOR_PRESETS.map((color) => {
+            const active = settings.cursorColor.toLowerCase() === color.toLowerCase();
+            return (
+              <button
+                key={color}
+                type="button"
+                aria-pressed={active}
+                aria-label={`Cursor color ${color}`}
+                onClick={() => updateSettings({ cursorColor: color })}
+                className={`flex h-8 w-8 items-center justify-center rounded-full border transition ${FOCUS_RING} ${
+                  active
+                    ? "border-accent ring-2 ring-accent"
+                    : "border-line hover:border-accent/50"
+                }`}
+              >
+                <span
+                  className="h-4 w-4 rounded-full"
+                  style={{ backgroundColor: color }}
+                  aria-hidden="true"
+                />
+              </button>
+            );
+          })}
+        </div>
+      </SheetSection>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: Study
+// ---------------------------------------------------------------------------
+
+function StudyTab({
+  props,
+  visibleHighlights,
+  highlightFilter,
+  onHighlightFilterChange,
+  bookStats,
+  bookStatsLoading,
+  queueNotice,
+  onAddToQueue,
+  onOpenQueue,
+}: {
+  props: ReaderMoreSheetProps;
+  visibleHighlights: Highlight[];
+  highlightFilter: HighlightColor | "all";
+  onHighlightFilterChange: (next: HighlightColor | "all") => void;
+  bookStats: BookUsageStats | null;
+  bookStatsLoading: boolean;
+  queueNotice: string | null;
+  onAddToQueue: () => void;
+  onOpenQueue: () => void;
+}) {
+  const stepMatch = (delta: number) => {
+    if (props.searchMatches.length === 0) return;
+    const next =
+      (props.activeMatchIndex + delta + props.searchMatches.length) %
+      props.searchMatches.length;
+    props.onSelectMatch(next);
+  };
+
+  return (
+    <>
+      <SheetSection title="Search in document">
         <label className="flex min-h-11 items-center gap-2 rounded-xl border border-line bg-surface-low px-3">
           <SearchIcon className="h-4 w-4 shrink-0 text-white/45" aria-hidden="true" />
           <input
@@ -566,6 +1050,22 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             aria-label="Search in this document"
             className="min-w-0 flex-1 bg-transparent py-2 text-[12px] text-white placeholder:text-white/35 focus:outline-none"
           />
+          <button
+            type="button"
+            aria-label="Previous match"
+            onClick={() => stepMatch(-1)}
+            className={`shrink-0 rounded-full p-1 text-white/55 transition hover:text-accent ${FOCUS_RING}`}
+          >
+            <ChevronLeftIcon className="h-3.5 w-3.5" />
+          </button>
+          <button
+            type="button"
+            aria-label="Next match"
+            onClick={() => stepMatch(1)}
+            className={`shrink-0 rounded-full p-1 text-white/55 transition hover:text-accent ${FOCUS_RING}`}
+          >
+            <ChevronRightIcon className="h-3.5 w-3.5" />
+          </button>
         </label>
         {props.searchQuery.trim() && (
           <p className="px-1 font-mono text-[9px] text-white/45" role="status">
@@ -586,11 +1086,12 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             <span className="line-clamp-1">{match.text}</span>
           </button>
         ))}
+      </SheetSection>
 
-        <div className="mt-1 flex items-center justify-between gap-2 px-1">
-          <span className="flex items-center gap-1.5 font-mono text-[9px] uppercase tracking-[0.16em] text-white/45">
-            <BookmarkIcon className="h-3.5 w-3.5" aria-hidden="true" />
-            Bookmarks ({props.bookmarks.length})
+      <SheetSection title="Bookmarks">
+        <div className="flex items-center justify-between gap-2 px-1">
+          <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-white/45">
+            {props.bookmarks.length} saved
           </span>
           <button
             type="button"
@@ -599,7 +1100,7 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           >
             {props.currentBookmarkPage !== null
               ? "Remove page bookmark"
-              : "Bookmark page"}
+              : "Bookmark current page"}
           </button>
         </div>
         {props.bookmarks.length === 0 ? (
@@ -631,17 +1132,41 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             </div>
           ))
         )}
+      </SheetSection>
 
-        <div className="mt-1 flex items-center gap-1.5 px-1 font-mono text-[9px] uppercase tracking-[0.16em] text-white/45">
-          <HighlightIcon className="h-3.5 w-3.5" aria-hidden="true" />
-          Highlights ({props.highlights.length})
+      <SheetSection title="Highlights">
+        <div
+          className="flex flex-wrap gap-1"
+          role="group"
+          aria-label="Filter highlights by color"
+        >
+          {(["all", ...HIGHLIGHT_COLORS] as Array<HighlightColor | "all">).map(
+            (color) => {
+              const active = highlightFilter === color;
+              return (
+                <button
+                  key={color}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => onHighlightFilterChange(color)}
+                  className={`rounded-full border px-2.5 py-0.5 font-label text-[10px] capitalize transition-colors duration-state-change motion-reduce:transition-none ${FOCUS_RING} ${
+                    active
+                      ? "border-accent bg-accent/15 text-accent"
+                      : "border-line text-white/60 hover:text-white"
+                  }`}
+                >
+                  {color}
+                </button>
+              );
+            },
+          )}
         </div>
-        {props.highlights.length === 0 ? (
+        {visibleHighlights.length === 0 ? (
           <p className="px-1 text-[10px] text-white/35">
             No highlights yet — select text to highlight.
           </p>
         ) : (
-          props.highlights.slice(0, 8).map((highlight) => (
+          visibleHighlights.slice(0, 8).map((highlight) => (
             <div
               key={highlight.id}
               className="flex items-center gap-1.5 rounded-xl border border-line px-2 py-1"
@@ -667,15 +1192,114 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             </div>
           ))
         )}
+      </SheetSection>
 
-        <div className="mt-1 flex items-center gap-1.5 px-1 font-mono text-[9px] uppercase tracking-[0.16em] text-white/45">
-          <TimerIcon className="h-3.5 w-3.5" aria-hidden="true" />
-          Sleep timer
+      <SheetSection title="AI tools">
+        <SheetButton onClick={props.onOpenRecap}>
+          <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+          Quick Recap
+        </SheetButton>
+        <SheetButton onClick={props.onOpenCompanion}>
+          <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+          AI Companion
+        </SheetButton>
+        <SheetButton onClick={props.onOpenVoiceStudio}>
+          <MicIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+          Voice Studio
+        </SheetButton>
+      </SheetSection>
+
+      <SheetSection title="Playback queue">
+        <div className="flex items-center gap-1.5">
+          <SheetButton onClick={onAddToQueue} className="flex-1">
+            Add to Queue
+          </SheetButton>
+          <SheetButton onClick={onOpenQueue} className="flex-1">
+            Open Queue
+          </SheetButton>
         </div>
-        <SleepTimerPanel />
+        {queueNotice && (
+          <p role="status" className="px-1 font-mono text-[9px] text-white/50">
+            {queueNotice}
+          </p>
+        )}
+      </SheetSection>
 
+      <SheetSection title="Book stats">
+        {bookStatsLoading ? (
+          <p className="px-1 text-[10px] text-white/40">Loading stats…</p>
+        ) : bookStats ? (
+          <div className="grid grid-cols-2 gap-1.5">
+            <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+              <p className="font-mono text-[9px] uppercase tracking-wide text-white/40">
+                Active
+              </p>
+              <p className="font-mono text-[13px] tabular-nums text-white">
+                {formatUsageDuration(bookStats.active_seconds)}
+              </p>
+              <p className="font-mono text-[9px] text-white/40">
+                {formatUsageWords(bookStats.active_words)} words
+              </p>
+            </div>
+            <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+              <p className="font-mono text-[9px] uppercase tracking-wide text-white/40">
+                Passive
+              </p>
+              <p className="font-mono text-[13px] tabular-nums text-white">
+                {formatUsageDuration(bookStats.passive_seconds)}
+              </p>
+            </div>
+          </div>
+        ) : (
+          <p className="px-1 text-[10px] text-white/35">
+            No usage recorded for this book yet.
+          </p>
+        )}
+      </SheetSection>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: Audio
+// ---------------------------------------------------------------------------
+
+function AudioTab({
+  props,
+  kitten,
+  neuralOnly,
+  onNeuralOnlyChange,
+  neuralCacheBytes,
+  onNeuralCacheCleared,
+}: {
+  props: ReaderMoreSheetProps;
+  kitten: ReturnType<typeof getKittenStatus>;
+  neuralOnly: boolean;
+  onNeuralOnlyChange: (next: boolean) => void;
+  neuralCacheBytes: number;
+  onNeuralCacheCleared: (bytes: number) => void;
+}) {
+  return (
+    <>
+      <SheetSection title="Voices">
+        <SheetButton onClick={props.onOpenVoiceStudio}>
+          <MicIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+          Choose a voice
+        </SheetButton>
+        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+          <Toggle
+            checked={neuralOnly}
+            onChange={onNeuralOnlyChange}
+            aria-label="Neural voices only (no browser fallback)"
+            label="Neural voices only"
+            hint="No browser fallback — playback pauses and buffers instead"
+          />
+        </div>
+      </SheetSection>
+
+      <SheetSection title="Offline & preparation">
         {props.kittenVoiceSelected && (
-          <div className="mt-1 rounded-xl border border-line bg-surface-low px-3 py-2">
+          <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
             {props.pagePrep ? (
               <div className="flex items-center justify-between gap-2">
                 <span
@@ -724,22 +1348,12 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
             )}
           </div>
         )}
-
-        <SheetButton onClick={props.onOpenVoiceStudio}>
-          <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Voice studio
-        </SheetButton>
-        <SheetButton onClick={props.onOpenDocumentTools}>
-          <BookmarkIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Document tools (rename, delete, offline)
-        </SheetButton>
-        {!props.offline && (
+        {!props.offline ? (
           <SheetButton onClick={props.onDownloadChapter}>
             <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {props.downloading ? "Saving page…" : "Save page for offline"}
+            {props.downloading ? "Saving page…" : "Download chapter for offline"}
           </SheetButton>
-        )}
-        {props.offline && (
+        ) : (
           <p className="flex items-center gap-1.5 px-1 font-mono text-[9px] text-tertiary">
             <CheckIcon className="h-3 w-3" aria-hidden="true" />
             Offline cached
@@ -747,54 +1361,7 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
         )}
       </SheetSection>
 
-      {/* 4. Appearance ---------------------------------------------------- */}
-      <SheetSection title="Appearance">
-        <div
-          className="grid grid-cols-2 gap-1.5"
-          role="group"
-          aria-label="Theme"
-        >
-          {THEME_OPTIONS.map((option) => {
-            const active = appearance.settings.theme === option.id;
-            return (
-              <button
-                key={option.id}
-                type="button"
-                aria-pressed={active}
-                onClick={() =>
-                  appearance.updateSettings({ theme: option.id as ThemeId })
-                }
-                className={`min-h-10 rounded-xl border px-3 text-left text-[11px] font-medium transition ${FOCUS_RING} ${
-                  active
-                    ? "border-accent bg-accent/10 text-accent"
-                    : "border-line text-white/70 hover:border-accent/50 hover:text-white"
-                }`}
-              >
-                {option.label}
-              </button>
-            );
-          })}
-        </div>
-      </SheetSection>
-
-      {/* 5. Audio & Storage ----------------------------------------------- */}
-      <SheetSection title="Audio & storage">
-        <SheetButton onClick={props.onOpenVoiceStudio}>
-          <SparklesIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Choose a voice
-        </SheetButton>
-        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
-          <Toggle
-            checked={neuralOnly}
-            onChange={(next) => {
-              setNeuralOnly(next);
-              setNeuralOnlyPreference(next);
-            }}
-            aria-label="Neural voices only (no browser fallback)"
-            label="Neural voices only"
-            hint="No browser fallback — playback pauses and buffers instead"
-          />
-        </div>
+      <SheetSection title="Engine">
         <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
           <span className="font-mono text-[8px] uppercase tracking-wide text-white/40">
             WASM threads
@@ -847,7 +1414,7 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           onClick={() => {
             void clearTtsAudioCache().then(() => {
               getTtsAudioCacheSize()
-                .then(setNeuralCacheBytes)
+                .then(onNeuralCacheCleared)
                 .catch(() => undefined);
             });
           }}
@@ -855,11 +1422,104 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           <TrashIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
           Clear neural audio cache ({formatCacheMb(neuralCacheBytes)})
         </SheetButton>
+      </SheetSection>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Tab: File (rename / offline / restore / delete — no separate modal)
+// ---------------------------------------------------------------------------
+
+function FileTab({
+  props,
+  titleDraft,
+  onTitleDraftChange,
+  renaming,
+  onSubmitRename,
+  fileError,
+  fileNotice,
+  pdfCacheBytes,
+  onPdfCacheCleared,
+  onConfirmDelete,
+  restoreInputRef,
+}: {
+  props: ReaderMoreSheetProps;
+  titleDraft: string;
+  onTitleDraftChange: (next: string) => void;
+  renaming: boolean;
+  onSubmitRename: () => void;
+  fileError: string | null;
+  fileNotice: string | null;
+  pdfCacheBytes: number;
+  onPdfCacheCleared: (bytes: number) => void;
+  onConfirmDelete: () => void;
+  restoreInputRef: React.RefObject<HTMLInputElement | null>;
+}) {
+  return (
+    <>
+      <SheetSection title="Rename document">
+        <label className="flex min-h-11 items-center gap-2 rounded-xl border border-line bg-surface-low px-3">
+          <input
+            type="text"
+            value={titleDraft}
+            onChange={(event) => onTitleDraftChange(event.target.value)}
+            aria-label="Document title"
+            className="min-w-0 flex-1 bg-transparent py-2 text-[12px] text-white focus:outline-none"
+          />
+          <button
+            type="button"
+            disabled={renaming || !titleDraft.trim() || titleDraft.trim() === props.title}
+            onClick={onSubmitRename}
+            className={`shrink-0 rounded-full border border-accent/40 bg-accent/10 px-2.5 py-1 font-label text-[10px] font-semibold text-accent transition hover:bg-accent/20 disabled:opacity-40 motion-reduce:transition-none ${FOCUS_RING}`}
+          >
+            {renaming ? "Saving…" : "Save"}
+          </button>
+        </label>
+        {fileNotice && (
+          <p role="status" className="px-1 font-mono text-[9px] text-accent">
+            {fileNotice}
+          </p>
+        )}
+      </SheetSection>
+
+      <SheetSection title="Offline & restore">
+        {props.fileAvailable === false ? (
+          <>
+            <p className="px-1 text-[10px] leading-snug text-ochre">
+              The original PDF is missing from the server — restore it to keep
+              Document View.
+            </p>
+            <SheetButton onClick={() => restoreInputRef.current?.click()}>
+              <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+              Restore missing PDF
+            </SheetButton>
+          </>
+        ) : (
+          <SheetButton onClick={props.onDownloadChapter}>
+            <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {props.offline
+              ? "Re-save PDF for offline"
+              : "Save PDF for offline"}
+          </SheetButton>
+        )}
+        <input
+          ref={restoreInputRef}
+          type="file"
+          accept=".pdf,application/pdf"
+          className="sr-only"
+          aria-label="Choose PDF to restore"
+          onChange={(event) => {
+            const file = event.target.files?.[0] ?? null;
+            event.target.value = "";
+            if (file) props.onRestoreFile(file);
+          }}
+        />
         <SheetButton
           onClick={() => {
             void clearPdfBlobCache().then(() => {
               getPdfBlobCacheStats()
-                .then((stats) => setPdfCacheBytes(stats.totalBytes))
+                .then((stats) => onPdfCacheCleared(stats.totalBytes))
                 .catch(() => undefined);
             });
           }}
@@ -868,6 +1528,20 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           Clear offline PDF cache ({formatCacheMb(pdfCacheBytes)})
         </SheetButton>
       </SheetSection>
-    </MobileMoreSheet>
+
+      <SheetSection title="Danger zone">
+        {fileError && (
+          <p role="alert" className="px-1 text-[10px] text-red-300">
+            {fileError}
+          </p>
+        )}
+        <HoldToConfirmButton
+          onConfirm={onConfirmDelete}
+          label="Hold to delete document"
+          completeLabel="Document deleted"
+          className="w-full"
+        />
+      </SheetSection>
+    </>
   );
 }

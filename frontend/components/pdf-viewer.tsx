@@ -26,6 +26,19 @@ import {
 } from "@/lib/pdf-view";
 import { pdfThemeClass as resolvePdfThemeClass } from "@/lib/appearance";
 import {
+  FULL_RES_CACHE_LIMIT,
+  PREVIEW_CACHE_LIMIT,
+  PREVIEW_TARGET_WIDTH,
+  buildPreRenderQueue,
+  computeDirectionalWindow,
+  createLruCache,
+  effectiveCanvasDpr,
+  slotBoxFor,
+  swipeDirectionFor,
+  type LruCache,
+  type SwipeDirection,
+} from "@/lib/pdf-prerender";
+import {
   highlightColorMeta,
   highlightIntervalFromOffsets,
   highlightSentenceScope,
@@ -67,6 +80,15 @@ interface PdfPageProxy {
     transform: number[];
   };
   getTextContent(): Promise<{ items: PdfTextItem[] }>;
+  /**
+   * Batch 16 offscreen bitmap rendering: the pre-render scheduler paints
+   * cached full-res/preview canvases for neighbors through the same pdfjs
+   * page object react-pdf uses (no extra document parse, no network).
+   */
+  render(params: {
+    canvasContext: CanvasRenderingContext2D | null;
+    viewport: { width: number; height: number };
+  }): { promise: Promise<void> };
 }
 
 interface PdfDocumentProxy {
@@ -412,6 +434,12 @@ interface PdfPageSurfaceProps {
   searchTerm: string | null;
   /** Non-null only on the page being narrated — exactly ONE cursor at a time. */
   activeSentence: string | null;
+  /**
+   * Batch 16: cached full-res/preview bitmap for this page (object URL).
+   * Painted as the `loading` underlay so the canvas has real content before
+   * react-pdf finishes — zero grey spinner flashes on swipes/turns.
+   */
+  previewUrl?: string | null;
   onTextSelect?: (
     text: string,
     rect: DOMRect,
@@ -430,6 +458,7 @@ const PdfPageSurface = memo(function PdfPageSurface({
   pageTextFor,
   searchTerm,
   activeSentence,
+  previewUrl,
   onTextSelect,
 }: PdfPageSurfaceProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
@@ -663,10 +692,28 @@ const PdfPageSurface = memo(function PdfPageSurface({
             });
           }}
           loading={
-            <div
-              className="animate-pulse bg-white/10"
-              style={{ width, height: height ?? Math.round(width * 1.3) }}
-            />
+            previewUrl ? (
+              // Cached bitmap underlay: real page content is painted while
+              // react-pdf renders the interactive canvas on top of it.
+              // Runtime canvas object URLs — next/image cannot optimize these.
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={previewUrl}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="select-none object-contain"
+                style={{ width, height: height ?? undefined }}
+              />
+            ) : (
+              <div
+                className="animate-pulse bg-white/10"
+                style={{
+                  width,
+                  height: height ?? Math.round(width * 1.3),
+                }}
+              />
+            )
           }
         />
       </div>
@@ -889,6 +936,121 @@ export function PdfViewer({
     end: number;
   } | null>(null);
 
+  // ---- Batch 16: directional pre-render + bitmap LRU cache --------------------
+  // The active page renders first; neighbors pre-render in the current swipe
+  // direction (5 ahead / 3 behind, flipping on backward moves). Full-res
+  // bitmaps (~14, DPR capped at 1.75) + lightweight previews (~36 nearby /
+  // recently visited pages) paint instantly instead of grey spinner boxes.
+  const directionRef = useRef<SwipeDirection>(1);
+  const lastDirectionPageRef = useRef<number | null>(null);
+  /** MRU list of recently visited pages (preview targets, capped at 40). */
+  const recentPagesRef = useRef<number[]>([]);
+  const fullResCacheRef = useRef<LruCache<string> | null>(null);
+  const previewCacheRef = useRef<LruCache<string> | null>(null);
+  const [fullResUrls, setFullResUrls] = useState<Record<number, string>>({});
+  const [previewUrls, setPreviewUrls] = useState<Record<number, string>>({});
+
+  const ensureBitmapCaches = useCallback(() => {
+    if (!fullResCacheRef.current) {
+      fullResCacheRef.current = createLruCache<string>(
+        FULL_RES_CACHE_LIMIT,
+        (key, url) => {
+          URL.revokeObjectURL(url);
+          setFullResUrls((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        },
+      );
+    }
+    if (!previewCacheRef.current) {
+      previewCacheRef.current = createLruCache<string>(
+        PREVIEW_CACHE_LIMIT,
+        (key, url) => {
+          URL.revokeObjectURL(url);
+          setPreviewUrls((prev) => {
+            if (!(key in prev)) return prev;
+            const next = { ...prev };
+            delete next[key];
+            return next;
+          });
+        },
+      );
+    }
+  }, []);
+
+  /**
+   * Render one page offscreen into the LRU bitmap cache. Sequential callers
+   * keep the main thread smooth; a failed bitmap is never fatal (the
+   * on-demand react-pdf canvas still paints the page).
+   */
+  const renderBitmapFor = useCallback(
+    async (
+      pageNumber: number,
+      tier: "full" | "preview",
+      targetWidth: number,
+    ): Promise<void> => {
+      const proxy = documentProxy;
+      if (!proxy || !(pageNumber >= 1)) return;
+      ensureBitmapCaches();
+      const cache =
+        tier === "full" ? fullResCacheRef.current : previewCacheRef.current;
+      if (!cache || cache.has(pageNumber)) return;
+      try {
+        const page = await proxy.getPage(pageNumber);
+        const base = page.getViewport({ scale: 1 });
+        if (!(base.width > 0) || !(base.height > 0)) return;
+        const scale = Math.max(Number(targetWidth) || 1, 1) / base.width;
+        const viewport = page.getViewport({ scale });
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.max(1, Math.round(viewport.width));
+        canvas.height = Math.max(1, Math.round(viewport.height));
+        const context = canvas.getContext("2d");
+        if (!context) return;
+        await page.render({ canvasContext: context, viewport }).promise;
+        const blob = await new Promise<Blob | null>((resolve) => {
+          canvas.toBlob((value) => resolve(value), "image/png");
+        });
+        if (!blob || blob.size <= 0) return;
+        const url = URL.createObjectURL(blob);
+        cache.set(pageNumber, url);
+        if (tier === "full") {
+          setFullResUrls((prev) => ({ ...prev, [pageNumber]: url }));
+        } else {
+          setPreviewUrls((prev) => ({ ...prev, [pageNumber]: url }));
+        }
+      } catch {
+        // Bitmap layer miss only: the interactive canvas path is unaffected.
+      }
+    },
+    [documentProxy, ensureBitmapCaches],
+  );
+
+  // Track recent pages (MRU) + infer swipe direction from spoken-page moves.
+  useEffect(() => {
+    const page = Math.trunc(pageNumber) || 1;
+    directionRef.current = swipeDirectionFor(
+      directionRef.current,
+      lastDirectionPageRef.current,
+      page,
+    );
+    lastDirectionPageRef.current = page;
+    const recent = recentPagesRef.current.filter((entry) => entry !== page);
+    recent.unshift(page);
+    recentPagesRef.current = recent.slice(0, 40);
+  }, [pageNumber]);
+
+  // Document change/unmount: drop (and revoke) every cached bitmap for the
+  // old document — the LRU's evict hook prunes the state maps too.
+  useEffect(() => {
+    return () => {
+      fullResCacheRef.current?.clear();
+      previewCacheRef.current?.clear();
+    };
+  }, [docKey]);
+
   const file = useMemo(() => (source ? { data: source } : null), [source]);
 
   const pageKeyFor = useCallback(
@@ -1082,6 +1244,13 @@ export function PdfViewer({
               } catch {
                 // Fall through to the placeholder size for this page.
               }
+              // Batch 16: default to page 1's measured aspect ratio (the
+              // first chunk always resolves it) before the US Letter
+              // fallback, so an odd page can never collapse to half height.
+              const primary = sizes[0];
+              if (primary && primary.width > 0 && primary.height > 0) {
+                return { width: primary.width, height: primary.height };
+              }
               return FALLBACK_SIZE;
             }),
           );
@@ -1120,7 +1289,8 @@ export function PdfViewer({
   // heights at the current column width.
   const verticalPageWidth = useMemo(() => {
     if (!needsAllSizes || !pageSizes) return DEFAULT_WIDTH;
-    return Math.max(Math.min(box.width - 16, MAX_PAGE_WIDTH), 200);
+    // Batch 16: edge-to-edge full-bleed pages on mobile (px-1 gutter).
+    return Math.max(Math.min(box.width - 8, MAX_PAGE_WIDTH), 200);
   }, [needsAllSizes, pageSizes, box.width]);
 
   const verticalGeometry = useMemo<PageGeometry[] | null>(() => {
@@ -1147,7 +1317,8 @@ export function PdfViewer({
   // Swipe geometry: per-page fitted widths + cumulative offsets.
   const swipeLayout = useMemo(() => {
     if (viewMode !== "swipe" || !pageSizes || pageSizes.length === 0) return null;
-    const availableWidth = Math.max(box.width - 24, 200);
+    // Batch 16: near-zero gutter (px-1) so pages fill the phone edge-to-edge.
+    const availableWidth = Math.max(box.width - 8, 200);
     const availableHeight = Math.max(box.height - 24, 240);
     const widths = pageSizes.map((size) =>
       fitPageWidth(size, availableWidth, availableHeight),
@@ -1160,6 +1331,84 @@ export function PdfViewer({
     }
     return { widths, offsets };
   }, [viewMode, pageSizes, box.width, box.height]);
+
+  /** Layout width of a page slot in the current mode (for DPR-capped renders). */
+  const slotWidthForPage = useCallback(
+    (page: number): number => {
+      if (viewMode === "swipe" && swipeLayout) {
+        const index = Math.min(
+          Math.max(page, 1),
+          swipeLayout.widths.length,
+        ) - 1;
+        return swipeLayout.widths[index] ?? DEFAULT_WIDTH;
+      }
+      const size =
+        viewMode === "single"
+          ? (singleSize ??
+            pageSizes?.[Math.min(Math.max(page, 1), numPages) - 1])
+          : pageSizes?.[page - 1];
+      const availableWidth = Math.max(box.width - 16, 200);
+      const availableHeight = Math.max(box.height - 16, 240);
+      if (size && size.width > 0 && size.height > 0) {
+        return fitPageWidth(size, availableWidth, availableHeight);
+      }
+      return Math.max(Math.min(availableWidth, MAX_PAGE_WIDTH), 240);
+    },
+    [viewMode, swipeLayout, singleSize, pageSizes, numPages, box.width, box.height],
+  );
+
+  // Pre-render scheduler: full-res directional window first (active page at
+  // the head of the queue, never behind prefetch work), then lightweight
+  // previews for the extended window + recently visited pages.
+  useEffect(() => {
+    if (!documentProxy || numPages <= 0) return undefined;
+    if (viewMode !== "swipe" && viewMode !== "single") return undefined;
+    let cancelled = false;
+    const dpr = effectiveCanvasDpr(
+      typeof window !== "undefined" ? window.devicePixelRatio : 1,
+    );
+    const run = async () => {
+      ensureBitmapCaches();
+      const windowRange = computeDirectionalWindow(
+        pageNumber,
+        numPages,
+        directionRef.current,
+      );
+      const queue = buildPreRenderQueue(windowRange);
+      for (const page of queue) {
+        if (cancelled) return;
+        await renderBitmapFor(page, "full", slotWidthForPage(page) * dpr);
+      }
+      const previewPages = new Set<number>();
+      for (
+        let page = windowRange.start - 6;
+        page <= windowRange.end + 6;
+        page += 1
+      ) {
+        if (page >= 1 && page <= numPages) previewPages.add(page);
+      }
+      for (const page of recentPagesRef.current.slice(0, 40)) {
+        if (page >= 1 && page <= numPages) previewPages.add(page);
+      }
+      const ordered = [...previewPages].sort((left, right) => left - right);
+      for (const page of ordered) {
+        if (cancelled) return;
+        await renderBitmapFor(page, "preview", PREVIEW_TARGET_WIDTH);
+      }
+    };
+    void run().catch(() => undefined);
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    documentProxy,
+    numPages,
+    viewMode,
+    pageNumber,
+    slotWidthForPage,
+    renderBitmapFor,
+    ensureBitmapCaches,
+  ]);
 
   // ---- Initial positioning per document / layout mode -------------------------
   // Runs once geometry exists and resume hydration has settled. For a fresh
@@ -1264,6 +1513,14 @@ export function PdfViewer({
   const reportVisiblePage = useCallback(
     (page: number | null) => {
       if (page === null || page <= 0) return;
+      // Batch 16: scroll-driven direction inference — the pre-render window
+      // flips asymmetry the moment the user starts swiping backward.
+      directionRef.current = swipeDirectionFor(
+        directionRef.current,
+        lastDirectionPageRef.current,
+        page,
+      );
+      lastDirectionPageRef.current = page;
       if (visiblePageRef.current === page) return;
       visiblePageRef.current = page;
       onVisiblePageChange?.(page);
@@ -1719,12 +1976,41 @@ export function PdfViewer({
     </div>
   );
 
+  // ---- Batch 16: gutter-aware desktop nav arrows -----------------------------
+  // Touch/mobile swipes natively (arrows hidden via the md media query in
+  // globals.css); desktop (md:+) keeps subtle < / > buttons parked OUTSIDE
+  // the page margin in the gutter whenever one exists. Plain computation (no
+  // hooks): this region renders after the error early-return, so hooks here
+  // would be conditional.
+  let currentSlotWidth = box.width;
+  if (viewMode === "swipe" && swipeLayout) {
+    const index = Math.min(
+      Math.max(pageNumber, 1),
+      swipeLayout.widths.length,
+    ) - 1;
+    currentSlotWidth = swipeLayout.widths[index] ?? box.width;
+  } else if (viewMode === "single") {
+    const size = singleSize;
+    if (size && size.width > 0 && size.height > 0) {
+      currentSlotWidth = fitPageWidth(
+        size,
+        Math.max(box.width - 16, 200),
+        Math.max(box.height - 16, 240),
+      );
+    } else {
+      currentSlotWidth = Math.max(Math.min(box.width - 16, MAX_PAGE_WIDTH), 240);
+    }
+  }
+  const arrowGutter = (box.width - currentSlotWidth) / 2;
+  const arrowInset = arrowGutter >= 44 ? Math.max(4, (arrowGutter - 32) / 2) : 4;
+
   const edgeButtons =
     numPages > 1 && viewMode !== "vertical" ? (
       <>
         <button
           type="button"
-          className="pdf-mode-nav absolute left-1 top-1/2 z-10 -translate-y-1/2 sm:left-2"
+          className="pdf-mode-nav absolute top-1/2 z-10 -translate-y-1/2"
+          style={{ left: arrowInset }}
           aria-label="Previous page"
           disabled={pageNumber <= 1}
           onClick={() => navigateToPage(pageNumber - 1)}
@@ -1733,7 +2019,8 @@ export function PdfViewer({
         </button>
         <button
           type="button"
-          className="pdf-mode-nav absolute right-1 top-1/2 z-10 -translate-y-1/2 sm:right-2"
+          className="pdf-mode-nav absolute top-1/2 z-10 -translate-y-1/2"
+          style={{ right: arrowInset }}
           aria-label="Next page"
           disabled={pageNumber >= numPages}
           onClick={() => navigateToPage(pageNumber + 1)}
@@ -1743,257 +2030,285 @@ export function PdfViewer({
       </>
     ) : null;
 
-  // ---- Single Page mode ---------------------------------------------------------
-  if (viewMode === "single") {
-    const size = singleSize;
-    const pageWidth = size
-      ? fitPageWidth(
-          size,
-          Math.max(box.width - 16, 200),
-          Math.max(box.height - 16, 240),
-        )
-      : Math.max(Math.min(box.width - 16, MAX_PAGE_WIDTH), 240);
-    const pageHeight = size
-      ? Math.round(pageWidth * (size.height / size.width))
-      : Math.round(pageWidth * 1.3);
-    return (
-      <div
-        ref={rootRef}
-        data-pdf-theme={dataPdfTheme}
-        className="relative h-full w-full outline-none"
-        onKeyDown={handleNavKeyDown}
-        tabIndex={0}
-        role="group"
-        aria-label={`PDF page ${pageNumber}${numPages ? ` of ${numPages}` : ""}`}
-      >
-        {missingFile ? (
-          <div className="flex h-full w-full items-center justify-center px-2">
-            {missingPdfBanner}
-          </div>
-        ) : loading || !source ? (
-          <div className="flex h-full w-full items-center justify-center px-2">
-            <span
-              className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
-              style={{
-                width: Math.min(pageWidth, box.width - 32),
-                height: Math.min(pageHeight, box.height - 32),
-              }}
-            />
-          </div>
-        ) : (
-          <Document
-            file={file}
-            onLoadSuccess={handleDocLoad}
-            onLoadError={() => setError("Could not render this PDF.")}
-            loading={null}
-          >
-            <div className="flex h-full w-full items-center justify-center px-2">
-              {documentProxy && singleSize ? (
-                <PdfPageSurface
-                  documentProxy={documentProxy}
-                  pageNumber={Math.min(Math.max(pageNumber, 1), Math.max(numPages, 1))}
-                  pageKey={pageKeyFor(pageNumber)}
-                  width={pageWidth}
-                  pdfThemeClass={pdfThemeClass}
-                  highlights={highlights}
-                  pageTextFor={pageTextFor}
-                  searchTerm={searchTerm}
-                  activeSentence={activeSentence}
-                  onTextSelect={onTextSelect}
-                />
-              ) : (
-                <span
-                  className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
-                  style={{
-                    width: Math.min(pageWidth, box.width - 32),
-                    height: Math.min(pageHeight, box.height - 32),
-                  }}
-                />
-              )}
-            </div>
-          </Document>
-        )}
-        {edgeButtons}
-      </div>
-    );
-  }
+  // ---- Batch 16: one hoisted <Document> across all three layout modes --------
+  // The pdfjs instance (and the in-memory PDF bytes) survives Single <->
+  // Vertical <-> Horizontal switches: toggling the view mode never re-fetches
+  // and never resets to a blank screen.
+  const singlePage = Math.min(Math.max(pageNumber, 1), Math.max(numPages, 1));
+  const singleSizeResolved =
+    singleSize ?? pageSizes?.[singlePage - 1] ?? null;
+  const singleWidth = singleSizeResolved
+    ? fitPageWidth(
+        singleSizeResolved,
+        Math.max(box.width - 16, 200),
+        Math.max(box.height - 16, 240),
+      )
+    : Math.max(Math.min(box.width - 16, MAX_PAGE_WIDTH), 240);
+  // Locked aspect box: consistent full-width slot height BEFORE the canvas
+  // render completes (page 1's ratio until this page's dimensions resolve).
+  const singleBox = slotBoxFor(
+    singleWidth,
+    singleSizeResolved ? [singleSizeResolved] : null,
+    singlePage,
+  );
 
-  // ---- Vertical Scroll mode (default, windowed continuous PDF) -------------------
-  if (viewMode === "vertical") {
-    return (
-      <div
-        ref={rootRef}
-        data-pdf-theme={dataPdfTheme}
-        className="relative flex h-full min-h-0 w-full flex-col"
-      >
-        {/* The scroll surface is mounted immediately — even while the PDF
-            downloads or dimensions are being measured — so touch/wheel
-            scrolling works from the very first frame with no mode toggle. */}
+  const singleInner = (
+    <div className="flex h-full w-full items-center justify-center px-1 sm:px-2">
+      {documentProxy ? (
         <div
-          ref={scrollRef}
-          data-reader-pdf-scroll="vertical"
-          className="reader-pdf-scroll min-h-0 h-full w-full flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-2 pt-2"
-          style={{ WebkitOverflowScrolling: "touch" }}
+          style={{
+            width: singleBox.width,
+            height: singleBox.height,
+            aspectRatio: singleBox.aspectRatio,
+          }}
         >
-          {missingFile ? (
-            missingPdfBanner
-          ) : (
-            <>
-              {error ? (
-                <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
-                  {error}
-                </div>
-              ) : loading || !source ? (
-                renderLoading("Loading PDF…")
-              ) : (
-                <Document
-                  file={file}
-                  onLoadSuccess={handleDocLoad}
-                  onLoadError={() => setError("Could not render this PDF.")}
-                  loading={null}
-                >
-              {verticalGeometry ? (
-                <div
-                  className="relative mx-auto w-full"
-                  style={{
-                    height: verticalTotalHeight,
-                    maxWidth: MAX_PAGE_WIDTH,
-                  }}
-                >
-                  {verticalGeometry.map((geometry, index) => {
-                    const page = index + 1;
-                    const mounted =
-                      verticalWindow !== null &&
-                      index >= verticalWindow.start &&
-                      index <= verticalWindow.end;
-                    return (
-                      <div
-                        key={pageKeyFor(page)}
-                        aria-hidden={mounted ? undefined : "true"}
-                        className="absolute left-1/2 -translate-x-1/2"
-                        style={{
-                          top: geometry.top,
-                          width: verticalPageWidth,
-                          height: geometry.height,
-                        }}
-                      >
-                        {mounted && documentProxy ? (
-                          <PdfPageSurface
-                            documentProxy={documentProxy}
-                            pageNumber={page}
-                            pageKey={pageKeyFor(page)}
-                            width={verticalPageWidth}
-                            height={geometry.height}
-                            pdfThemeClass={pdfThemeClass}
-                            highlights={highlights}
-                            pageTextFor={pageTextFor}
-                            searchTerm={searchTerm}
-                            activeSentence={
-                              activeSentence && page === pageNumber
-                                ? activeSentence
-                                : null
-                            }
-                            onTextSelect={onTextSelect}
-                          />
-                        ) : null}
-                      </div>
-                    );
-                  })}
-                </div>
-                  ) : (
-                    renderLoading("Preparing continuous view…")
-                  )}
-                </Document>
-              )}
-            </>
-          )}
+          <PdfPageSurface
+            documentProxy={documentProxy}
+            pageNumber={singlePage}
+            pageKey={pageKeyFor(singlePage)}
+            width={singleBox.width}
+            height={singleBox.height}
+            pdfThemeClass={pdfThemeClass}
+            highlights={highlights}
+            pageTextFor={pageTextFor}
+            searchTerm={searchTerm}
+            activeSentence={activeSentence}
+            previewUrl={fullResUrls[singlePage] ?? previewUrls[singlePage] ?? null}
+            onTextSelect={onTextSelect}
+          />
         </div>
-      </div>
-    );
-  }
+      ) : (
+        <span
+          className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
+          style={{
+            width: Math.min(singleBox.width, box.width - 32),
+            height: Math.min(singleBox.height, box.height - 32),
+          }}
+        />
+      )}
+    </div>
+  );
 
-  // ---- Horizontal Swipe mode ------------------------------------------------------
+  // ---- Vertical Scroll mode content (windowed continuous PDF) -------------------
+  const verticalInner = verticalGeometry ? (
+    <div
+      className="relative mx-auto w-full"
+      style={{
+        height: verticalTotalHeight,
+        maxWidth: MAX_PAGE_WIDTH,
+      }}
+    >
+      {verticalGeometry.map((geometry, index) => {
+        const page = index + 1;
+        const mounted =
+          verticalWindow !== null &&
+          index >= verticalWindow.start &&
+          index <= verticalWindow.end;
+        const cached = fullResUrls[page] ?? previewUrls[page] ?? null;
+        return (
+          <div
+            key={pageKeyFor(page)}
+            aria-hidden={mounted ? undefined : "true"}
+            className="absolute left-1/2 -translate-x-1/2"
+            style={{
+              top: geometry.top,
+              width: verticalPageWidth,
+              // Locked aspect slot: geometry.height comes from the page's own
+              // measured dimensions (page 1's ratio until it resolves), so
+              // no slot ever collapses to half height while rendering.
+              height: geometry.height,
+            }}
+          >
+            {mounted && documentProxy ? (
+              <PdfPageSurface
+                documentProxy={documentProxy}
+                pageNumber={page}
+                pageKey={pageKeyFor(page)}
+                width={verticalPageWidth}
+                height={geometry.height}
+                pdfThemeClass={pdfThemeClass}
+                highlights={highlights}
+                pageTextFor={pageTextFor}
+                searchTerm={searchTerm}
+                activeSentence={
+                  activeSentence && page === pageNumber ? activeSentence : null
+                }
+                previewUrl={cached}
+                onTextSelect={onTextSelect}
+              />
+            ) : cached ? (
+              // Lightweight preview bitmap: real page content during fast
+              // scrolls instead of an empty placeholder.
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={cached}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="h-full w-full select-none rounded-xl border border-line object-contain shadow-2xl"
+              />
+            ) : null}
+          </div>
+        );
+      })}
+    </div>
+  ) : (
+    renderLoading("Preparing continuous view…")
+  );
+
+  // ---- Horizontal Swipe mode content -------------------------------------------
+  const swipeInner = swipeLayout ? (
+    <div
+      ref={trackRef}
+      className="reader-pdf-track flex h-full w-full snap-x snap-mandatory items-center overflow-x-auto overflow-y-hidden overscroll-x-contain"
+      style={{ WebkitOverflowScrolling: "touch" }}
+    >
+      {swipeLayout.widths.map((width, index) => {
+        const page = index + 1;
+        const mounted =
+          swipeWindow !== null &&
+          index >= swipeWindow.start &&
+          index <= swipeWindow.end;
+        // Batch 16: locked aspect slot — the exact page height is known
+        // BEFORE the canvas renders (page 1's ratio until it resolves), so
+        // slots never collapse or jump while loading.
+        const box = slotBoxFor(width, pageSizes, page);
+        const cached = fullResUrls[page] ?? previewUrls[page] ?? null;
+        return (
+          <div
+            key={pageKeyFor(page)}
+            className="flex h-full shrink-0 snap-start items-center justify-center"
+            style={{
+              width,
+              marginRight:
+                index < swipeLayout.widths.length - 1 ? PAGE_GAP : 0,
+            }}
+          >
+            {mounted && documentProxy ? (
+              <PdfPageSurface
+                documentProxy={documentProxy}
+                pageNumber={page}
+                pageKey={pageKeyFor(page)}
+                width={width}
+                height={box.height}
+                pdfThemeClass={pdfThemeClass}
+                highlights={highlights}
+                pageTextFor={pageTextFor}
+                searchTerm={searchTerm}
+                activeSentence={
+                  activeSentence && page === pageNumber ? activeSentence : null
+                }
+                // Cached bitmap painted under the canvas: content is already
+                // there before the CSS snap settles — zero grey spinners.
+                previewUrl={cached}
+                onTextSelect={onTextSelect}
+              />
+            ) : cached ? (
+              // eslint-disable-next-line @next/next/no-img-element
+              <img
+                src={cached}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                className="select-none rounded-xl border border-line object-contain shadow-2xl"
+                style={{
+                  width: box.width,
+                  height: box.height,
+                  aspectRatio: box.aspectRatio,
+                }}
+              />
+            ) : (
+              <div
+                aria-hidden="true"
+                className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
+                style={{
+                  width: box.width,
+                  height: box.height,
+                  aspectRatio: box.aspectRatio,
+                }}
+              />
+            )}
+          </div>
+        );
+      })}
+    </div>
+  ) : (
+    renderLoading("Preparing pages…")
+  );
+
+  // ---- Unified root -------------------------------------------------------------
+  // ONE <Document> at a stable position for every layout mode: the pdfjs
+  // instance and the in-memory PDF bytes survive Single <-> Vertical <->
+  // Horizontal switches (never re-fetched, never a blank reset). The scroll
+  // container mounts from the very first frame even while the PDF downloads
+  // or dimensions are measured, so touch/wheel panning works immediately and
+  // loading/error states render inside the surface — never swapping out from
+  // under the user's finger.
+  const rootNavProps =
+    viewMode === "vertical"
+      ? {}
+      : {
+          onKeyDown: handleNavKeyDown,
+          tabIndex: 0,
+          role: "group" as const,
+          "aria-label": `PDF page ${pageNumber}${
+            numPages ? ` of ${numPages}` : ""
+          }`,
+        };
+
   return (
     <div
       ref={rootRef}
       data-pdf-theme={dataPdfTheme}
-      className="relative h-full w-full outline-none"
-      onKeyDown={handleNavKeyDown}
-      tabIndex={0}
-      role="group"
-      aria-label={`PDF page ${pageNumber}${numPages ? ` of ${numPages}` : ""}`}
+      className={
+        viewMode === "vertical"
+          ? "relative flex h-full min-h-0 w-full flex-col"
+          : "relative h-full w-full outline-none"
+      }
+      {...rootNavProps}
     >
       {missingFile ? (
         <div className="flex h-full w-full items-center justify-center px-2">
           {missingPdfBanner}
         </div>
-      ) : loading || !source ? (
-        renderLoading("Loading PDF…")
       ) : (
-        <Document
-          file={file}
-          onLoadSuccess={handleDocLoad}
-          onLoadError={() => setError("Could not render this PDF.")}
-          loading={null}
+        <div
+          ref={scrollRef}
+          data-reader-pdf-scroll={
+            viewMode === "vertical" ? "vertical" : undefined
+          }
+          className={
+            viewMode === "vertical"
+              ? "reader-pdf-scroll min-h-0 h-full w-full flex-1 overflow-y-auto overflow-x-hidden overscroll-contain touch-pan-y px-1 pt-2 sm:px-2"
+              : "h-full w-full"
+          }
+          style={
+            viewMode === "vertical"
+              ? { WebkitOverflowScrolling: "touch" }
+              : undefined
+          }
         >
-          {!swipeLayout ? (
-            renderLoading("Preparing pages…")
-          ) : (
-            <div
-              ref={trackRef}
-              className="reader-pdf-track flex h-full w-full snap-x snap-mandatory items-center overflow-x-auto overflow-y-hidden overscroll-x-contain"
-              style={{ WebkitOverflowScrolling: "touch" }}
-            >
-              {swipeLayout.widths.map((width, index) => {
-                const page = index + 1;
-                const mounted =
-                  swipeWindow !== null &&
-                  index >= swipeWindow.start &&
-                  index <= swipeWindow.end;
-                const size = pageSizes?.[index];
-                const placeholderHeight = size
-                  ? Math.round(width * (size.height / size.width))
-                  : Math.round(width * 1.3);
-                return (
-                  <div
-                    key={pageKeyFor(page)}
-                    className="flex h-full shrink-0 snap-start items-center justify-center"
-                    style={{
-                      width,
-                      marginRight:
-                        index < swipeLayout.widths.length - 1 ? PAGE_GAP : 0,
-                    }}
-                  >
-                    {mounted && documentProxy ? (
-                      <PdfPageSurface
-                        documentProxy={documentProxy}
-                        pageNumber={page}
-                        pageKey={pageKeyFor(page)}
-                        width={width}
-                        pdfThemeClass={pdfThemeClass}
-                        highlights={highlights}
-                        pageTextFor={pageTextFor}
-                        searchTerm={searchTerm}
-                        activeSentence={
-                          activeSentence && page === pageNumber
-                            ? activeSentence
-                            : null
-                        }
-                        onTextSelect={onTextSelect}
-                      />
-                    ) : (
-                      <div
-                        aria-hidden="true"
-                        className="animate-pulse rounded-xl border border-line bg-white/[0.03]"
-                        style={{ width, height: placeholderHeight }}
-                      />
-                    )}
-                  </div>
-                );
-              })}
+          {error && viewMode === "vertical" ? (
+            <div className="rounded-2xl border border-line px-4 py-6 text-center text-xs text-white/60">
+              {error}
             </div>
+          ) : loading || !source ? (
+            renderLoading("Loading PDF…")
+          ) : (
+            <Document
+              file={file}
+              onLoadSuccess={handleDocLoad}
+              onLoadError={() => setError("Could not render this PDF.")}
+              loading={null}
+            >
+              {viewMode === "single"
+                ? singleInner
+                : viewMode === "vertical"
+                  ? verticalInner
+                  : swipeInner}
+            </Document>
           )}
-        </Document>
+        </div>
       )}
       {edgeButtons}
     </div>

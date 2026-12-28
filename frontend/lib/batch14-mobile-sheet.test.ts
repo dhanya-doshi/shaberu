@@ -110,17 +110,15 @@ describe("MobileMoreSheet — exact 80dvh / 20dvh split (dvh, never vh)", () => 
     expect(sheet).toContain("animate-slide-up");
   });
 
-  it("carries all five required sections", () => {
-    expect(sheet).toContain("Quick strip");
-    expect(sheet).toContain("Reading & layout");
-    expect(sheet).toContain("Book & study");
-    expect(sheet).toContain("Appearance");
-    expect(sheet).toContain("Audio & storage");
-    // Quick strip: 0.75x – 2.00x speed slider + TOC/Pages hand-off.
+  it("carries the unified tool set (Batch 16: six sticky tabs)", () => {
+    // Batch 16 replaced the five stacked sections with six sticky category
+    // tabs (Quick / Look / Study / Skip / Audio / File) — the batch16 suite
+    // asserts the tab contract in detail; here the tool inventory stays.
+    expect(sheet).toContain("SPEED_PRESETS");
     expect(sheetLib).toContain("SHEET_MIN_SPEED = 0.75");
     expect(sheetLib).toContain("SHEET_MAX_SPEED = 2");
     expect(sheet).toContain("TOC / Pages");
-    // Audio & storage: neural-only, threads, auto-retry, force, diagnostics,
+    // Audio tools: neural-only, threads, auto-retry, force, diagnostics,
     // and both cache clearers.
     expect(sheet).toContain("Neural voices only");
     expect(sheet).toContain("KITTEN_THREAD_OPTIONS");
@@ -146,16 +144,19 @@ describe("editorial theme fidelity for the sheet (globals.css)", () => {
 });
 
 describe("decluttered mobile reader (<640px)", () => {
-  it("ultra-slim top bar: ~42px + safe-area, Back + title + Focus only", () => {
-    expect(reader).toContain("h-[42px]");
-    expect(reader).toContain("pt-[env(safe-area-inset-top)]");
-    // Single-line truncated title with tiny Page X/Y when space fits.
-    expect(reader).toContain("min-[421px]:inline");
+  it("ultra-slim top bar: ~44px + safe-area, Back + title + compact cluster", () => {
+    // Batch 16: Speechify header — ~44px (h-11) + safe-area-inset-top.
+    expect(reader).toContain("h-11 max-w-3xl items-center gap-0.5 px-2 pt-[env(safe-area-inset-top)]");
+    // Single-line truncated title (page data moved to the dock metadata strip).
+    expect(reader).toContain("truncate font-headline text-[12px] font-semibold");
     // Secondary header controls hide on mobile (they live in the sheet).
     expect(reader).toContain(
       "icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8",
     );
     expect(reader).toContain('className="hidden shrink-0 sm:relative"');
+    // Mobile right cluster: [Clean/Document toggle] [Bookmark] [••• More].
+    expect(reader).toContain("data-header-more");
+    expect(reader).toContain('className="flex shrink-0 items-center gap-0.5 sm:hidden"');
   });
 
   it("minimal dock: dvh content height + edge-to-edge scrubber + 5 controls", () => {
@@ -163,30 +164,35 @@ describe("decluttered mobile reader (<640px)", () => {
     expect(reader).toContain("pb-[max(0.5rem,env(safe-area-inset-bottom))]");
     // Edge-to-edge scrubber tier on mobile.
     expect(reader).toContain("-mx-3 flex min-w-0 items-center gap-1.5 px-2 pt-1");
-    // TOC + speed pill leave the mobile dock (sheet-only there).
+    // Desktop TOC stays in the dock row; mobile TOC lives in the metadata strip.
     expect(reader).toContain(
       "reader-dock-toc icon-button order-3 hidden h-11 w-11 shrink-0 sm:order-2 sm:inline-flex",
     );
-    expect(reader).toContain("order-4 relative hidden shrink-0 sm:order-6 sm:block");
-    // The More button is the fifth 44px control and badges the live speed.
+    // Batch 16: dedicated always-visible Speed button (no More badge).
+    expect(reader).toContain("data-dock-speed");
+    expect(reader).toContain("order-4 relative shrink-0 sm:order-6");
+    // Mobile dock More is gone (header ••• opens the unified sheet); the
+    // desktop More stays badge-free.
     expect(reader).toContain(
-      "icon-button relative order-5 h-11 w-11 shrink-0 sm:order-7 sm:h-9 sm:w-9",
+      "icon-button order-5 hidden h-11 w-11 shrink-0 sm:order-7 sm:inline-flex sm:h-9 sm:w-9",
     );
-    expect(reader).toContain("{player.rate.toFixed(2)}x");
+    expect(reader).not.toContain("More — speed");
     // 44px transport on mobile.
     expect(reader).toContain(
       "flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-accent",
     );
   });
 
-  it("wires the More sheet with every shifted control", () => {
+  it("wires the ONE unified More sheet with every shifted control", () => {
     expect(reader).toContain("ReaderMoreSheet");
     expect(reader).toContain("mobileMoreOpen");
     expect(reader).toContain("setMobileMoreOpen(false)");
     expect(reader).toContain("onOpenToc");
-    expect(reader).toContain("onOpenDocumentTools");
     expect(reader).toContain("onPreparePage");
     expect(reader).toContain("onOpenVoiceStudio");
+    // Batch 16: the separate Document-tools drawer hand-off is retired.
+    expect(reader).not.toContain("onOpenDocumentTools");
+    expect(reader).not.toContain("ReaderMoreDrawer");
   });
 });
 
