@@ -5,7 +5,8 @@ import { memo, useEffect, useRef, useState, type FormEvent } from "react";
 
 import { DocumentCover } from "@/components/document-cover";
 import { HoldToConfirmButton } from "@/components/hold-to-confirm-button";
-import { CheckIcon, ListIcon, XIcon } from "@/components/icons";
+import { CheckIcon, DownloadIcon, ListIcon, XIcon } from "@/components/icons";
+import { PrepareChapterModal } from "@/components/prepare-chapter-modal";
 import { usePlayback } from "@/components/playback-provider";
 import { errorMessage } from "@/lib/api";
 import { durationSecondsFromWords } from "@/lib/reading-time";
@@ -68,6 +69,8 @@ function DocumentCardBase({
 }: DocumentCardProps) {
   const player = usePlayback();
   const [menuOpen, setMenuOpen] = useState(false);
+  // Batch 17: phone-specific "Prepare chapter before opening" entry.
+  const [prepareOpen, setPrepareOpen] = useState(false);
   const [renameOpen, setRenameOpen] = useState(false);
   const [draftTitle, setDraftTitle] = useState(document.title);
   const [busy, setBusy] = useState(false);
@@ -196,6 +199,23 @@ function DocumentCardBase({
         </Link>
 
         <div className="document-tile-actions">
+          {/* Batch 17 (mobile <768px only): prepare the chapter audio BEFORE
+              opening the PDF — cloud worker when connected, resumable local
+              IndexedDB pre-renderer otherwise. Desktop stays uncluttered
+              (the subtle link lives in the reader sheet's Audio tab). */}
+          <button
+            type="button"
+            className="document-card-action md:hidden"
+            aria-label={`Prepare chapter before opening ${document.title}`}
+            title="Prepare chapter before opening"
+            disabled={!docId}
+            onClick={() => {
+              setMenuOpen(false);
+              setPrepareOpen(true);
+            }}
+          >
+            <DownloadIcon className="h-3 w-3" />
+          </button>
           <button
             type="button"
             className={`document-card-action ${queued ? "text-accent" : ""}`}
@@ -339,6 +359,16 @@ function DocumentCardBase({
             </div>
           </form>
         </div>
+      )}
+
+      {docId && (
+        <PrepareChapterModal
+          open={prepareOpen}
+          onClose={() => setPrepareOpen(false)}
+          bookId={docId}
+          title={document.title}
+          totalPages={document.total_pages ?? 1}
+        />
       )}
     </article>
   );

@@ -54,6 +54,7 @@ class Settings:
     tts_api_timeout: float
     tts_api_connect_timeout: float
     tts_api_format: str
+    cloud_prep_worker_url: str | None
 
     @property
     def allow_credentials(self) -> bool:
@@ -125,4 +126,11 @@ def get_settings() -> Settings:
         tts_api_timeout=tts_api_timeout,
         tts_api_connect_timeout=tts_api_connect_timeout,
         tts_api_format=(os.getenv("TTS_API_FORMAT") or "mp3").strip().lower() or "mp3",
+        # Batch 17: optional Azure Container Apps Kokoro worker that prepares
+        # whole chapters server-side (phone can close). Unset today — the
+        # frontend honestly falls back to local on-device preparation.
+        cloud_prep_worker_url=(
+            os.getenv("CLOUD_PREP_WORKER_URL") or ""
+        ).strip().rstrip("/")
+        or None,
     )

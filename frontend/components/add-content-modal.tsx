@@ -10,6 +10,7 @@ import {
   UploadIcon,
   XIcon,
 } from "@/components/icons";
+import { PrepareChapterModal } from "@/components/prepare-chapter-modal";
 import {
   errorMessage,
   ingestText,
@@ -109,6 +110,11 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
   const [busy, setBusy] = useState(false);
   const [stageIndex, setStageIndex] = useState(0);
   const [complete, setComplete] = useState(false);
+  const [pendingFinish, setPendingFinish] = useState<{
+    message: string;
+    document?: DocumentSummary;
+  } | null>(null);
+  const [prepareFromUpload, setPrepareFromUpload] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [url, setUrl] = useState("");
   const [title, setTitle] = useState("");
@@ -133,6 +139,8 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
       setBusy(false);
       setStageIndex(0);
       setComplete(false);
+      setPendingFinish(null);
+      setPrepareFromUpload(false);
       setSelectedFile(null);
       return;
     }
@@ -147,16 +155,25 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
 
   if (!open) return null;
 
+  // Batch 17: post-upload prompt — instead of auto-closing, ask whether the
+  // reader wants to prepare the chapter audio BEFORE opening (mobile-first
+  // entry; cloud worker when connected, resumable local prep otherwise).
   const finish = (message: string, document?: DocumentSummary) => {
     setComplete(true);
-    closeTimerRef.current = window.setTimeout(() => {
-      onAdded(message, document);
-      setUrl("");
-      setTitle("");
-      setText("");
-      setSelectedFile(null);
-      onClose();
-    }, 620);
+    setPendingFinish({ message, document });
+  };
+
+  const finishClose = () => {
+    const pending = pendingFinish;
+    setPendingFinish(null);
+    setPrepareFromUpload(false);
+    setComplete(false);
+    onAdded(pending?.message ?? "Added.", pending?.document);
+    setUrl("");
+    setTitle("");
+    setText("");
+    setSelectedFile(null);
+    onClose();
   };
 
   const runStaged = async (
@@ -326,6 +343,39 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
             <XIcon className="h-5 w-5" />
           </button>
         </div>
+
+        {complete && pendingFinish && (
+          <div
+            data-post-upload-prompt=""
+            className="mt-4 rounded-2xl border border-accent/40 bg-accent/10 p-4"
+          >
+            <p className="text-sm font-medium text-white">
+              {pendingFinish.message}
+            </p>
+            <p className="mt-1 text-[11px] leading-relaxed text-white/60">
+              Prepare the chapter audio before opening so listening starts
+              instantly — on phones this runs while the app is closed once the
+              cloud worker is connected, or locally with this tab open.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button
+                type="button"
+                data-prepare-after-upload=""
+                className="btn-primary rounded-full px-4 py-2 text-xs"
+                onClick={() => setPrepareFromUpload(true)}
+              >
+                Prepare chapter before opening
+              </button>
+              <button
+                type="button"
+                className="rounded-full border border-line px-4 py-2 text-xs text-white/70 transition hover:text-white motion-reduce:transition-none"
+                onClick={finishClose}
+              >
+                Done
+              </button>
+            </div>
+          </div>
+        )}
 
         <div className="mt-5 grid gap-2 sm:grid-cols-2">
           {MODES.map((entry) => {
@@ -543,6 +593,26 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
           </p>
         )}
       </section>
+
+      {/* Batch 17: post-upload "Prepare chapter before opening" sheet. */}
+      {prepareFromUpload &&
+        pendingFinish?.document &&
+        (pendingFinish.document.id || pendingFinish.document.document_id) && (
+          <PrepareChapterModal
+            open={prepareFromUpload}
+            onClose={() => {
+              setPrepareFromUpload(false);
+              finishClose();
+            }}
+            bookId={
+              pendingFinish.document.id ||
+              pendingFinish.document.document_id ||
+              ""
+            }
+            title={pendingFinish.document.title}
+            totalPages={pendingFinish.document.total_pages ?? 1}
+          />
+        )}
     </div>
   );
 }

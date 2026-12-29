@@ -124,6 +124,21 @@ export function hasMarkdownSyntax(text: string): boolean {
 }
 
 /**
+ * True when the text contains single-delimiter inline emphasis (`*italic*`
+ * or `_italic_`). `hasMarkdownSyntax` only fires on `**`/`__`, so a sentence
+ * like "she *whispered* and left" would otherwise render its literal asterisks
+ * in the Clean Text viewer — batch 17 routes those through the same token
+ * formatter that strips the markers and applies <em>.
+ */
+export function hasInlineEmphasisMarkdown(text: string): boolean {
+  const raw = String(text ?? "");
+  if (!raw.includes("*") && !raw.includes("_")) return false;
+  return (
+    /\*[^*\s][^*\n]*\*/.test(raw) || /(?<![\w_])_[^_\s][^_\n]*_(?![\w_])/.test(raw)
+  );
+}
+
+/**
  * Remove Markdown syntax tokens (headings, emphasis, code ticks, tables,
  * list/quote markers, links) while keeping every spoken word in order.
  */
