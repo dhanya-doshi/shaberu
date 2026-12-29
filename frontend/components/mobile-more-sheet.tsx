@@ -237,11 +237,12 @@ export function MobileMoreSheet({
       aria-modal="true"
       aria-label={label ?? "More"}
     >
-      {/* Stationary blurred top 20% backdrop: fixed while the sheet scrolls,
-          blur applied strictly while open, tap anywhere to dismiss. */}
+      {/* Mobile (<768px): stationary blurred top 20% backdrop — fixed while
+          the sheet scrolls, blur applied strictly while open, tap anywhere
+          to dismiss. */}
       <div
         data-sheet-backdrop=""
-        className="fixed left-0 right-0 top-0 z-0 h-[20dvh] cursor-pointer"
+        className="fixed left-0 right-0 top-0 z-0 h-[20dvh] cursor-pointer md:hidden"
         style={{
           backdropFilter: "blur(10px) saturate(1.08)",
           WebkitBackdropFilter: "blur(10px) saturate(1.08)",
@@ -250,10 +251,21 @@ export function MobileMoreSheet({
         onClick={dismiss}
         aria-hidden="true"
       />
-      {/* Bottom 80% scrollable sheet. */}
+      {/* PC / tablet (md:+): blurred dimmed backdrop behind the centered
+          floating modal — click outside or Esc closes cleanly. */}
+      <div
+        data-sheet-backdrop-desktop=""
+        className="fixed inset-0 z-0 hidden cursor-pointer bg-black/45 backdrop-blur-md md:block"
+        onClick={dismiss}
+        aria-hidden="true"
+      />
+      {/* Bottom 80% scrollable sheet on mobile; the SAME panel becomes a
+          narrow centered floating modal (max-w-[560px] w-[92vw]
+          max-h-[82dvh]) on md:+ — sharp corners on Editorial themes via the
+          globals.css rules. */}
       <div
         data-mobile-more-sheet=""
-        className={`mobile-more-sheet fixed inset-x-0 bottom-0 z-10 flex h-[80dvh] flex-col overflow-hidden rounded-t-2xl border border-line bg-black shadow-dock ${
+        className={`mobile-more-sheet fixed inset-x-0 bottom-0 z-10 flex h-[80dvh] flex-col overflow-hidden rounded-t-2xl border border-line bg-black shadow-dock md:inset-0 md:m-auto md:h-auto md:max-h-[82dvh] md:w-[92vw] md:max-w-[560px] md:rounded-xl ${
           dragOffset === null ? "animate-slide-up" : ""
         }`}
         style={
@@ -410,6 +422,13 @@ export interface ReaderMoreSheetProps {
   pageCount: number;
   /** Tab to open on (quick actions / deep links); defaults to the last tab. */
   openTab?: MoreTabId;
+  /**
+   * Batch 17: temporary / document-less surfaces (Pasted Text). Hides every
+   * document-only control — the Skip (Auto-Skip) tab, Bookmarks, Highlights,
+   * TOC / Pages, Apply theme to PDF, and the offline PDF file tools. Real
+   * PDF/document views keep all of them.
+   */
+  ephemeral?: boolean;
   // Quick
   onOpenToc: () => void;
   autoScroll: boolean;
@@ -449,6 +468,12 @@ export interface ReaderMoreSheetProps {
   pagePrep: { done: number; total: number } | null;
   onPreparePage: () => void;
   onCancelPagePrep: () => void;
+  /**
+   * Batch 17: subtle desktop link inside Audio — "Prepare chapter before
+   * opening…" (the prominent phone entries live on library cards and the
+   * post-upload prompt).
+   */
+  onPrepareChapter?: () => void;
   // File
   onTitleChange: (title: string) => void;
   offline: boolean;
@@ -492,16 +517,18 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
   const restoreInputRef = useRef<HTMLInputElement | null>(null);
 
   // Restore the briefly-persisted last tab (or an explicit deep-link tab)
-  // whenever the sheet opens.
+  // whenever the sheet opens. Ephemeral surfaces never land on the retired
+  // document-only Skip tab.
   useEffect(() => {
     if (!props.open) return;
-    setTab(props.openTab ?? readStoredMoreTab());
+    const initial = props.openTab ?? readStoredMoreTab();
+    setTab(props.ephemeral && initial === "skip" ? "quick" : initial);
     setNeuralOnly(getNeuralOnlyPreference());
     setTitleDraft(props.title);
     setFileError(null);
     setFileNotice(null);
     setQueueNotice(null);
-  }, [props.open, props.openTab, props.title]);
+  }, [props.open, props.openTab, props.ephemeral, props.title]);
 
   const changeTab = (next: MoreTabId) => {
     setTab(next);
@@ -609,7 +636,8 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
       label="Reader more options"
     >
       {/* Sticky compact category tab bar: pinned right beneath the sheet
-          header so every tool is one tap away — zero endless scrolling. */}
+          header so every tool is one tap away — zero endless scrolling.
+          Ephemeral (Pasted Text) surfaces drop the document-only Skip tab. */}
       <div
         data-sheet-tabs=""
         className="sticky top-0 z-20 -mx-4 mb-1 border-b border-line bg-black/95 px-4 py-1.5"
@@ -619,7 +647,10 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           aria-label="More sheet categories"
           className="hide-scrollbar flex items-center gap-1 overflow-x-auto"
         >
-          {MORE_TABS.map((entry) => {
+          {(props.ephemeral
+            ? MORE_TABS.filter((entry) => entry.id !== "skip")
+            : MORE_TABS
+          ).map((entry) => {
             const active = tab === entry.id;
             return (
               <button
@@ -649,7 +680,12 @@ export function ReaderMoreSheet(props: ReaderMoreSheetProps) {
           onClose={onClose}
         />
       )}
-      {tab === "look" && <LookTab appearance={appearance} />}
+      {tab === "look" && (
+        <LookTab
+          appearance={appearance}
+          ephemeral={Boolean(props.ephemeral)}
+        />
+      )}
       {tab === "study" && (
         <StudyTab
           props={props}
@@ -842,17 +878,20 @@ function QuickTab({
         </div>
       </SheetSection>
 
-      <SheetSection title="TOC / Pages">
-        <SheetButton
-          onClick={() => {
-            onClose();
-            props.onOpenToc();
-          }}
-        >
-          <ListIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Open TOC / Pages
-        </SheetButton>
-      </SheetSection>
+      {/* TOC / Pages is a document-only tool: hidden on ephemeral surfaces. */}
+      {!props.ephemeral && (
+        <SheetSection title="TOC / Pages">
+          <SheetButton
+            onClick={() => {
+              onClose();
+              props.onOpenToc();
+            }}
+          >
+            <ListIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            Open TOC / Pages
+          </SheetButton>
+        </SheetSection>
+      )}
 
       <SheetSection title="Sleep timer">
         <SleepTimerPanel />
@@ -867,8 +906,10 @@ function QuickTab({
 
 function LookTab({
   appearance,
+  ephemeral,
 }: {
   appearance: ReturnType<typeof useAppearance>;
+  ephemeral: boolean;
 }) {
   const { settings, updateSettings } = appearance;
   return (
@@ -910,15 +951,18 @@ function LookTab({
             );
           })}
         </div>
-        <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
-          <Toggle
-            checked={settings.applyThemeToPdf}
-            onChange={(next) => updateSettings({ applyThemeToPdf: next })}
-            aria-label="Apply theme to PDF"
-            label="Apply theme to PDF"
-            hint="Tint the document surface with the active theme"
-          />
-        </div>
+        {/* PDF theming is a document-only tool. */}
+        {!ephemeral && (
+          <div className="rounded-xl border border-line bg-surface-low px-3 py-2">
+            <Toggle
+              checked={settings.applyThemeToPdf}
+              onChange={(next) => updateSettings({ applyThemeToPdf: next })}
+              aria-label="Apply theme to PDF"
+              label="Apply theme to PDF"
+              hint="Tint the document surface with the active theme"
+            />
+          </div>
+        )}
       </SheetSection>
 
       <SheetSection title="Reader typography">
@@ -1088,6 +1132,10 @@ function StudyTab({
         ))}
       </SheetSection>
 
+      {/* Bookmarks + Highlights are document-only tools: Pasted Text (which
+          has no pages) and the temporary surfaces never show them. */}
+      {!props.ephemeral && (
+      <>
       <SheetSection title="Bookmarks">
         <div className="flex items-center justify-between gap-2 px-1">
           <span className="font-mono text-[9px] uppercase tracking-[0.16em] text-white/45">
@@ -1193,6 +1241,8 @@ function StudyTab({
           ))
         )}
       </SheetSection>
+      </>
+      )}
 
       <SheetSection title="AI tools">
         <SheetButton onClick={props.onOpenRecap}>
@@ -1348,17 +1398,33 @@ function AudioTab({
             )}
           </div>
         )}
-        {!props.offline ? (
-          <SheetButton onClick={props.onDownloadChapter}>
-            <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {props.downloading ? "Saving page…" : "Download chapter for offline"}
-          </SheetButton>
-        ) : (
-          <p className="flex items-center gap-1.5 px-1 font-mono text-[9px] text-tertiary">
-            <CheckIcon className="h-3 w-3" aria-hidden="true" />
-            Offline cached
-          </p>
+        {/* Batch 17: subtle chapter-prep link (desktop; phones get the
+            prominent library-card + post-upload entries). */}
+        {props.onPrepareChapter && (
+          <button
+            type="button"
+            data-prepare-chapter-link=""
+            onClick={props.onPrepareChapter}
+            className={`self-start rounded-full border border-line px-2.5 py-1 font-label text-[10px] text-white/50 transition hover:border-accent/50 hover:text-accent motion-reduce:transition-none ${FOCUS_RING}`}
+          >
+            Prepare chapter before opening…
+          </button>
         )}
+        {/* Offline chapter saving is a document-only tool. */}
+        {!props.ephemeral &&
+          (!props.offline ? (
+            <SheetButton onClick={props.onDownloadChapter}>
+              <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+              {props.downloading
+                ? "Saving page…"
+                : "Download chapter for offline"}
+            </SheetButton>
+          ) : (
+            <p className="flex items-center gap-1.5 px-1 font-mono text-[9px] text-tertiary">
+              <CheckIcon className="h-3 w-3" aria-hidden="true" />
+              Offline cached
+            </p>
+          ))}
       </SheetSection>
 
       <SheetSection title="Engine">
@@ -1483,51 +1549,54 @@ function FileTab({
         )}
       </SheetSection>
 
-      <SheetSection title="Offline & restore">
-        {props.fileAvailable === false ? (
-          <>
-            <p className="px-1 text-[10px] leading-snug text-ochre">
-              The original PDF is missing from the server — restore it to keep
-              Document View.
-            </p>
-            <SheetButton onClick={() => restoreInputRef.current?.click()}>
+      {/* Offline PDF tools are document-only: hidden on ephemeral surfaces. */}
+      {!props.ephemeral && (
+        <SheetSection title="Offline & restore">
+          {props.fileAvailable === false ? (
+            <>
+              <p className="px-1 text-[10px] leading-snug text-ochre">
+                The original PDF is missing from the server — restore it to
+                keep Document View.
+              </p>
+              <SheetButton onClick={() => restoreInputRef.current?.click()}>
+                <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                Restore missing PDF
+              </SheetButton>
+            </>
+          ) : (
+            <SheetButton onClick={props.onDownloadChapter}>
               <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-              Restore missing PDF
+              {props.offline
+                ? "Re-save PDF for offline"
+                : "Save PDF for offline"}
             </SheetButton>
-          </>
-        ) : (
-          <SheetButton onClick={props.onDownloadChapter}>
-            <DownloadIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-            {props.offline
-              ? "Re-save PDF for offline"
-              : "Save PDF for offline"}
+          )}
+          <input
+            ref={restoreInputRef}
+            type="file"
+            accept=".pdf,application/pdf"
+            className="sr-only"
+            aria-label="Choose PDF to restore"
+            onChange={(event) => {
+              const file = event.target.files?.[0] ?? null;
+              event.target.value = "";
+              if (file) props.onRestoreFile(file);
+            }}
+          />
+          <SheetButton
+            onClick={() => {
+              void clearPdfBlobCache().then(() => {
+                getPdfBlobCacheStats()
+                  .then((stats) => onPdfCacheCleared(stats.totalBytes))
+                  .catch(() => undefined);
+              });
+            }}
+          >
+            <TrashIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            Clear offline PDF cache ({formatCacheMb(pdfCacheBytes)})
           </SheetButton>
-        )}
-        <input
-          ref={restoreInputRef}
-          type="file"
-          accept=".pdf,application/pdf"
-          className="sr-only"
-          aria-label="Choose PDF to restore"
-          onChange={(event) => {
-            const file = event.target.files?.[0] ?? null;
-            event.target.value = "";
-            if (file) props.onRestoreFile(file);
-          }}
-        />
-        <SheetButton
-          onClick={() => {
-            void clearPdfBlobCache().then(() => {
-              getPdfBlobCacheStats()
-                .then((stats) => onPdfCacheCleared(stats.totalBytes))
-                .catch(() => undefined);
-            });
-          }}
-        >
-          <TrashIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
-          Clear offline PDF cache ({formatCacheMb(pdfCacheBytes)})
-        </SheetButton>
-      </SheetSection>
+        </SheetSection>
+      )}
 
       <SheetSection title="Danger zone">
         {fileError && (

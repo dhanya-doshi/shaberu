@@ -352,6 +352,27 @@ class CloudTtsRequest(BaseModel):
     speed: float = Field(default=1.0)
 
 
+class CloudPrepStatus(BaseModel):
+    """Honest report of the optional server-side chapter-prep worker.
+
+    ``configured`` is true only when ``CLOUD_PREP_WORKER_URL`` is set (the
+    Azure Container Apps Kokoro worker from the Batch 15 plan). Until then
+    the frontend runs its resumable local IndexedDB pre-renderer and says so.
+    """
+
+    configured: bool
+    provider: Literal["azure_kokoro", "none"]
+    message: str
+
+
+class CloudPrepRequest(BaseModel):
+    """Queue one chapter/page-range preparation on the cloud worker."""
+
+    document_id: str = Field(..., min_length=1, max_length=120)
+    from_page: int = Field(default=1, ge=1)
+    to_page: int = Field(default=1, ge=1)
+
+
 class VoiceCloneResponse(BaseModel):
     """A registered zero-shot character voice."""
 

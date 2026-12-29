@@ -1150,3 +1150,90 @@ def synthesize_cloud_tts(
 
     _cloud_tts_cache_put(cache_key, result)
     return result
+
+
+# ---------------------------------------------------------------------------
+# Batch 17: optional server-side chapter preparation (cloud worker)
+# ---------------------------------------------------------------------------
+CLOUD_PREP_ENV_VAR = "CLOUD_PREP_WORKER_URL"
+CLOUD_PREP_PROVIDER = "azure_kokoro"
+CLOUD_PREP_TIMEOUT_SECONDS = 10.0
+
+
+def cloud_prep_status() -> dict[str, Any]:
+    """Honest, side-effect-free report of the chapter-prep worker.
+
+    Reads environment configuration only — it never calls the worker — so the
+    phone UI can decide between "close the app, the server prepares it" and
+    the resumable local IndexedDB pre-renderer without ever hanging.
+    """
+    settings = get_settings()
+    worker_url = settings.cloud_prep_worker_url
+    if worker_url:
+        return {
+            "configured": True,
+            "provider": CLOUD_PREP_PROVIDER,
+            "message": (
+                "Cloud chapter preparation is configured: queued chapters are "
+                f"prepared server-side at {worker_url} and the phone may close."
+            ),
+        }
+    return {
+        "configured": False,
+        "provider": "none",
+        "message": (
+            "Cloud prep worker not connected. Set "
+            f"{CLOUD_PREP_ENV_VAR} (Azure Container Apps Kokoro-82M worker) "
+            "to unlock app-closed preparation; until then chapters are "
+            "prepared locally on-device (resumable, cached)."
+        ),
+    }
+
+
+def queue_cloud_prep(
+    document_id: str, from_page: int, to_page: int
+) -> dict[str, Any]:
+    """Queue one chapter/page-range preparation on the cloud worker.
+
+    Raises ``CloudTtsUnavailable`` (clean 503) while the worker is unset so
+    the frontend immediately offers its local fallback, and ``TTSError`` when
+    a configured worker rejects the queue request.
+    """
+    settings = get_settings()
+    worker_url = settings.cloud_prep_worker_url
+    if not worker_url:
+        raise CloudTtsUnavailable(
+            "Cloud prep worker not connected — local preparation is available."
+        )
+    cleaned_id = (document_id or "").strip()
+    if not cleaned_id:
+        raise TTSError("A document_id is required.")
+    start = max(1, int(from_page))
+    end = max(start, int(to_page))
+    try:
+        response = httpx.post(
+            f"{worker_url}/prep",
+            json={
+                "document_id": cleaned_id,
+                "from_page": start,
+                "to_page": end,
+            },
+            timeout=httpx.Timeout(CLOUD_PREP_TIMEOUT_SECONDS),
+        )
+    except Exception as exc:
+        # Any network failure (DNS, TLS, timeout, refused) is "unavailable":
+        # the frontend must fall back to local prep instantly, never hang.
+        raise CloudTtsUnavailable(
+            f"Cloud prep worker unreachable: {exc}"
+        ) from exc
+    if response.status_code >= 400:
+        raise TTSError(
+            f"Cloud prep worker rejected the queue request "
+            f"(HTTP {response.status_code})."
+        )
+    return {
+        "queued": True,
+        "document_id": cleaned_id,
+        "from_page": start,
+        "to_page": end,
+    }

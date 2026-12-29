@@ -12,6 +12,7 @@ import { DocumentCard } from "@/components/document-card";
 import {
   BookIcon,
   ChartIcon,
+  GitHubIcon,
   HeadphonesIcon,
   ListIcon,
   MoreIcon,
@@ -429,6 +430,18 @@ export default function LibraryPage() {
           )}
         </div>
         <div className="flex items-center gap-2">
+          {/* Batch 17: GitHub link — currentColor icon matches every theme's
+              ink tokens; compact and aligned with the header buttons. */}
+          <a
+            href="https://github.com/dhanya-doshi/shaberu"
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label="Shaberu on GitHub"
+            title="Shaberu on GitHub"
+            className="icon-button h-10 w-10 text-white/70 transition hover:text-white motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+          >
+            <GitHubIcon className="h-4 w-4" />
+          </a>
           <ReportIssueButton compact className="hidden sm:inline-flex" />
           {/* Mobile More menu: secondary header controls, badges, and the
               reading-mode filter live in this calm 80dvh sheet. */}

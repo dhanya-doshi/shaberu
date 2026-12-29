@@ -339,6 +339,56 @@ Three-zone studio on desktop (≥1024px), full-bleed canvas on mobile:
    ~90 MB WASM model. Device-only catalog voices (Cantonese `zh-HK`, Indian
    English `en-IN`) are badged **Browser TTS** in the picker grid and are the
    only other browser-TTS paths.
+**Batch 17 reader refinements (all themes, all breakpoints):**
+
+- **Glowing Quick Recap cue:** the giant resume-recap banner is gone — a
+  returning reader (prior progress + session recap available) gets a subtle
+  pulsing aura + badge dot (`.recap-glow` / `.recap-glow-dot`,
+  `prefers-reduced-motion`-aware) on the **Quick Recap** pill in the action
+  bar; warm gold `#FFD000` on Editorial themes, accent ring on Midnight
+  Folio / amber on Warm Ivory. Clicking opens the dedicated Recap section and
+  clears the glow for the session (`shaberu_recap_glow.<docId>`,
+  sessionStorage).
+- **Canonical position + smooth scrubbing:** one position (`displayPage` /
+  provider playback position) drives the viewer, header, More-sheet badge,
+  TOC active page, and the `Page X · HH:MM:SS / HH:MM:SS` dock readout.
+  Mobile TOC selection hands off (jump + close). Timeline dragging paints
+  ONLY the thumb/fill/tooltip via `requestAnimationFrame` DOM writes —
+  zero React renders or pdfjs work per pixel — and commits the jump ONCE on
+  `pointerup` (keyboard/step clicks debounce ~120 ms). Clean Text now routes
+  `*italic*` / `_italic_` sentences through the markdown token formatter
+  (`hasInlineEmphasisMarkdown`) so literal `**` never shows.
+- **Dedicated listening sections:** Recap and AI Companion open their OWN
+  full-screen `TextListeningView` (back button returns to the exact page &
+  sentence) with the document-grade listening experience: interactive
+  scrubber (speed-adjusted `tabular-nums` clocks via `seekToSentence`), voice
+  selector, 0.75x–2.00x speed band, and a word+sentence read-along cursor.
+  The tabbed Study drawer is retired. All three temporary surfaces (Recap,
+  Companion, Pasted Text) hide document-only controls: Pasted Text
+  (`source_type === "txt"`) flags the More sheet `ephemeral` — no Auto-Skip
+  tab, Bookmarks, Highlights, TOC, Apply-theme-to-PDF, or offline PDF tools.
+- **Desktop More modal:** on `md:+` the SAME unified 6-tab panel renders as
+  a narrow centered floating modal (`md:inset-0 md:m-auto md:w-[92vw]
+  md:max-w-[560px] md:max-h-[82dvh] md:rounded-xl`) over a blurred dimmed
+  backdrop (`bg-black/45 backdrop-blur-md`, click-outside/Esc close);
+  mobile keeps the strict 80dvh/20dvh bottom sheet. Editorial themes keep
+  sharp 2px corners on the modal too.
+- **100% seamless Focus Mode:** header, quick-action strip, live-reading
+  pill, floating PDF arrows (`.reader-focus .pdf-mode-nav`), and the ENTIRE
+  bottom dock/scrubber unmount; the reader reserves zero bottom padding; the
+  only chrome is one tiny `top-2 right-2` exit icon (Esc also exits).
+- **Phone chapter prep:** library cards (mobile action, `<768px`), the
+  post-upload prompt, and a subtle Audio-tab link open
+  `PrepareChapterModal` — page-range picker; when
+  `GET /api/tts/cloud-prep/status` reports `configured: true` the chapter is
+  queued server-side (phone may close), otherwise a resumable IndexedDB
+  pre-renderer runs with an explicit Screen Wake Lock toggle and honest copy
+  (already-cached chunks are never re-prepared).
+- **Homepage GitHub link:** top-right `GitHubIcon` →
+  `https://github.com/dhanya-doshi/shaberu` (`target="_blank"`,
+  `rel="noopener noreferrer"`, `aria-label="Shaberu on GitHub"`),
+  currentColor-matched across all four themes.
+
 **Speechify reader anatomy (Batch 16, all themes; <640px mobile chrome):**
 Desktop (`sm:+`) stays spacious and single-row. The reader adopts
 Speechify's opened-document layout while respecting each theme's identity
@@ -567,7 +617,9 @@ programmatic-scroll guard, and only then enables scroll-spy and auto-follow
 | `KittenLocalPackCard` | `components/kitten-local-pack.tsx` | KittenTTS 0.8 Nano pack lifecycle inside Choose a voice: auto-expands once per device (dismissible), `Download & Enable (~25 MB)` with live progress bar, `Skip for now (use Browser TTS)`, preferred male/female voice selects (persisted to `shaberu.preferred_male_voice_id` / `shaberu.preferred_female_voice_id`), eight voice chips that select the matching catalog preset, compact thread selector (`Auto`/`1`/`2`/`4`, persisted `shaberu_kittentts_threads`), live diagnostics readout (`RTF: 0.7x · Threads: 2 · SIMD: on · Isolated: yes · Phonemize: 12 ms · Infer: 340 ms · Post: 8 ms`, in-worker phase timings around the ONNX `session.run` calls), force override toggle when the device is flagged slow, `Retry KittenTTS` with the exact per-session fallback reason, and two-tap *Remove Downloaded Model* |
 | `KittenAutoRetryToggle` | `components/kitten-auto-retry-toggle.tsx` | Shared opt-in **Auto-retry KittenTTS on timeout** `Toggle` (persisted `shaberu_kittentts_auto_retry`, default off) with live `Retrying KittenTTS (N/3)…` status and exhausted-state copy; shown in Choose a voice and Settings |
 | `Toggle` | `components/toggle.tsx` | Shared accessible switch (`role="switch"`); transform-only geometry from `lib/toggle.ts` (ON `translate-x-5`, OFF `translate-x-0`, never `left-*`/`right-*`/`ml-auto`). Used by Fast Native Voice, Neural voices only (no browser fallback), KittenTTS auto-retry, Auto-Detect Language, the Auto-Skip overrides, and Apply-theme-to-PDF |
-| `MobileMoreSheet` | `components/mobile-more-sheet.tsx` (+ pure rules in `lib/mobile-sheet.ts`) | Reusable 80dvh/20dvh mobile More sheet portaled with `dvh` units: stationary blurred top-20% backdrop (`blur(10px) saturate(1.08)`, tap-to-dismiss, blur strictly while open) + bottom 80% slide-up sheet with grab strip (title + X + speed/page pill), swipe-down dismiss (>90px, snap-back), Esc, `navigator.vibrate?.(10)` haptics, focus return, and always-restored body scroll-lock. Inner body: `min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y pb-[max(1.5rem,env(safe-area-inset-bottom))]`. `ReaderMoreSheet` (Batch 16) is the ONE unified reader sheet: six sticky category tabs (Quick / Look / Study / Skip / Audio / File, last tab persisted under `shaberu_more_tab`) covering every tool with zero duplicated controls and NO separate document-tools screen (the old `reader-more-drawer.tsx` is deleted); the home page uses the bare shell for its mobile filter + support menu |
+| `MobileMoreSheet` | `components/mobile-more-sheet.tsx` (+ pure rules in `lib/mobile-sheet.ts`) | Reusable 80dvh/20dvh mobile More sheet portaled with `dvh` units: stationary blurred top-20% backdrop (`blur(10px) saturate(1.08)`, tap-to-dismiss, blur strictly while open) + bottom 80% slide-up sheet with grab strip (title + X + speed/page pill), swipe-down dismiss (>90px, snap-back), Esc, `navigator.vibrate?.(10)` haptics, focus return, and always-restored body scroll-lock. Inner body: `min-h-0 flex-1 overflow-y-auto overscroll-contain touch-pan-y pb-[max(1.5rem,env(safe-area-inset-bottom))]`. `ReaderMoreSheet` (Batch 16) is the ONE unified reader sheet: six sticky category tabs (Quick / Look / Study / Skip / Audio / File, last tab persisted under `shaberu_more_tab`) covering every tool with zero duplicated controls and NO separate document-tools screen (the old `reader-more-drawer.tsx` is deleted); the home page uses the bare shell for its mobile filter + support menu. **Batch 17:** on `md:+` the same panel renders as a centered floating modal (`md:max-w-[560px] w-[92vw] md:max-h-[82dvh] md:rounded-xl`, sharp 2px corners on Editorial) over a `bg-black/45 backdrop-blur-md` click-outside/Esc backdrop; mobile keeps the 80/20 sheet. `ephemeral` (Pasted Text) drops the Skip tab + Bookmarks/Highlights/TOC/PDF-theme/offline controls; an `onPrepareChapter` subtle link lives in Audio |
+| `TextListeningView` | `components/text-listening-view.tsx` | Batch 17 dedicated full-screen listening section (Recap / AI Companion): back button (returns to the exact page & sentence), interactive scrubber with speed-adjusted `tabular-nums` elapsed/total clocks (`player.seekToSentence`), voice selector, 0.75x–2.00x speed band, word+sentence read-along cursor (`subscribeActiveWord`); zero document-only controls |
+| `PrepareChapterModal` | `components/prepare-chapter-modal.tsx` + `lib/cloud-prep.ts` | Batch 17 phone chapter prep: page-range picker; cloud worker queue when `/api/tts/cloud-prep/status` reports configured, else resumable IndexedDB local pre-renderer (`prepareKittenPage`) with Screen Wake Lock toggle + honest copy; opened from library cards (mobile), the post-upload prompt, and the sheet's Audio-tab link |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |

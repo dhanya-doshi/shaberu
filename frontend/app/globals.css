@@ -890,6 +890,15 @@ html[data-theme^="editorial"] .pdf-cursor-word {
   opacity: 1;
 }
 
+/* Batch 17: hover-only actions are unreachable on touch — phones (<768px)
+   show the tile action cluster (including the "Prepare chapter before
+   opening" entry) persistently. */
+@media (max-width: 767px) {
+  .document-tile-actions {
+    opacity: 1;
+  }
+}
+
 .document-tile-actions .document-card-action {
   height: 1.6rem;
   width: 1.6rem;
@@ -1444,6 +1453,87 @@ html[data-theme^="editorial"] .mobile-more-sheet button.rounded-full {
 
 html[data-theme^="editorial"] .mobile-more-sheet [role="switch"] {
   border-radius: var(--radius-control);
+}
+
+/* Batch 17: on md:+ the sheet becomes the centered floating modal — Editorial
+   keeps its sharp 2px corners on every edge there. */
+@media (min-width: 768px) {
+  html[data-theme^="editorial"] .mobile-more-sheet {
+    border-radius: 2px;
+  }
+}
+
+/* ---- Batch 17: glowing Quick Recap cue -------------------------------- */
+/* Subtle pulsing aura + badge dot on the Quick Recap pill for returning
+   users with prior progress. Themed per palette: warm gold #FFD000 on the
+   Editorial themes, a soft accent ring (cyan/amber family) on Midnight
+   Folio / Warm Ivory. prefers-reduced-motion keeps a static ring + dot. */
+.recap-glow {
+  position: relative;
+  --recap-glow-color: rgb(var(--shaberu-accent-rgb, 255 180 172) / 0.75);
+}
+
+.recap-glow::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: inherit;
+  border: 1.5px solid var(--recap-glow-color);
+  opacity: 0.85;
+  animation: recap-glow-pulse 2.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+.recap-glow-dot {
+  position: absolute;
+  top: -2px;
+  right: -2px;
+  height: 7px;
+  width: 7px;
+  border-radius: 9999px;
+  background: var(--recap-glow-color);
+  box-shadow: 0 0 6px 1px var(--recap-glow-color);
+  animation: recap-glow-pulse 2.2s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes recap-glow-pulse {
+  0%,
+  100% {
+    opacity: 0.35;
+    transform: scale(0.98);
+  }
+  50% {
+    opacity: 0.95;
+    transform: scale(1.04);
+  }
+}
+
+html[data-theme="editorial-light"] .recap-glow,
+html[data-theme="editorial-dark"] .recap-glow {
+  /* Warm gold glow on the editorial palettes. */
+  --recap-glow-color: rgb(255 208 0 / 0.85);
+}
+
+html[data-theme="warm"] .recap-glow {
+  /* Subtle amber ring on Warm Ivory. */
+  --recap-glow-color: rgb(217 119 6 / 0.7);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .recap-glow::after,
+  .recap-glow-dot {
+    animation: none;
+  }
+  .recap-glow::after {
+    opacity: 0.7;
+  }
+}
+
+/* Batch 17: Focus Mode is 100% seamless — the floating PDF nav arrows never
+   render over the page while the reader root carries .reader-focus. */
+.reader-focus .pdf-mode-nav {
+  display: none !important;
 }
 
 /* Editorial: the voice avatar becomes a crisp flat monogram chip — square

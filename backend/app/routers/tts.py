@@ -27,6 +27,8 @@ from fastapi import (
 
 from app.schemas import (
     ClonedVoiceOut,
+    CloudPrepRequest,
+    CloudPrepStatus,
     CloudTtsRequest,
     CloudTtsStatus,
     VoiceCloneDeleteResponse,
@@ -42,8 +44,10 @@ from app.services.tts import (
     TTSError,
     VoiceCloneService,
     clone_status,
+    cloud_prep_status,
     cloud_tts_status,
     get_voice_clone_service,
+    queue_cloud_prep,
     synthesize_cloud_tts,
 )
 
@@ -221,3 +225,48 @@ def synthesize_tts(payload: CloudTtsRequest) -> Response:
         media_type=media_type,
         headers={"Cache-Control": CLOUD_TTS_AUDIO_CACHE_CONTROL},
     )
+
+
+@router.get(
+    "/api/tts/cloud-prep/status",
+    response_model=CloudPrepStatus,
+    summary="Report whether server-side chapter prep (cloud worker) is configured",
+)
+def get_cloud_prep_readiness() -> CloudPrepStatus:
+    """Batch 17: honest, side-effect-free chapter-prep readiness report.
+
+    Never calls the worker (so it cannot hang a phone on a sleeping
+    container); it only reads ``CLOUD_PREP_WORKER_URL``. Until the Azure
+    worker activates, ``configured`` stays false and the frontend runs its
+    resumable local IndexedDB pre-renderer with honest copy.
+    """
+    return CloudPrepStatus(**cloud_prep_status())
+
+
+@router.post(
+    "/api/tts/cloud-prep",
+    summary="Queue one chapter/page-range preparation on the cloud worker",
+    responses={
+        200: {"description": "Chapter queued on the cloud worker"},
+        422: {"description": "Invalid payload"},
+        503: {
+            "description": "Cloud prep worker not connected / unreachable"
+        },
+    },
+)
+def post_cloud_prep(payload: CloudPrepRequest) -> dict[str, object]:
+    """Queue server-side prep; a clean 503 keeps the local fallback instant."""
+    try:
+        return queue_cloud_prep(
+            payload.document_id, payload.from_page, payload.to_page
+        )
+    except CloudTtsUnavailable as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except TTSError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc

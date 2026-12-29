@@ -232,6 +232,11 @@ export interface PlaybackApi {
   resume: () => void;
   nextSentence: () => void;
   previousSentence: () => void;
+  /**
+   * Batch 17: absolute sentence seek (the dedicated Recap / Companion
+   * listening views' scrubbers). Keeps the current play/pause state.
+   */
+  seekToSentence: (sentenceIndex: number) => void;
   skip: (seconds: number) => void;
   stop: () => void;
   /** Persist a manual position from the reader (page/local sentence index). */
@@ -2112,6 +2117,37 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
   const nextSentence = useCallback(() => jumpSentence(1), [jumpSentence]);
   const previousSentence = useCallback(() => jumpSentence(-1), [jumpSentence]);
 
+  const seekToSentence = useCallback(
+    (sentenceIndex: number) => {
+      const queue = queueRef.current;
+      if (!queue) return;
+      const target = nextReadableSentenceIndex(
+        queue.items,
+        sentenceIndex,
+        1,
+        { includeCurrent: true },
+      );
+      if (target < 0) return;
+      if (
+        target === indexRef.current &&
+        activePrimedIndexRef.current === target
+      ) {
+        return;
+      }
+      playbackTokenRef.current += 1;
+      const token = playbackTokenRef.current;
+      cancelPending();
+      void runQueue(
+        queue.items,
+        queue.voices,
+        token,
+        target,
+        isPlayingRef.current,
+      );
+    },
+    [cancelPending, runQueue],
+  );
+
   const skip = useCallback(
     (seconds: number) => {
       const audio = getAudio();
@@ -2436,6 +2472,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       resume,
       nextSentence,
       previousSentence,
+      seekToSentence,
       skip,
       stop,
       reportPosition,
@@ -2480,6 +2517,7 @@ export function PlaybackProvider({ children }: { children: ReactNode }) {
       resume,
       nextSentence,
       previousSentence,
+      seekToSentence,
       skip,
       stop,
       reportPosition,

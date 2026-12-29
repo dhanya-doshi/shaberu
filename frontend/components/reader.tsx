@@ -13,7 +13,6 @@ import {
   ChevronLeftIcon,
   ChevronRightIcon,
   FocusIcon,
-  HeadphonesIcon,
   ListIcon,
   MoreIcon,
   NextSentenceIcon,
@@ -37,7 +36,10 @@ import {
 } from "@/components/selection-toolbar";
 import { OdometerNumber } from "@/components/odometer-number";
 import { SpeedPopover } from "@/components/speed-control";
-import { StudyDrawer, type StudyTab } from "@/components/study-drawer";
+import { CompanionChatPanel } from "@/components/companion-drawer";
+import { PrepareChapterModal } from "@/components/prepare-chapter-modal";
+import { RecapBody } from "@/components/recap-panel";
+import { TextListeningView } from "@/components/text-listening-view";
 import { TimelineTree } from "@/components/timeline-tree";
 import { TocDrawer } from "@/components/toc-drawer";
 import { VoicePicker } from "@/components/voice-picker";
@@ -94,6 +96,7 @@ import {
 } from "@/lib/annotations";
 import { buildParagraphs, flattenParagraphs } from "@/lib/audio";
 import {
+  hasInlineEmphasisMarkdown,
   hasMarkdownSyntax,
   parseStructuredBlocks,
   stripMarkdownForSpeech,
@@ -141,6 +144,7 @@ import {
 import type {
   AutoSkipOverrides,
   Bookmark,
+  ChatMessage,
   DocumentDetail,
   Highlight,
   HighlightColor,
@@ -257,7 +261,10 @@ function SentenceSpans({
     );
   }
 
-  if (hasMarkdownSyntax(sentence)) {
+  // Batch 17: `*italic*` / `_italic_` sentences (single delimiters) join the
+  // token path too, so the Clean Text viewer never shows literal `**` or `*`
+  // markers — markers are stripped and <strong>/<em> applied instead.
+  if (hasMarkdownSyntax(sentence) || hasInlineEmphasisMarkdown(sentence)) {
     const tokens = tokenizeFormattedSentence(sentence);
     const displayText = tokens.map((token) => token.text).join("");
     const formattedSegments = buildSentenceSegments(
@@ -1340,14 +1347,36 @@ export function Reader({ book }: { book: DocumentDetail }) {
     tone: "success" | "error";
   } | null>(null);
   const [timelineOpen, setTimelineOpen] = useState(false);
-  const [studyOpen, setStudyOpen] = useState(false);
-  const [studyTab, setStudyTab] = useState<StudyTab>("recap");
+  // Batch 17: Recap + AI Companion open in their OWN dedicated full-screen
+  // listening views (TextListeningView), not the cramped study drawer.
+  const [listeningView, setListeningView] = useState<
+    "recap" | "companion" | null
+  >(null);
+  /** The companion reply currently wired to the listening transport. */
+  const [companionText, setCompanionText] = useState<string | null>(null);
+  // Batch 17: glowing Quick Recap cue for returning users with prior
+  // progress (replaces the giant resume-recap banner). Cleared for the
+  // session once the glowing button is clicked.
+  const [recapGlow, setRecapGlow] = useState(false);
+  // Batch 17: phone-specific "Prepare chapter before opening" modal.
+  const [prepareOpen, setPrepareOpen] = useState(false);
   const [dockSpeedOpen, setDockSpeedOpen] = useState(false);
   const [scrubPreview, setScrubPreview] = useState<
     (ReadingPosition & { fraction: number }) | null
   >(null);
   const [isScrubbing, setIsScrubbing] = useState(false);
   const scrubTrackRef = useRef<HTMLDivElement | null>(null);
+  // Batch 17: glitch-free scrubbing — during pointerdown/move ONLY these DOM
+  // nodes are written (via requestAnimationFrame): the fill bar, thumb, and
+  // floating preview tooltip. No React state, no pdfjs renders, no full
+  // reader re-renders per pixel; the heavy page/sentence jump commits ONCE on
+  // pointerup (or debounced ~120ms for keyboard/step clicks).
+  const scrubFillRef = useRef<HTMLDivElement | null>(null);
+  const scrubThumbRef = useRef<HTMLSpanElement | null>(null);
+  const scrubTooltipRef = useRef<HTMLDivElement | null>(null);
+  const scrubTipClockRef = useRef<HTMLSpanElement | null>(null);
+  const scrubTipPageRef = useRef<HTMLSpanElement | null>(null);
+  const scrubRafRef = useRef<number | null>(null);
   const isScrubbingRef = useRef(false);
   const scrubPreviewRef = useRef<
     (ReadingPosition & { fraction: number }) | null
@@ -2444,10 +2473,81 @@ export function Reader({ book }: { book: DocumentDetail }) {
       window.clearTimeout(scrubWarmTimerRef.current);
       scrubWarmTimerRef.current = null;
     }
+    if (scrubRafRef.current !== null) {
+      window.cancelAnimationFrame(scrubRafRef.current);
+      scrubRafRef.current = null;
+    }
   }, []);
 
   useEffect(() => () => clearScrubTimers(), [clearScrubTimers]);
 
+  /**
+   * Batch 17: paint the scrubber visuals straight to the DOM (thumb, fill,
+   * tooltip, aria) — zero React work per pixel. Called from a single
+   * requestAnimationFrame so coalesced pointermove events paint once per
+   * frame.
+   */
+  const paintScrubDOM = useCallback(
+    (fraction: number) => {
+      const position = positionForFraction(readingTimeline, fraction);
+      const track = scrubTrackRef.current;
+      if (track) {
+        track.setAttribute("aria-valuenow", String(Math.round(fraction * 100)));
+        track.setAttribute(
+          "aria-valuetext",
+          `${formatReadingClock(position.seconds)} · Page ${position.page}`,
+        );
+      }
+      if (scrubFillRef.current) {
+        scrubFillRef.current.style.transform = `scaleX(${fraction})`;
+      }
+      if (scrubThumbRef.current) {
+        scrubThumbRef.current.style.left = `${fraction * 100}%`;
+      }
+      const tooltip = scrubTooltipRef.current;
+      if (tooltip) {
+        const clampedFraction =
+          fraction < 0.15
+            ? fraction * 0.15
+            : fraction > 0.85
+              ? 0.85 + (fraction - 0.85) * 0.15
+              : fraction;
+        tooltip.style.left = `${clampedFraction * 100}%`;
+        tooltip.style.transform =
+          fraction < 0.15
+            ? "translateX(-15%)"
+            : fraction > 0.85
+              ? "translateX(-85%)"
+              : "translateX(-50%)";
+      }
+      if (scrubTipClockRef.current) {
+        scrubTipClockRef.current.textContent = formatReadingClock(
+          position.seconds,
+        );
+      }
+      if (scrubTipPageRef.current) {
+        scrubTipPageRef.current.textContent = String(position.page);
+      }
+    },
+    [readingTimeline],
+  );
+
+  /** rAF-batched paint: coalesces rapid pointermove events into one frame. */
+  const queueScrubPaint = useCallback(
+    (fraction: number) => {
+      const position = positionForFraction(readingTimeline, fraction);
+      scrubPreviewRef.current = { ...position, fraction };
+      if (scrubRafRef.current !== null) return;
+      scrubRafRef.current = window.requestAnimationFrame(() => {
+        scrubRafRef.current = null;
+        const pending = scrubPreviewRef.current;
+        if (pending) paintScrubDOM(pending.fraction);
+      });
+    },
+    [readingTimeline, paintScrubDOM],
+  );
+
+  /** State-backed preview (keyboard steps + post-commit pinning). */
   const storeScrubPreview = useCallback(
     (fraction: number) => {
       const position = positionForFraction(readingTimeline, fraction);
@@ -2466,9 +2566,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
         Math.max((clientX - rect.left) / rect.width, 0),
         1,
       );
-      storeScrubPreview(fraction);
+      // Batch 17: pointer-driven scrubbing paints via rAF only — the heavy
+      // commit happens once in endScrub (pointerup).
+      queueScrubPaint(fraction);
     },
-    [storeScrubPreview],
+    [queueScrubPaint],
   );
 
   const endScrub = useCallback(
@@ -2476,6 +2578,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
       if (!isScrubbingRef.current) return;
       isScrubbingRef.current = false;
       setIsScrubbing(false);
+      // Batch 17: settle any pending rAF paint before the single commit.
+      if (scrubRafRef.current !== null) {
+        window.cancelAnimationFrame(scrubRafRef.current);
+        scrubRafRef.current = null;
+      }
       if (scrubKeyTimerRef.current !== null) {
         window.clearTimeout(scrubKeyTimerRef.current);
         scrubKeyTimerRef.current = null;
@@ -2593,7 +2700,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
     event.preventDefault();
     storeScrubPreview(Math.min(Math.max(next, 0), 1));
-    // Debounce keyboard commits so a held key doesn't rebuild TTS per repeat.
+    // Batch 17: ~120ms debounce commits keyboard/step seeks once per burst
+    // (a held key never rebuilds TTS per repeat).
     if (scrubKeyTimerRef.current !== null) {
       window.clearTimeout(scrubKeyTimerRef.current);
     }
@@ -2615,7 +2723,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
         setScrubPreview(null);
         scrubClearTimerRef.current = null;
       }, 500);
-    }, 140);
+    }, 120);
   };
 
   const scrollToActiveReading = useCallback(() => {
@@ -2741,13 +2849,20 @@ export function Reader({ book }: { book: DocumentDetail }) {
     }
   };
 
-  // Unified study assistant: opens the tabbed Recap/Companion drawer and,
-  // for the recap tab, lazily loads (and optionally narrates) the grounded
-  // summary anchored to the current timeline position.
-  const openStudy = (tab: StudyTab, autoplayRecap = false) => {
-    setStudyTab(tab);
-    setStudyOpen(true);
-    if (tab !== "recap") return;
+  // Batch 17: Recap + AI Companion open their OWN dedicated full-screen
+  // listening views (scrubber + voice + speed + read-along cursor, and zero
+  // document-only controls). The recap view lazily loads the grounded summary
+  // anchored to the current timeline position.
+  const openListeningView = (
+    tab: "recap" | "companion",
+    autoplayRecap = false,
+  ) => {
+    setMobileMoreOpen(false);
+    if (tab === "companion") {
+      setListeningView("companion");
+      return;
+    }
+    setListeningView("recap");
     if (recap) {
       if (autoplayRecap) void playNarration(recap);
       return;
@@ -2757,6 +2872,65 @@ export function Reader({ book }: { book: DocumentDetail }) {
       if (autoplayRecap && data) void playNarration(data);
     });
   };
+
+  // Batch 17: the glowing Quick Recap cue lights up when a returning user
+  // reopens a document with prior progress (a session recap is available),
+  // and clears for the session once clicked.
+  useEffect(() => {
+    if (resumePage <= 0) {
+      setRecapGlow(false);
+      return;
+    }
+    try {
+      if (window.sessionStorage.getItem(`shaberu_recap_glow.${book.id}`)) {
+        setRecapGlow(false);
+        return;
+      }
+    } catch {
+      // Storage can be unavailable in private modes.
+    }
+    setRecapGlow(true);
+  }, [resumePage, book.id]);
+
+  const clearRecapGlow = useCallback(() => {
+    setRecapGlow(false);
+    try {
+      window.sessionStorage.setItem(`shaberu_recap_glow.${book.id}`, "1");
+    } catch {
+      // Best effort.
+    }
+  }, [book.id]);
+
+  // Batch 17: Pasted Text (and other page-less sources) is a temporary
+  // surface — the More sheet hides Auto-Skip, Bookmarks, Highlights, TOC,
+  // PDF theming, and offline PDF tools there.
+  const isPastedText = book.source_type === "txt";
+
+  // The narration sentence lists mirror `player.playText`'s own split so
+  // `player.sentenceIndex` lines up with the read-along cursor + scrubber.
+  const recapSentences = useMemo(
+    () =>
+      recap?.narration
+        ? flattenParagraphs(buildParagraphs(recap.narration))
+        : [],
+    [recap],
+  );
+  const companionSentences = useMemo(
+    () =>
+      companionText ? flattenParagraphs(buildParagraphs(companionText)) : [],
+    [companionText],
+  );
+
+  const speakCompanionMessage = useCallback(
+    (message: ChatMessage) => {
+      setCompanionText(message.content);
+      void player.playText(message.content, {
+        voiceId,
+        meta: { title: "AI Companion", docTitle: title },
+      });
+    },
+    [player, title, voiceId],
+  );
 
   const openTimeline = () => setTimelineOpen((current) => !current);
 
@@ -3097,10 +3271,12 @@ export function Reader({ book }: { book: DocumentDetail }) {
   return (
     <div
       className={`reader bg-black ${
-        pdfDocumentView ? "" : "min-h-[100dvh] pb-28 sm:pb-24"
-      } ${timelineOpen ? "lg:pl-[300px]" : ""} ${
-        studyOpen ? "lg:pr-[340px]" : ""
-      } ${focusMode ? "reader-focus" : ""} ${
+        pdfDocumentView
+          ? ""
+          : focusMode
+            ? "min-h-[100dvh]"
+            : "min-h-[100dvh] pb-28 sm:pb-24"
+      } ${timelineOpen ? "lg:pl-[300px]" : ""} ${focusMode ? "reader-focus" : ""} ${
         chromeHidden ? "reader-chrome-hidden" : ""
       }`}
     >
@@ -3111,6 +3287,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
           page/sentence sub-header is gone (its data lives in the dock's
           metadata strip). Desktop (sm:+) keeps the full h-11 bar with every
           inline control. */}
+      {/* Batch 17: Focus Mode hides the entire top bar too — the document
+          fills 100% of the viewport with only the tiny exit button. */}
+      {!focusMode && (
       <header className="reader-header sticky top-0 z-30 border-b border-line bg-black/95">
         <div className="mx-auto flex h-11 max-w-3xl items-center gap-0.5 px-2 pt-[env(safe-area-inset-top)] sm:gap-1 sm:px-4 sm:pt-0">
           <Link
@@ -3176,14 +3355,11 @@ export function Reader({ book }: { book: DocumentDetail }) {
           <button
             type="button"
             className={`icon-button hidden h-9 w-9 shrink-0 sm:inline-flex sm:h-8 sm:w-8 ${
-              studyOpen ? "border-accent/60 text-accent" : ""
+              listeningView === "recap" ? "border-accent/60 text-accent" : ""
             }`}
             aria-label="Study assistant: recap and companion"
-            aria-expanded={studyOpen}
-            onClick={() => {
-              if (studyOpen) setStudyOpen(false);
-              else openStudy("recap");
-            }}
+            aria-expanded={listeningView === "recap"}
+            onClick={() => openListeningView("recap")}
           >
             <NotesIcon className="h-4 w-4" />
           </button>
@@ -3360,8 +3536,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                       type="button"
                       className="inline-flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-left text-[11px] font-medium text-white/75 transition hover:bg-white/5 hover:text-white"
                       onClick={() => {
-                        if (studyOpen) setStudyOpen(false);
-                        else openStudy("recap");
+                        openListeningView("recap");
                         setViewSettingsOpen(false);
                       }}
                     >
@@ -3450,6 +3625,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </div>
         </div>
       </header>
+      )}
 
       <main
         className={`mx-auto max-w-3xl px-4 ${
@@ -3458,28 +3634,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
         onMouseUp={captureCleanSelection}
         onTouchEnd={captureCleanSelection}
       >
-        {resumePage > 0 && (
-          <section className="mt-5 overflow-hidden rounded-2xl border border-accent/40 bg-surface-low p-5">
-            <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-accent">
-              Welcome back
-            </p>
-            <h1 className="mt-2 text-lg font-semibold tracking-tight">
-              Recap Pages 1–{resumePage}
-            </h1>
-            <p className="mt-1 text-xs leading-relaxed text-white/55">
-              You stopped on page {resumePage}. Catch up with key events, lessons, and
-              exactly where you left off.
-            </p>
-            <button
-              type="button"
-              className="btn-primary mt-4 rounded-full px-4 py-2.5 text-xs"
-              onClick={() => openStudy("recap", true)}
-            >
-              <HeadphonesIcon className="h-4 w-4" />
-              Listen to Recap
-            </button>
-          </section>
-        )}
+        {/* Batch 17: the giant resume-recap banner is gone — a returning
+            reader gets the full-height document plus a subtle pulsing glow +
+            badge dot on the Quick Recap button in the action bar above the
+            dock (see `recapGlow` below). */}
 
         {searchQuery.trim() && (
           <div className="mb-4 flex items-center justify-between gap-2 rounded-xl border border-accent/30 bg-accent/5 px-3 py-2 text-xs text-white/70">
@@ -3655,19 +3813,36 @@ export function Reader({ book }: { book: DocumentDetail }) {
       {!focusMode && quickStripVisible && !isUserBrowsing && (
         <div
           data-quick-action-strip=""
-          className="fixed inset-x-0 z-30 bottom-[calc(8.25rem+env(safe-area-inset-bottom,0px))] sm:hidden"
+          className="fixed inset-x-0 z-30 bottom-[calc(8.25rem+env(safe-area-inset-bottom,0px))] sm:bottom-[calc(5.5rem+env(safe-area-inset-bottom,0px))]"
         >
           <div className="hide-scrollbar flex items-center gap-1.5 overflow-x-auto px-3 py-1">
             <button
               type="button"
-              onClick={() => openStudy("recap")}
-              className="shrink-0 rounded-full border border-line bg-black/85 px-3 py-1.5 font-label text-[10px] font-semibold text-white/75 shadow-dock transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
+              data-quick-recap=""
+              onClick={() => {
+                // Opening the dedicated Recap section clears the unread glow
+                // for this session.
+                clearRecapGlow();
+                openListeningView("recap");
+              }}
+              className={`shrink-0 rounded-full border bg-black/85 px-3 py-1.5 font-label text-[10px] font-semibold text-white/75 shadow-dock transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent ${
+                recapGlow
+                  ? "recap-glow border-accent/60 text-accent"
+                  : "border-line"
+              }`}
             >
               Quick Recap
+              {recapGlow && (
+                <span
+                  data-recap-glow-dot=""
+                  className="recap-glow-dot"
+                  aria-hidden="true"
+                />
+              )}
             </button>
             <button
               type="button"
-              onClick={() => openStudy("companion")}
+              onClick={() => openListeningView("companion")}
               className="shrink-0 rounded-full border border-line bg-black/85 px-3 py-1.5 font-label text-[10px] font-semibold text-white/75 shadow-dock transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent"
             >
               AI Companion
@@ -3703,16 +3878,19 @@ export function Reader({ book }: { book: DocumentDetail }) {
           badges. Desktop collapses to a single spacious row — avatar | TOC |
           transport | flex-1 scrubber + page | speed | more — via display:
           contents on the controls wrapper. */}
-      {/* Focus-mode exit affordance (the header collapses in focus mode). */}
+      {/* Batch 17: Focus Mode is 100% seamless — the ONLY chrome is this one
+          very small, low-profile exit button (top-2 right-2, subtle theme
+          border + translucent surface). Esc also exits on desktop. */}
       {focusMode && (
         <button
           type="button"
-          className="fixed right-2 top-2 z-50 inline-flex h-9 items-center gap-1.5 rounded-full border border-line bg-black/90 px-3 text-[11px] font-medium text-white/70 shadow-2xl transition hover:border-accent/60 hover:text-accent sm:right-3"
+          data-focus-exit=""
+          className="fixed right-2 top-2 z-50 flex h-8 w-8 items-center justify-center rounded-full border border-line bg-black/40 text-white/55 shadow-dock backdrop-blur transition hover:border-accent/60 hover:text-accent motion-reduce:transition-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent sm:right-3"
           aria-label="Exit focus mode"
+          title="Exit focus mode (Esc)"
           onClick={() => setFocusMode(false)}
         >
           <FocusIcon className="h-3.5 w-3.5" />
-          Exit focus
         </button>
       )}
       {/* Auto-hidden chrome: tapping either edge strip reveals it again. */}
@@ -3732,11 +3910,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
           />
         </>
       )}
+      {/* Batch 17: the ENTIRE bottom dock + timeline scrubber unmounts in
+          Focus Mode — no faint line, no reserved padding. */}
+      {!focusMode && (
       <div className="reader-dock fixed inset-x-0 bottom-0 z-40 border-t border-line bg-black/95 pb-[max(0.5rem,env(safe-area-inset-bottom))]">
         <div
           className={`w-full px-3 sm:px-6 ${
             timelineOpen ? "lg:pl-[300px]" : ""
-          } ${studyOpen ? "lg:pr-[340px]" : ""}`}
+          }`}
         >
           {/* Compact dock: ~52px single row on desktop, tight two-tier on
               mobile (focus mode collapses the mobile scrubber tier). */}
@@ -3774,6 +3955,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 >
                   <div className="h-1.5 w-full overflow-hidden rounded-full bg-surface-variant/60">
                     <div
+                      ref={scrubFillRef}
                       className={`h-full w-full rounded-full bg-accent ${
                         isScrubbing || scrubPreview
                           ? ""
@@ -3786,6 +3968,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     />
                   </div>
                   <span
+                    ref={scrubThumbRef}
                     aria-hidden="true"
                     className={`scrub-thumb pointer-events-none absolute top-1/2 h-2.5 w-2.5 rounded-full border border-white/40 bg-accent shadow-glow ${
                       isScrubbing
@@ -3798,27 +3981,34 @@ export function Reader({ book }: { book: DocumentDetail }) {
                     }}
                   />
                 </div>
-                {scrubPreview && (
-                  <div
-                    aria-hidden="true"
-                    className="pointer-events-none absolute bottom-full z-50 mb-1 whitespace-nowrap rounded-full border border-accent/50 bg-black/95 px-2.5 py-1 font-mono text-[10px] tabular-nums text-white shadow-dock"
-                    style={{
-                      left: `${scrubPreview.fraction * 100}%`,
-                      transform:
-                        scrubPreview.fraction < 0.15
-                          ? "translateX(-15%)"
-                          : scrubPreview.fraction > 0.85
-                            ? "translateX(-85%)"
-                            : "translateX(-50%)",
-                    }}
-                  >
-                    <span className="text-accent">
-                      {formatReadingClock(scrubPreview.seconds)}
-                    </span>{" "}
-                    / {formatReadingClock(timelineTotalSeconds)} · Page{" "}
-                    {scrubPreview.page}
-                  </div>
-                )}
+                {/* Batch 17: lightweight floating preview tooltip — always
+                    mounted, positioned + fed by direct DOM writes during the
+                    drag (rAF), so scrubbing never re-renders the reader. */}
+                <div
+                  ref={scrubTooltipRef}
+                  aria-hidden="true"
+                  data-scrub-tooltip=""
+                  className={`pointer-events-none absolute bottom-full z-50 mb-1 whitespace-nowrap rounded-full border border-accent/50 bg-black/95 px-2.5 py-1 font-mono text-[10px] tabular-nums text-white shadow-dock transition-opacity duration-150 motion-reduce:transition-none ${
+                    isScrubbing || scrubPreview ? "opacity-100" : "opacity-0"
+                  }`}
+                  style={{
+                    left: `${(scrubPreview?.fraction ?? displayedFraction) * 100}%`,
+                    transform:
+                      (scrubPreview?.fraction ?? displayedFraction) < 0.15
+                        ? "translateX(-15%)"
+                        : (scrubPreview?.fraction ?? displayedFraction) > 0.85
+                          ? "translateX(-85%)"
+                          : "translateX(-50%)",
+                  }}
+                >
+                  <span ref={scrubTipClockRef} className="text-accent">
+                    {formatReadingClock(scrubPreview?.seconds ?? elapsedSeconds)}
+                  </span>{" "}
+                  / {formatReadingClock(timelineTotalSeconds)} · Page{" "}
+                  <span ref={scrubTipPageRef}>
+                    {scrubPreview?.page ?? displayPage}
+                  </span>
+                </div>
               </div>
               <DockClock
                 seconds={Math.round(timelineTotalSeconds)}
@@ -4073,8 +4263,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </div>
         </div>
       </div>
+      )}
 
-      {isUserBrowsing && playbackActive && (
+      {!focusMode && isUserBrowsing && playbackActive && (
         <div className="pointer-events-none fixed inset-x-0 z-50 flex justify-center px-4 bottom-[calc(8rem+env(safe-area-inset-bottom,0px))] sm:bottom-[calc(4.75rem+env(safe-area-inset-bottom,0px))]">
           <button
             type="button"
@@ -4169,14 +4360,8 @@ export function Reader({ book }: { book: DocumentDetail }) {
         highlights={highlights}
         onJumpToHighlight={jumpToHighlight}
         onRemoveHighlight={removeHighlight}
-        onOpenRecap={() => {
-          setMobileMoreOpen(false);
-          openStudy("recap");
-        }}
-        onOpenCompanion={() => {
-          setMobileMoreOpen(false);
-          openStudy("companion");
-        }}
+        onOpenRecap={() => openListeningView("recap")}
+        onOpenCompanion={() => openListeningView("companion")}
         onOpenVoiceStudio={() => {
           setMobileMoreOpen(false);
           setVoiceOpen(true);
@@ -4188,6 +4373,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
         pagePrep={pagePrep}
         onPreparePage={() => void prepareCurrentPage()}
         onCancelPagePrep={cancelPagePreparation}
+        onPrepareChapter={() => {
+          setMobileMoreOpen(false);
+          setPrepareOpen(true);
+        }}
         onTitleChange={setTitle}
         offline={offline}
         downloading={downloading}
@@ -4195,6 +4384,83 @@ export function Reader({ book }: { book: DocumentDetail }) {
         fileAvailable={book.file_available !== false}
         onRestoreFile={(file) => void handleRestoreFile(file)}
         onDeleted={() => router.refresh()}
+        /* Batch 17: Pasted Text is a temporary surface — the sheet hides
+           Auto-Skip, Bookmarks, Highlights, TOC, PDF theming, and offline
+           PDF tools there. */
+        ephemeral={isPastedText}
+      />
+
+      {/* Batch 17: dedicated Speechify-style listening sections. Recap and
+          AI Companion each open their OWN clean full-screen view with the
+          same listening experience as the document reader (scrubber, voice,
+          0.75x–2.00x speed, read-along cursor) and zero document-only
+          controls. The back button returns to the exact page & sentence —
+          the reader's position is never moved by these overlays. */}
+      <TextListeningView
+        open={listeningView === "recap"}
+        onClose={() => setListeningView(null)}
+        title="Recap"
+        subtitle={
+          recap
+            ? `Pages ${recap.from_page}–${recap.to_page}`
+            : "Grounded recap"
+        }
+        sentences={recapSentences}
+        onListen={() => {
+          if (recap) void playNarration(recap);
+        }}
+        listenLabel="Listen to recap"
+        onRefresh={() => void loadRecap()}
+        refreshLabel={recapLoading ? "Refreshing…" : "Refresh"}
+        refreshDisabled={recapLoading}
+      >
+        <RecapBody
+          loading={recapLoading}
+          recap={recap}
+          error={recapError}
+        />
+      </TextListeningView>
+
+      <TextListeningView
+        open={listeningView === "companion"}
+        onClose={() => setListeningView(null)}
+        title="AI Companion"
+        subtitle={`Grounded in ${title}`}
+        sentences={companionSentences}
+        onListen={
+          companionText
+            ? () => {
+                setCompanionText((current) => {
+                  if (current) {
+                    void player.playText(current, {
+                      voiceId,
+                      meta: { title: "AI Companion", docTitle: title },
+                    });
+                  }
+                  return current;
+                });
+              }
+            : undefined
+        }
+        listenLabel="Listen"
+      >
+        <CompanionChatPanel
+          documentId={book.id}
+          title={title}
+          voiceId={voiceId}
+          onSpeak={speakCompanionMessage}
+        />
+      </TextListeningView>
+
+      {/* Batch 17: phone-specific chapter preparation (mobile entry points:
+          library cards + post-upload prompt; desktop keeps a subtle link in
+          the sheet's Audio tab). */}
+      <PrepareChapterModal
+        open={prepareOpen}
+        onClose={() => setPrepareOpen(false)}
+        bookId={book.id}
+        title={title}
+        totalPages={maxPage}
       />
 
       <TocDrawer
@@ -4255,10 +4521,18 @@ export function Reader({ book }: { book: DocumentDetail }) {
               currentPage={displayPage}
               activePage={timelineActivePage}
               activeSentence={timelineActivePage >= 0 ? spokenSentence : -1}
-              onSelectPage={(page) => goToPage(page)}
-              onPlaySentence={(page, sentenceIndex) =>
-                jumpToSentence(page, sentenceIndex)
-              }
+              /* Batch 17: selecting a page/sentence in the TOC hands off —
+                 the sheet closes so the viewport, header, sheet badge,
+                 scrubber thumb, and `Page X` metadata all show the new
+                 canonical position immediately. */
+              onSelectPage={(page) => {
+                goToPage(page);
+                setTimelineOpen(false);
+              }}
+              onPlaySentence={(page, sentenceIndex) => {
+                jumpToSentence(page, sentenceIndex);
+                setTimelineOpen(false);
+              }}
               onClose={() => setTimelineOpen(false)}
               variant="sheet"
             />
@@ -4266,26 +4540,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
         </div>
       )}
 
-      {/* Unified tabbed study assistant: Recap + Companion chat. */}
-      {studyOpen && (
-        <StudyDrawer
-          open={studyOpen}
-          variant={isDesktop ? "sidebar" : "sheet"}
-          tab={studyTab}
-          onTabChange={setStudyTab}
-          onClose={() => setStudyOpen(false)}
-          recap={recap}
-          recapLoading={recapLoading}
-          recapError={recapError}
-          onRefreshRecap={() => void loadRecap()}
-          onPlayRecap={() => {
-            if (recap) void playNarration(recap);
-          }}
-          documentId={book.id}
-          title={title}
-          voiceId={voiceId}
-        />
-      )}
+      {/* Batch 17: the tabbed Study drawer is retired — Recap and AI
+          Companion now open their own dedicated full-screen listening views
+          (TextListeningView, rendered above). */}
 
       <VoiceStudioModal
         open={voiceOpen}

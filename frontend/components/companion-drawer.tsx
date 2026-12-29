@@ -18,10 +18,17 @@ export function CompanionChatPanel({
   documentId,
   title,
   voiceId,
+  onSpeak,
 }: {
   documentId: string;
   title: string;
   voiceId: string;
+  /**
+   * Batch 17: the dedicated AI Companion listening view intercepts "Listen"
+   * so its transport (scrubber / voice / speed / read-along) drives playback;
+   * without it the panel narrates through the global dock as before.
+   */
+  onSpeak?: (message: ChatMessage) => void;
 }) {
   const player = usePlayer();
   const [messages, setMessages] = useState<ChatMessage[]>([]);
@@ -91,6 +98,10 @@ export function CompanionChatPanel({
   };
 
   const speak = (message: ChatMessage) => {
+    if (onSpeak) {
+      onSpeak(message);
+      return;
+    }
     void player.playText(message.content, {
       voiceId,
       meta: { title: "AI Companion", docTitle: title },
