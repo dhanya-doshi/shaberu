@@ -590,6 +590,50 @@ waits for hydration, measures geometry, sets the exact target offset under a
 programmatic-scroll guard, and only then enables scroll-spy and auto-follow
 (so premature observers can never overwrite the initial page).
 
+**On-device OCR — scanned PDFs, photos & screenshots (Batch 18):**
+recognition runs 100% client-side (Tesseract.js v7, self-hosted
+`public/tesseract/` worker + WASM cores; language traineddata fetched on
+demand from `@tesseract.js-data` and persistently cached — never on the
+512 MB backend).
+
+- **Auto-detect:** a page is `needs_ocr` when its text layer has < 25
+  non-whitespace characters (`classifyPageTextStatus` in
+  `frontend/lib/ocr-engine.ts`). Native-text pages are NEVER re-OCR'd unless
+  the user opts into **Force re-scan** in the OCR panel.
+- **Calm inline banner** (`components/ocr-banner.tsx`, `data-ocr-banner`):
+  rendered above the document only while image-only pages remain (or a run is
+  in flight) — never a blocking modal. Carries the OCR language selector
+  (default `eng`; `jpn`, `jpn_vert`, `hin`, `chi_sim`, … with the one-time
+  download note), **Run OCR on N image pages** / **Current page only**, and
+  live resumable progress (`Page 3 / 12 · 48%` + stage label + Pause/Resume/
+  Cancel). The More sheet's File tab exposes the ONE entry
+  (**OCR / Re-scan image pages**, `ScanTextIcon`) which opens the SAME
+  controller as a dialog (`OcrModal`) — zero duplicated controls.
+- **Runs are resumable by construction:** every page commits immediately to
+  IndexedDB (box mirror + done marker `shaberu_ocr_done.<docId>`) AND the
+  backend (`POST /api/documents/{id}/pages/ocr`, one page per call); canceling
+  at page 4 of 12 keeps 1–4 permanently converted and a resumed run starts at
+  page 5. When migration 014 is missing the backend saves text only and the
+  client keeps boxes in IndexedDB with a visible warning (never silent).
+- **Image upload flow:** Add content → **Photos / scans** accepts
+  `.png/.jpg/.jpeg/.webp/.bmp` (multi-select, drag-drop, or Ctrl+V paste;
+  strict size/MIME validation, 25 MB/file cap). Photos are OCR'd on-device
+  (one worker, sequential pages), the ORIGINAL bytes are persisted via the
+  Batch 12 Storage + IndexedDB pattern, and the results become a
+  `source_type: "image"` document (`POST /api/documents/images`). Blank
+  images report *No readable text detected*; low-confidence runs add the
+  honest angled/handwritten tip.
+- **Document View for image documents** (`components/image-viewer.tsx`): the
+  original photo fills the same full-height shell as the PDF viewer.
+- **Normalized highlight overlay contract** (`components/ocr-overlay.tsx`):
+  every OCR box is stored normalized 0..1 (`document_pages.ocr_boxes` compact
+  `{l: [[text,x,y,w,h]], w: [...]}`); the overlay multiplies by the live
+  painted page/image box, so the active-reading cursor (`.pdf-cursor-sentence`
+  translucent tint + `.pdf-cursor-word` brighter spoken-word pill — the exact
+  Clean-Text visual language, theme-accurate on all 4 themes, zero wireframe
+  borders) tracks at any zoom/DPR. The same overlay serves scanned PDF pages
+  (`PdfViewer` `ocrBoxesFor`) and photo pages.
+
 > **Deviation note:** the design checklist suggested emitting a
 > `{chapters → pages → sentences}` tree with `isBookmarked`/`hasHighlights`
 > flags from `parser.py`. Bookmarks and highlights are per-user annotation
@@ -621,6 +665,9 @@ programmatic-scroll guard, and only then enables scroll-spy and auto-follow
 | `TextListeningView` | `components/text-listening-view.tsx` | Batch 17 dedicated full-screen listening section (Recap / AI Companion): back button (returns to the exact page & sentence), interactive scrubber with speed-adjusted `tabular-nums` elapsed/total clocks (`player.seekToSentence`), voice selector, 0.75x–2.00x speed band, word+sentence read-along cursor (`subscribeActiveWord`); zero document-only controls |
 | `PrepareChapterModal` | `components/prepare-chapter-modal.tsx` + `lib/cloud-prep.ts` | Batch 17 phone chapter prep: page-range picker; cloud worker queue when `/api/tts/cloud-prep/status` reports configured, else resumable IndexedDB local pre-renderer (`prepareKittenPage`) with Screen Wake Lock toggle + honest copy; opened from library cards (mobile), the post-upload prompt, and the sheet's Audio-tab link |
 | `HorizontalScrollStrip` | `components/horizontal-scroll-strip.tsx` | Horizontally scrollable strip with left/right arrow buttons (~75% width step) + arrow-key support; arrows hide at the ends and when not overflowing, and key handling yields to inputs/textareas/contenteditable. Geometry from `lib/scroll-strip.ts`. Used by the accent/language/category pill rows and companion quick prompts |
+| `OcrBanner` / `OcrModal` | `components/ocr-banner.tsx` + `lib/use-ocr-controller.ts` | Batch 18 on-device OCR surface: calm inline banner (language selector + one-time download note, Run OCR scope buttons, resumable `Page X / Y · N%` progress with Pause/Resume/Cancel) and the More-sheet dialog — both render the SAME controller (targeting, per-page IndexedDB+backend commits, wake lock, blank/low-confidence honesty) |
+| `OcrOverlay` | `components/ocr-overlay.tsx` | Normalized-box active-reading cursor for OCR'd pages (sentence tint + spoken-word pill, direct-DOM word positioning); shared by the PDF viewer and the image viewer |
+| `ImageViewer` | `components/image-viewer.tsx` | Document View for `source_type: "image"` documents: original photo (IndexedDB-cached object URL) + OCR overlay, shrink-wrapped so 0..1 boxes map exactly |
 | `SelectionToolbar` | `components/selection-toolbar.tsx` | Floating highlight/eraser toolbar |
 | `SpeedPopover` | `components/speed-control.tsx` | Speed slider popover (dock + mini player) |
 

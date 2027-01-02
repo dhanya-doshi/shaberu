@@ -35,12 +35,13 @@ alter table public.documents
     add column if not exists file_available boolean not null default false,
     add column if not exists updated_at timestamptz not null default now();
 
--- Word documents join the source types accepted by the parser.
+-- Word documents and photo (image) documents join the source types accepted
+-- by the parser / client-side OCR flow (migration 014).
 alter table public.documents
     drop constraint if exists documents_source_type_check;
 alter table public.documents
     add constraint documents_source_type_check
-        check (source_type in ('pdf', 'txt', 'url', 'docx'));
+        check (source_type in ('pdf', 'txt', 'url', 'docx', 'image'));
 
 create index if not exists documents_created_at_idx
     on public.documents (created_at desc);
@@ -66,6 +67,25 @@ create table if not exists public.document_pages (
 
 create index if not exists document_pages_document_id_idx
     on public.document_pages (document_id, page_number);
+
+-- Batch 18 (migration 014): on-device OCR metadata. All nullable and
+-- additive; ``ocr_source`` defaults to 'none' for native-text pages. The
+-- table-level grants and the ``document_pages_own`` RLS policy further below
+-- cover these columns automatically (row-scoped via the parent document).
+alter table public.document_pages
+    add column if not exists ocr_source text
+        constraint document_pages_ocr_source_check
+        check (ocr_source in ('none', 'tesseract')),
+    add column if not exists ocr_language text,
+    add column if not exists ocr_confidence real,
+    add column if not exists ocr_boxes jsonb;
+
+update public.document_pages
+set ocr_source = 'none'
+where ocr_source is null;
+
+alter table public.document_pages
+    alter column ocr_source set default 'none';
 
 -- ---------------------------------------------------------------------------
 -- document_chunks (768-dim embeddings for gemini-embedding-001)

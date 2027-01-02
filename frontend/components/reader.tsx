@@ -114,6 +114,15 @@ import {
 } from "@/lib/pdf-view";
 import { getActiveWord, subscribeActiveWord } from "@/lib/word-highlight";
 import { detectScript, preferredVoiceForScript } from "@/lib/language";
+import { OcrBanner, OcrModal } from "@/components/ocr-banner";
+import {
+  classifyPageTextStatus,
+  decodeOcrBoxes,
+  type OcrPageBoxes,
+} from "@/lib/ocr-engine";
+import { getPageOcrBoxes } from "@/lib/ocr-store";
+import { useOcrController } from "@/lib/use-ocr-controller";
+import { usePageImageUrls } from "@/lib/use-page-images";
 import {
   getOfflineChapter,
   listOfflinePages,
@@ -155,6 +164,20 @@ import type {
 
 const PdfViewer = dynamic(
   () => import("@/components/pdf-viewer").then((module) => module.PdfViewer),
+  {
+    ssr: false,
+    loading: () => (
+      <div className="mx-auto flex h-96 w-full max-w-2xl items-center justify-center rounded-xl border border-line bg-white/[0.03]">
+        <span className="h-6 w-6 animate-spin rounded-full border-2 border-white/30 border-t-white" />
+      </div>
+    ),
+  },
+);
+
+// Batch 18: Document View for photo/screenshot (image) documents — the same
+// full-height shell as the PDF viewer, with the OCR highlight overlay.
+const ImageViewer = dynamic(
+  () => import("@/components/image-viewer").then((module) => module.ImageViewer),
   {
     ssr: false,
     loading: () => (
@@ -1217,14 +1240,25 @@ const DockClock = memo(function DockClock({
 export function Reader({ book }: { book: DocumentDetail }) {
   const player = usePlayback();
   const playTrack = player.playTrack;
+  // Batch 18: live OCR commits (page text + normalized boxes) applied without
+  // a full reload mid-run; the server stays the source of truth after
+  // ``router.refresh()``. Also carries the IndexedDB box mirror for documents
+  // committed while migration 014 was missing.
+  const [ocrOverrides, setOcrOverrides] = useState<
+    Record<number, { text: string; boxes: OcrPageBoxes | null }>
+  >({});
   const pages = useMemo(
     () =>
       normalizeBookPages(book.pages).map((entry) => {
-        if (entry.blocks && entry.blocks.length > 0) return entry;
-        const parsed = parseStructuredBlocks(entry.text);
-        return parsed.length > 0 ? { ...entry, blocks: parsed } : entry;
+        const override = ocrOverrides[entry.page];
+        const source = override
+          ? { ...entry, text: override.text }
+          : entry;
+        if (source.blocks && source.blocks.length > 0) return source;
+        const parsed = parseStructuredBlocks(source.text);
+        return parsed.length > 0 ? { ...source, blocks: parsed } : source;
       }),
-    [book.pages],
+    [book.pages, ocrOverrides],
   );
   const pagesRef = useRef(pages);
   useEffect(() => {
@@ -1242,7 +1276,9 @@ export function Reader({ book }: { book: DocumentDetail }) {
   const resumePage = resume.page;
 
   const [mode, setMode] = useState<"clean" | "page">(
-    book.pdf_url || book.source_type === "pdf" ? "page" : "clean",
+    book.pdf_url || book.source_type === "pdf" || book.source_type === "image"
+      ? "page"
+      : "clean",
   );
   const [currentPage, setCurrentPage] = useState(resumePage > 0 ? resumePage : 1);
   // The curated catalog ships with the app, so the voice picker is instant
@@ -1700,13 +1736,111 @@ export function Reader({ book }: { book: DocumentDetail }) {
       ? `${API_URL}/api/documents/${book.id}/file`
       : null;
   const pdfUsesAuth = !pdfUrl || pdfUrl.startsWith("/");
+  /** Batch 18: photo/screenshot documents render photos, not PDF pages. */
+  const isImageDocument = book.source_type === "image";
   /**
-   * True when the reader is showing a real PDF page. Only this mode gets the
-   * app-like full-height shell (slim header + internal scroll container +
-   * compact dock); Clean Text View and text "document view" keep window
-   * scrolling.
+   * True when the reader is showing a real PDF page (or an image document's
+   * photo page). Only this mode gets the app-like full-height shell (slim
+   * header + internal scroll container + compact dock); Clean Text View and
+   * text "document view" keep window scrolling.
    */
-  const pdfDocumentView = mode === "page" && Boolean(pdfSource);
+  const pdfDocumentView =
+    mode === "page" && (Boolean(pdfSource) || isImageDocument);
+
+  // --- Batch 18: on-device OCR (scanned PDFs + image documents) -----------
+  const ocrPagesInput = useMemo(
+    () => pages.map((entry) => ({ page: entry.page, text: entry.text })),
+    [pages],
+  );
+  const pendingOcrPages = useMemo(
+    () =>
+      ocrPagesInput
+        .filter((entry) => classifyPageTextStatus(entry.text) === "needs_ocr")
+        .map((entry) => entry.page),
+    [ocrPagesInput],
+  );
+  const ocrController = useOcrController({
+    documentId: book.id,
+    isImageDocument,
+    pages: ocrPagesInput,
+    onCommitted: (commit) => {
+      setOcrOverrides((current) => ({
+        ...current,
+        [commit.page]: { text: commit.text, boxes: commit.boxes },
+      }));
+    },
+    onRunComplete: ({ committed }) => {
+      if (committed > 0) {
+        showToast(
+          committed === 1
+            ? "1 page converted to text."
+            : `${committed} pages converted to text.`,
+        );
+        // Revalidate so word count / reading time and persisted text come
+        // back from the server (live overrides already cover this session).
+        router.refresh();
+      }
+    },
+  });
+  const ocrBoxesByPage = useMemo(() => {
+    const map = new Map<number, OcrPageBoxes>();
+    for (const entry of pages) {
+      if (!entry.ocr_boxes) continue;
+      const decoded = decodeOcrBoxes(entry.ocr_boxes);
+      if (decoded) map.set(entry.page, decoded);
+    }
+    return map;
+  }, [pages]);
+  // Graceful degradation: pages committed while migration 014 was missing
+  // keep their boxes in IndexedDB — hydrate them into the overlay.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      for (const entry of pages) {
+        if (ocrBoxesByPage.has(entry.page)) continue;
+        const local = await getPageOcrBoxes(book.id, entry.page);
+        if (cancelled || !local) continue;
+        setOcrOverrides((current) => {
+          const existing = current[entry.page];
+          if (existing?.boxes) return current;
+          return {
+            ...current,
+            [entry.page]: { text: existing?.text ?? entry.text, boxes: local },
+          };
+        });
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [book.id, ocrBoxesByPage, pages]);
+  const ocrBoxesFor = useCallback(
+    (pageNumber: number): OcrPageBoxes | null =>
+      ocrOverrides[pageNumber]?.boxes ?? ocrBoxesByPage.get(pageNumber) ?? null,
+    [ocrBoxesByPage, ocrOverrides],
+  );
+  // Image documents: object URLs for the visible photo window (±1 page),
+  // resolved cache-first (IndexedDB → API) by the Batch 12 blob pattern.
+  const imagePageWindow = useMemo(() => {
+    if (!isImageDocument) return [];
+    const windowPages: number[] = [];
+    for (const offset of [-1, 0, 1]) {
+      const page = displayPage + offset;
+      if (
+        page >= 1 &&
+        page <= maxPage &&
+        !windowPages.includes(page)
+      ) {
+        windowPages.push(page);
+      }
+    }
+    return windowPages;
+  }, [displayPage, isImageDocument, maxPage]);
+  const imageUrls = usePageImageUrls(
+    book.id,
+    isImageDocument,
+    imagePageWindow,
+  );
   const toc = useMemo(() => book.toc ?? [], [book.toc]);
   const voiceId = player.voiceId;
 
@@ -3684,6 +3818,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
           </p>
         )}
 
+        {/* Batch 18: the calm inline OCR banner — rendered only while the
+            document still has image-only pages (or a run is in flight). */}
+        <OcrBanner
+          controller={ocrController}
+          pendingPages={pendingOcrPages}
+          currentPage={displayPage}
+        />
+
         {mode === "clean" ? (
           <div className="mx-auto w-full max-w-prose space-y-5 pb-8 pt-2">
             {cleanWindowPages.map((entry, windowIndex) => {
@@ -3726,6 +3868,25 @@ export function Reader({ book }: { book: DocumentDetail }) {
               );
             })}
           </div>
+        ) : isImageDocument ? (
+          /* Batch 18: photo/screenshot document — the original photo fills
+             the same full-height shell as the PDF viewer, with the OCR
+             highlight overlay (sentence tint + spoken-word pill) on top. */
+          <article className="-mx-4 flex min-h-0 flex-1 flex-col pb-2 pt-1 sm:mx-0">
+            <div className="flex min-h-0 flex-1 flex-col">
+              <ImageViewer
+                key={book.id}
+                documentId={book.id}
+                pageNumber={displayPage}
+                src={imageUrls[displayPage] ?? null}
+                ocrBoxes={ocrBoxesFor(displayPage)}
+                activeSentence={activePdfSentence}
+                onImageError={() =>
+                  showToast("This photo could not be loaded.", "error")
+                }
+              />
+            </div>
+          </article>
         ) : pdfSource ? (
           /* Batch 16 (Speechify layout): edge-to-edge full-bleed PDF with the
              maximum vertical height — the redundant PAGE X OF Y · SENTENCE
@@ -3757,6 +3918,7 @@ export function Reader({ book }: { book: DocumentDetail }) {
                 onSuspensionChange={handleSuspensionChange}
                 fileAvailable={book.file_available}
                 onRestored={() => showToast("Original PDF restored.")}
+                ocrBoxesFor={ocrBoxesFor}
               />
             </div>
           </article>
@@ -4384,6 +4546,10 @@ export function Reader({ book }: { book: DocumentDetail }) {
         fileAvailable={book.file_available !== false}
         onRestoreFile={(file) => void handleRestoreFile(file)}
         onDeleted={() => router.refresh()}
+        /* Batch 18: the ONE OCR entry — File tab, opens the shared run
+           panel (same controller as the inline banner; zero duplicates). */
+        onOpenOcr={ocrController.openModal}
+        ocrPendingPages={pendingOcrPages.length}
         /* Batch 17: Pasted Text is a temporary surface — the sheet hides
            Auto-Skip, Bookmarks, Highlights, TOC, PDF theming, and offline
            PDF tools there. */
@@ -4396,6 +4562,14 @@ export function Reader({ book }: { book: DocumentDetail }) {
           0.75x–2.00x speed, read-along cursor) and zero document-only
           controls. The back button returns to the exact page & sentence —
           the reader's position is never moved by these overlays. */}
+      {/* Batch 18: the More sheet's "OCR / Re-scan image pages" entry opens
+          this dialog — the SAME controller/state as the inline banner. */}
+      <OcrModal
+        controller={ocrController}
+        pendingPages={pendingOcrPages}
+        currentPage={displayPage}
+      />
+
       <TextListeningView
         open={listeningView === "recap"}
         onClose={() => setListeningView(null)}
