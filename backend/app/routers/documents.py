@@ -35,7 +35,10 @@ from app.schemas import (
     HighlightCreate,
     HighlightErase,
     HighlightOut,
+    ImageDocumentCreateResponse,
     Page,
+    PageOcrRequest,
+    PageOcrResponse,
     ProgressOut,
     ProgressUpdate,
     RenameRequest,
@@ -49,6 +52,9 @@ from app.services import parser
 from app.services.identity import Identity, get_identity
 from app.services.llm import LLMError, format_document, get_llm_service
 from app.services.memory import (
+    MAX_IMAGE_PAGE_BYTES,
+    MAX_IMAGE_PAGES,
+    MAX_OCR_PAGE_TEXT_CHARS,
     AnnotationNotFoundError,
     DocumentNotFoundError,
     MemoryError,
@@ -653,6 +659,343 @@ def get_document_pdf(
     return _serve_document_pdf(document_id, request, service, identity)
 
 
+# ---------------------------------------------------------------------------
+# Batch 18: image documents (photos/screenshots) + on-device OCR commits
+# ---------------------------------------------------------------------------
+
+IMAGE_UPLOAD_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".bmp"}
+IMAGE_CONTENT_TYPES = {
+    "image/png",
+    "image/jpeg",
+    "image/jpg",
+    "image/webp",
+    "image/bmp",
+}
+
+
+def _sniff_image_content_type(data: bytes) -> str:
+    """Detect the original image format from magic bytes.
+
+    Photo pages are stored byte-for-byte under a fixed ``.jpg`` label (so the
+    storage path is deterministic across restarts), which means the real MIME
+    type is recovered here when serving.
+    """
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data.startswith(b"BM"):
+        return "image/bmp"
+    return "application/octet-stream"
+
+
+def _validate_ocr_boxes(boxes: object) -> dict[str, object] | None:
+    """Guard the compact box payload (``{l: [[text,x,y,w,h]], w: [...]}``).
+
+    Malformed or oversized payloads fail with a clean 422 instead of ever
+    reaching JSONB.
+    """
+    if boxes is None:
+        return None
+    if not isinstance(boxes, dict):
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail="OCR boxes must be an object with 'l' and 'w' lists.",
+        )
+    total = 0
+    for key in ("l", "w"):
+        entries = boxes.get(key)
+        if entries is None:
+            continue
+        if not isinstance(entries, list):
+            raise HTTPException(
+                status_code=UNPROCESSABLE_CONTENT,
+                detail=f"OCR boxes '{key}' must be a list.",
+            )
+        if len(entries) > 10_000:
+            raise HTTPException(
+                status_code=UNPROCESSABLE_CONTENT,
+                detail=f"OCR boxes '{key}' exceed the 10,000-entry cap.",
+            )
+        for entry in entries:
+            if (
+                not isinstance(entry, list)
+                or len(entry) < 5
+                or not isinstance(entry[0], str)
+                or not all(isinstance(value, (int, float)) for value in entry[1:5])
+            ):
+                raise HTTPException(
+                    status_code=UNPROCESSABLE_CONTENT,
+                    detail="Each OCR box must be [text, x, y, w, h].",
+                )
+        total += len(entries)
+    if total > 20_000:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail="Too many OCR boxes for one page.",
+        )
+    return boxes
+
+
+def _finalize_image_document(
+    service: MemoryService,
+    document_id: str,
+    pages: list[dict[str, object]],
+) -> None:
+    """Background completion for image documents: embed OCR text for search.
+
+    Search, Recap and the AI Companion retrieve through ``document_chunks``,
+    so the freshly OCR'd page texts are chunked + embedded after the 201.
+    Never raises: a failure leaves the document fully readable.
+    """
+    try:
+        parsed = ParsedDocument(
+            kind="image",
+            pages=tuple(
+                ParsedPage(
+                    number=int(page["page_number"]),
+                    text=str(page.get("text") or ""),
+                )
+                for page in pages
+                if str(page.get("text") or "").strip()
+            ),
+        )
+        if parsed.pages:
+            service.finalize_document_ingest(document_id, document=parsed)
+    except Exception as exc:  # noqa: BLE001 - background work must never surface
+        logger.warning(
+            "Image document finalization failed for %s: %s", document_id, exc
+        )
+
+
+@router.post(
+    "/images",
+    response_model=ImageDocumentCreateResponse,
+    status_code=status.HTTP_201_CREATED,
+    summary="Create a multi-page image document from client-side OCR results",
+)
+async def create_images_document(
+    title: Annotated[str, Form()],
+    pages: Annotated[str, Form()],
+    files: list[Annotated[UploadFile, File()]],
+    background_tasks: BackgroundTasks,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> ImageDocumentCreateResponse:
+    """Persist photos + their on-device OCR text as one image document.
+
+    The frontend runs Tesseract.js entirely on-device and posts the cleaned
+    text/boxes here together with the ORIGINAL image bytes (Batch 12 permanent
+    storage pattern), so Document View, Clean Text, TTS, search and the
+    timeline all work immediately. No OCR runs on the server.
+    """
+    try:
+        parsed_pages = json.loads(pages) if pages.strip() else []
+    except json.JSONDecodeError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail="The pages payload is not valid JSON.",
+        ) from exc
+    if not isinstance(parsed_pages, list) or not parsed_pages:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail="At least one OCR page is required.",
+        )
+    if len(parsed_pages) > MAX_IMAGE_PAGES:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=f"An image document is limited to {MAX_IMAGE_PAGES} pages.",
+        )
+    if len(files) != len(parsed_pages):
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail="Every page needs its original image file.",
+        )
+
+    limit_mb = MAX_IMAGE_PAGE_BYTES // (1024 * 1024)
+    normalized: list[dict[str, object]] = []
+    image_bytes: list[bytes] = []
+    content_types: list[str | None] = []
+    for index, (page, upload) in enumerate(
+        zip(parsed_pages, files, strict=True), start=1
+    ):
+        if not isinstance(page, dict):
+            raise HTTPException(
+                status_code=UNPROCESSABLE_CONTENT,
+                detail="Each OCR page must be an object.",
+            )
+        filename = Path(upload.filename or f"page-{index}.png").name
+        suffix = Path(filename).suffix.lower()
+        content_type = (upload.content_type or "").lower()
+        if (
+            suffix not in IMAGE_UPLOAD_SUFFIXES
+            and content_type not in IMAGE_CONTENT_TYPES
+        ):
+            raise HTTPException(
+                status_code=status.HTTP_415_UNSUPPORTED_MEDIA_TYPE,
+                detail=(
+                    "Only PNG, JPG, JPEG, WEBP and BMP images are supported "
+                    "for OCR documents."
+                ),
+            )
+        data = await upload.read()
+        if not data:
+            raise HTTPException(
+                status_code=UNPROCESSABLE_CONTENT,
+                detail=f"Page {index}: the image file is empty or corrupt.",
+            )
+        if len(data) > MAX_IMAGE_PAGE_BYTES:
+            raise HTTPException(
+                status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                detail=f"Page {index} exceeds the {limit_mb} MB image limit.",
+            )
+        normalized.append(
+            {
+                "page_number": index,
+                "text": str(page.get("text") or "")[:MAX_OCR_PAGE_TEXT_CHARS],
+                "ocr_boxes": _validate_ocr_boxes(page.get("boxes")),
+                "ocr_confidence": (
+                    float(page["confidence"])
+                    if isinstance(page.get("confidence"), (int, float))
+                    else None
+                ),
+                "ocr_language": (
+                    str(page.get("language") or "").strip()[:16] or None
+                ),
+            }
+        )
+        image_bytes.append(data)
+        content_types.append(content_type or None)
+
+    try:
+        result = service.create_image_document(
+            title=title,
+            pages=normalized,
+            images=image_bytes,
+            content_types=content_types,
+            identity=identity,
+        )
+    except StorageUnavailableError as exc:
+        logger.warning("Image document storage failed for %r: %s", title, exc)
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise HTTPException(
+            status_code=UNPROCESSABLE_CONTENT,
+            detail=str(exc),
+        ) from exc
+
+    document_id = result.get("document_id")
+    if document_id and result.get("persisted") and service.is_persistent():
+        background_tasks.add_task(
+            _finalize_image_document,
+            service,
+            str(document_id),
+            normalized,
+        )
+    return ImageDocumentCreateResponse(
+        document_id=document_id,
+        page_count=int(result.get("page_count") or 0),
+        persisted=bool(result.get("persisted")),
+    )
+
+
+@router.get(
+    "/{document_id}/pages/{page_number}/image",
+    summary="Stream one photo page's original image (image documents)",
+    response_class=Response,
+)
+def get_document_page_image(
+    document_id: str,
+    page_number: int,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> Response:
+    """Serve the original photo bytes from permanent Supabase Storage."""
+    try:
+        data = service.get_page_image(document_id, page_number, identity)
+    except StorageUnavailableError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        logger.warning(
+            "Could not load the page image for %s: %s", document_id, exc
+        )
+        data = None
+    if not data:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=(
+                f"No image is stored for page {page_number} "
+                f"of document {document_id}."
+            ),
+        )
+    payload = bytes(data)
+    return Response(
+        content=payload,
+        media_type=_sniff_image_content_type(payload),
+        headers={
+            "Cache-Control": "private, max-age=3600",
+            "Content-Length": str(len(payload)),
+        },
+    )
+
+
+@router.post(
+    "/{document_id}/pages/ocr",
+    response_model=PageOcrResponse,
+    summary="Commit client-side OCR results for a batch of pages",
+)
+def save_page_ocr(
+    document_id: str,
+    payload: PageOcrRequest,
+    service: MemoryDep,
+    identity: IdentityDep,
+) -> PageOcrResponse:
+    """Save OCR text/boxes for up to 60 pages in one batched call.
+
+    The client commits after EVERY page, so canceling a run halfway keeps the
+    finished pages permanently converted. When the 014 migration has not been
+    applied yet, the text still saves and the response carries
+    ``columns_missing`` — the client keeps the boxes in IndexedDB and warns
+    instead of failing silently.
+    """
+    pages: list[dict[str, object]] = []
+    for item in payload.pages:
+        pages.append(
+            {
+                "page_number": item.page_number,
+                "text": item.text,
+                "ocr_boxes": _validate_ocr_boxes(item.boxes),
+                "ocr_confidence": item.confidence,
+                "ocr_language": item.language,
+            }
+        )
+    try:
+        result = service.update_page_ocr(document_id, pages, identity=identity)
+    except DocumentNotFoundError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_404_NOT_FOUND,
+            detail=str(exc),
+        ) from exc
+    except MemoryError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail=str(exc),
+        ) from exc
+    return PageOcrResponse(
+        updated=int(result.get("updated") or 0),
+        columns_missing=bool(result.get("columns_missing")),
+        warning=result.get("warning"),
+    )
+
+
 @router.post(
     "/{document_id}/file",
     response_model=DocumentFileRestoreResponse,
@@ -958,6 +1301,20 @@ def _ordered_pages(rows: list[dict[str, object]] | None) -> list[Page]:
             data["clean_html"] = clean_html
         if markdown:
             data["markdown"] = markdown
+        # Batch 18: OCR metadata (migration 014). Absent on native-text pages,
+        # so ``response_model_exclude_unset`` keeps the payload lean.
+        ocr_source = row.get("ocr_source")
+        if ocr_source:
+            data["ocr_source"] = str(ocr_source)
+        ocr_language = row.get("ocr_language")
+        if ocr_language:
+            data["ocr_language"] = str(ocr_language)
+        ocr_confidence = row.get("ocr_confidence")
+        if isinstance(ocr_confidence, (int, float)):
+            data["ocr_confidence"] = float(ocr_confidence)
+        ocr_boxes = row.get("ocr_boxes")
+        if isinstance(ocr_boxes, dict):
+            data["ocr_boxes"] = ocr_boxes
         pages.append(Page(**data))
     return pages
 

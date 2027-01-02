@@ -888,6 +888,174 @@ export function claimDocuments(): Promise<{ claimed: number }> {
   });
 }
 
+// ---------------------------------------------------------------------------
+// Batch 18: on-device OCR documents (photos + scanned-PDF page commits)
+// ---------------------------------------------------------------------------
+
+export interface ImageDocumentPageInput {
+  page_number: number;
+  text: string;
+  /** Compact normalized boxes `{ l: [[text,x,y,w,h]], w: [...] }` (0..1). */
+  boxes?: unknown;
+  /** Average confidence, 0..1. */
+  confidence?: number;
+  language?: string;
+}
+
+export interface CreateImageDocumentInput {
+  title: string;
+  /** OCR'd page texts, in the same order as ``files``. */
+  pages: ImageDocumentPageInput[];
+  /** Original image files (Batch 12 permanent storage pattern). */
+  files: Array<File | Blob>;
+}
+
+export interface CreateImageDocumentResult {
+  document_id: string | null;
+  page_count: number;
+  persisted: boolean;
+}
+
+function normalizeCreateImageResponse(payload: unknown): CreateImageDocumentResult {
+  const root = asRecord(payload) ?? {};
+  const id = firstString(root.document_id, root.id) ?? null;
+  const count = Number(root.page_count);
+  return {
+    document_id: id,
+    page_count: Number.isFinite(count) ? count : 0,
+    persisted: root.persisted !== false && Boolean(id),
+  };
+}
+
+/**
+ * Create a multi-page image document from client-side OCR results: the
+ * backend stores the original photos (Supabase Storage, Batch 12 pattern) +
+ * the OCR page texts/boxes, so Document View, Clean Text, TTS, search, recap,
+ * and the timeline all work immediately.
+ */
+export async function createImageDocument(
+  input: CreateImageDocumentInput,
+): Promise<CreateImageDocumentResult> {
+  const form = new FormData();
+  form.append("title", input.title);
+  form.append(
+    "pages",
+    JSON.stringify(
+      input.pages.map((page) => ({
+        page_number: page.page_number,
+        text: page.text,
+        boxes: page.boxes ?? null,
+        confidence: page.confidence ?? null,
+        language: page.language ?? null,
+      })),
+    ),
+  );
+  input.files.forEach((file, index) => {
+    const name =
+      file instanceof File && file.name
+        ? file.name
+        : `page-${index + 1}.png`;
+    form.append("files", file, name);
+  });
+  const payload = await request<unknown>("/api/documents/images", {
+    method: "POST",
+    body: form,
+  });
+  return normalizeCreateImageResponse(payload);
+}
+
+export interface SavePageOcrInput {
+  page_number: number;
+  text: string;
+  boxes?: unknown;
+  confidence?: number;
+  language?: string;
+}
+
+export interface SavePageOcrResult {
+  updated: number;
+  /** True when the 014 migration is missing: text saved, boxes dropped. */
+  columns_missing?: boolean;
+  warning?: string | null;
+}
+
+/**
+ * Commit OCR results for a batch of pages (called after EVERY page so a
+ * cancel halfway keeps the finished pages permanently converted). When the
+ * 014 migration has not been applied yet the backend saves the text only and
+ * reports `columns_missing`; the client then keeps the boxes in IndexedDB and
+ * warns instead of failing silently.
+ */
+export async function savePageOcr(
+  documentId: string,
+  pages: SavePageOcrInput[],
+): Promise<SavePageOcrResult> {
+  const payload = await request<unknown>(
+    `/api/documents/${encodeURIComponent(
+      requireDocumentId(documentId),
+    )}/pages/ocr`,
+    jsonInit({ pages }),
+  );
+  const root = asRecord(payload) ?? {};
+  const updated = Number(root.updated);
+  return {
+    updated: Number.isFinite(updated) ? updated : pages.length,
+    columns_missing: root.columns_missing === true,
+    warning: firstString(root.warning),
+  };
+}
+
+/** URL of one page's original image (streams from permanent Storage). */
+export function documentPageImageUrl(
+  documentId: string,
+  page: number,
+): string {
+  return `${API_URL}/api/documents/${encodeURIComponent(
+    requireDocumentId(documentId),
+  )}/pages/${Math.max(Math.trunc(page) || 1, 1)}/image`;
+}
+
+/**
+ * Download one photo page's original bytes (image documents). Always uses
+ * the API route with identity headers — an `<img>` tag cannot send them.
+ */
+export async function fetchDocumentPageImageBlob(
+  documentId: string,
+  page: number,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const id = requireDocumentId(documentId);
+  const target = documentPageImageUrl(id, page);
+  const headers = new Headers();
+  for (const [name, value] of Object.entries(getRequestHeaders())) {
+    headers.set(name, value);
+  }
+  let response: Response;
+  try {
+    response = await fetch(target, {
+      headers,
+      cache: "no-store",
+      signal,
+    });
+  } catch (cause) {
+    if (cause instanceof DOMException && cause.name === "AbortError") {
+      throw cause;
+    }
+    throw new ApiError(
+      `GET ${target} → network error: ${describeFetchError(cause)}`,
+      0,
+    );
+  }
+  if (!response.ok) {
+    const detail = await readError(response);
+    throw new ApiError(
+      `GET ${target} → HTTP ${response.status}: ${detail}`,
+      response.status,
+    );
+  }
+  return response.blob();
+}
+
 export function normalizeHighlight(value: unknown): Highlight | null {
   const row = asRecord(value);
   if (!row) return null;

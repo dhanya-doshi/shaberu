@@ -25,6 +25,7 @@
     "react": "19.1.0",
     "react-dom": "19.1.0",
     "react-pdf": "^11.1.0",
+    "tesseract.js": "^7.0.0",
     "uccharan": "1.2.2"
   },
   "devDependencies": {

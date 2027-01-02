@@ -18,6 +18,7 @@ import {
   DownloadIcon,
   ListIcon,
   MicIcon,
+  ScanTextIcon,
   SearchIcon,
   SparklesIcon,
   TrashIcon,
@@ -482,6 +483,14 @@ export interface ReaderMoreSheetProps {
   fileAvailable: boolean;
   onRestoreFile: (file: File) => void;
   onDeleted: () => void;
+  /**
+   * Batch 18: opens the shared on-device OCR run panel (the same controller
+   * as the inline scanned-pages banner — zero duplicate controls). Shown on
+   * the File tab only when the document actually has OCR-able pages.
+   */
+  onOpenOcr?: () => void;
+  /** Pages currently detected as needing OCR (drives the entry's label). */
+  ocrPendingPages?: number;
 }
 
 /**
@@ -1548,6 +1557,24 @@ function FileTab({
           </p>
         )}
       </SheetSection>
+
+      {/* Batch 18: on-device OCR for scanned / image-only pages. The ONE
+          entry — opens the shared run panel; hidden when the document has
+          nothing to OCR and on ephemeral surfaces. */}
+      {!props.ephemeral && props.onOpenOcr && (
+        <SheetSection title="Text recognition (OCR)">
+          <SheetButton onClick={props.onOpenOcr}>
+            <ScanTextIcon className="h-4 w-4 shrink-0" aria-hidden="true" />
+            {props.ocrPendingPages && props.ocrPendingPages > 0
+              ? `OCR / Re-scan image pages (${props.ocrPendingPages})`
+              : "OCR / Re-scan image pages"}
+          </SheetButton>
+          <p className="px-1 text-[10px] leading-snug text-white/40">
+            Runs entirely on this device — scanned pages become selectable,
+            searchable and readable text.
+          </p>
+        </SheetSection>
+      )}
 
       {/* Offline PDF tools are document-only: hidden on ephemeral surfaces. */}
       {!props.ephemeral && (

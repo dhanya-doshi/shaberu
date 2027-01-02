@@ -1,27 +1,54 @@
 "use client";
 
-import { useEffect, useRef, useState, type FormEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from "react";
 
 import {
   BookIcon,
   CheckIcon,
   LinkIcon,
   PlusIcon,
+  ScanTextIcon,
   UploadIcon,
   XIcon,
 } from "@/components/icons";
 import { PrepareChapterModal } from "@/components/prepare-chapter-modal";
 import {
+  createImageDocument,
   errorMessage,
   ingestText,
   ingestUrl,
   uploadDocument,
+  type ImageDocumentPageInput,
 } from "@/lib/api";
 import { savePdfBlob } from "@/lib/pdf-blob-cache";
+import {
+  DEFAULT_OCR_LANGUAGE,
+  OCR_LANGUAGES,
+  OCR_LANGUAGE_DOWNLOAD_NOTE,
+  encodeOcrBoxes,
+  hasReadableOcrText,
+  validateImageUpload,
+} from "@/lib/ocr-engine";
+import { createOcrClient } from "@/lib/ocr-client";
+import { preprocessImage } from "@/lib/ocr-image";
+import {
+  cachePageImage,
+  readOcrLanguagePreference,
+  writeOcrLanguagePreference,
+} from "@/lib/ocr-store";
 import type { DocumentSummary } from "@/lib/types";
 
-type Mode = "pdf" | "document" | "url" | "paste";
+type Mode = "pdf" | "document" | "url" | "paste" | "images";
 type FormatMode = "classic" | "ai";
+
+/** Mirrors the backend's per-document page cap. */
+const MAX_IMAGE_FILES = 60;
 
 const STAGES = [
   "Uploading...",
@@ -50,6 +77,12 @@ const MODES: Array<{
   { id: "document", label: "Upload document", hint: ".docx · .txt · .md", icon: UploadIcon },
   { id: "url", label: "Article URL", hint: "Clean web text", icon: LinkIcon },
   { id: "paste", label: "Paste text", hint: "Notes and snippets", icon: PlusIcon },
+  {
+    id: "images",
+    label: "Photos / scans",
+    hint: "OCR on this device",
+    icon: ScanTextIcon,
+  },
 ];
 
 /**
@@ -124,6 +157,16 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
   const documentInput = useRef<HTMLInputElement | null>(null);
   const stageTimerRef = useRef<number | null>(null);
   const closeTimerRef = useRef<number | null>(null);
+  // Batch 18: photos / scans mode — on-device OCR before upload.
+  const [imageFiles, setImageFiles] = useState<File[]>([]);
+  const [ocrLanguage, setOcrLanguage] = useState(DEFAULT_OCR_LANGUAGE);
+  const [imageProgress, setImageProgress] = useState<{
+    current: number;
+    total: number;
+    label: string;
+  } | null>(null);
+  const [imageDragActive, setImageDragActive] = useState(false);
+  const imageInput = useRef<HTMLInputElement | null>(null);
 
   const clearTimers = () => {
     if (stageTimerRef.current !== null) window.clearInterval(stageTimerRef.current);
@@ -142,8 +185,14 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
       setPendingFinish(null);
       setPrepareFromUpload(false);
       setSelectedFile(null);
+      setImageFiles([]);
+      setImageProgress(null);
+      setImageDragActive(false);
       return;
     }
+    // Sync the persisted OCR language once the modal opens (SSR-safe: the
+    // default renders on the server, the preference hydrates here).
+    setOcrLanguage(readOcrLanguagePreference());
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape" && !busy) onClose();
     };
@@ -152,6 +201,41 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
   }, [busy, onClose, open]);
 
   useEffect(() => clearTimers, []);
+
+  /**
+   * Batch 18: clipboard paste (Ctrl+V) adds screenshots/photos while the
+   * Photos / scans mode is open — the same validation path as the picker.
+   */
+  const appendImageFiles = useCallback((incoming: File[]) => {
+    const accepted: File[] = [];
+    const rejected: string[] = [];
+    for (const file of incoming) {
+      const validation = validateImageUpload(file);
+      if (validation.ok) accepted.push(file);
+      else {
+        rejected.push(
+          `${file.name || "pasted image"}: ${validation.reason ?? "unsupported"}`,
+        );
+      }
+    }
+    if (accepted.length > 0) {
+      setImageFiles((current) => [...current, ...accepted].slice(0, MAX_IMAGE_FILES));
+      setError(null);
+    }
+    if (rejected.length > 0) setError(rejected.join(" · "));
+  }, []);
+
+  useEffect(() => {
+    if (!open || mode !== "images" || busy) return;
+    const onPaste = (event: ClipboardEvent) => {
+      const files = Array.from(event.clipboardData?.files ?? []);
+      if (files.length === 0) return;
+      event.preventDefault();
+      appendImageFiles(files);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [appendImageFiles, busy, mode, open]);
 
   if (!open) return null;
 
@@ -173,6 +257,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
     setTitle("");
     setText("");
     setSelectedFile(null);
+    setImageFiles([]);
     onClose();
   };
 
@@ -277,6 +362,114 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
           : undefined,
       };
     });
+  };
+
+  /**
+   * Batch 18: OCR the picked photos entirely on this device (ONE Tesseract
+   * worker, sequential pages), then persist the results + the ORIGINAL image
+   * bytes (Batch 12 Storage pattern) as one multi-page image document.
+   */
+  const submitImages = () => {
+    if (imageFiles.length === 0 || busy) return;
+    void (async () => {
+      setBusy(true);
+      setComplete(false);
+      setError(null);
+      let client: ReturnType<typeof createOcrClient> | null = null;
+      try {
+        client = createOcrClient();
+        const pages: ImageDocumentPageInput[] = [];
+        const blankPages: number[] = [];
+        for (let index = 0; index < imageFiles.length; index += 1) {
+          const file = imageFiles[index];
+          setImageProgress({
+            current: index + 1,
+            total: imageFiles.length,
+            label: "Preparing photo…",
+          });
+          const prepared = await preprocessImage(file);
+          setImageProgress({
+            current: index + 1,
+            total: imageFiles.length,
+            label: "Recognizing…",
+          });
+          const result = await client.recognize({
+            blob: prepared.blob,
+            width: prepared.width,
+            height: prepared.height,
+            language: ocrLanguage,
+          });
+          if (!hasReadableOcrText(result.text)) blankPages.push(index + 1);
+          pages.push({
+            page_number: index + 1,
+            text: result.text,
+            boxes: encodeOcrBoxes(result.boxes),
+            confidence: result.avgConfidence,
+            language: ocrLanguage,
+          });
+        }
+        if (pages.every((page) => !page.text.trim())) {
+          setError(
+            "No readable text detected in these images. Straighter, better-lit photos OCR best.",
+          );
+          setBusy(false);
+          return;
+        }
+        writeOcrLanguagePreference(ocrLanguage);
+        const firstBaseName =
+          imageFiles[0].name.replace(/\.[^.]+$/, "").trim() || "Photo scan";
+        const titleText =
+          title.trim() ||
+          (imageFiles.length === 1
+            ? firstBaseName
+            : `Photo scan · ${new Date().toLocaleDateString()}`);
+        const created = await createImageDocument({
+          title: titleText,
+          pages,
+          files: imageFiles,
+        });
+        if (!created.persisted || !created.document_id) {
+          setError(
+            "OCR finished, but storage is not configured on the server. Add Supabase credentials to save documents.",
+          );
+          setBusy(false);
+          return;
+        }
+        // Cache the originals on this device so Document View opens instantly
+        // (even offline / while the server sleeps) — Batch 12 pattern.
+        for (let index = 0; index < imageFiles.length; index += 1) {
+          await cachePageImage(created.document_id, index + 1, imageFiles[index]).catch(
+            () => undefined,
+          );
+        }
+        finish(
+          blankPages.length > 0
+            ? `Added “${titleText}” — ${created.page_count} page(s). No readable text on page${blankPages.length > 1 ? "s" : ""} ${blankPages.join(", ")}.`
+            : `Added “${titleText}” — ${created.page_count} page(s), OCR'd on this device.`,
+          {
+            id: created.document_id,
+            document_id: created.document_id,
+            title: titleText,
+            source_type: "image",
+            source_url: null,
+            total_pages: created.page_count,
+            word_count: countWords(pages.map((page) => page.text).join("\n")),
+            created_at: new Date().toISOString(),
+            updated_at: new Date().toISOString(),
+            last_opened_at: null,
+            cover_url: null,
+            file_available: false,
+          },
+        );
+      } catch (cause) {
+        setError(errorMessage(cause));
+        setBusy(false);
+      } finally {
+        await client?.dispose().catch(() => undefined);
+        setImageProgress(null);
+        if (imageInput.current) imageInput.current.value = "";
+      }
+    })();
   };
 
   const submitPaste = (event: FormEvent<HTMLFormElement>) => {
@@ -407,6 +600,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
           })}
         </div>
 
+        {mode !== "images" && (
         <div className="mt-4 rounded-2xl border border-line bg-white/[0.02] p-3">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -453,6 +647,7 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
             </div>
           </div>
         </div>
+        )}
 
         <div className="mt-5 rounded-2xl border border-line p-5">
           {mode === "pdf" && (
@@ -584,6 +779,170 @@ export function AddContentModal({ open, onClose, onAdded }: AddContentModalProps
                 submit
               />
             </form>
+          )}
+
+          {mode === "images" && (
+            <div className="space-y-4" data-images-mode="true">
+              <div>
+                <p className="text-sm font-medium">Photos, screenshots & scans</p>
+                <p className="mt-1 text-xs text-white/45">
+                  PNG, JPG, JPEG, WEBP or BMP — text is recognized on this
+                  device, then the photos are stored permanently.
+                </p>
+              </div>
+
+              <div
+                onDragOver={(event) => {
+                  event.preventDefault();
+                  setImageDragActive(true);
+                }}
+                onDragLeave={() => setImageDragActive(false)}
+                onDrop={(event) => {
+                  event.preventDefault();
+                  setImageDragActive(false);
+                  appendImageFiles(Array.from(event.dataTransfer.files));
+                }}
+                className={`rounded-xl border border-dashed px-4 transition ${
+                  imageDragActive
+                    ? "border-accent bg-accent/10"
+                    : "border-line hover:border-accent/60"
+                }`}
+              >
+                <label className="flex cursor-pointer flex-col items-center justify-center gap-2 py-7 text-center">
+                  <input
+                    ref={imageInput}
+                    type="file"
+                    multiple
+                    accept=".png,.jpg,.jpeg,.webp,.bmp,image/png,image/jpeg,image/webp,image/bmp"
+                    className="sr-only"
+                    disabled={busy}
+                    onChange={(event) => {
+                      appendImageFiles(Array.from(event.target.files ?? []));
+                      event.target.value = "";
+                    }}
+                  />
+                  <ScanTextIcon className="h-5 w-5 text-accent" />
+                  <span className="text-sm font-medium">
+                    Choose images, drop them here, or press Ctrl+V
+                  </span>
+                  <span className="text-xs text-white/40">
+                    Multiple photos are combined, in order, into one document
+                  </span>
+                </label>
+              </div>
+
+              {imageFiles.length > 0 && (
+                <ul className="space-y-1.5" data-image-file-list="true">
+                  {imageFiles.map((file, index) => (
+                    <li
+                      key={`${file.name}-${file.size}-${index}`}
+                      className="flex items-center gap-2 rounded-lg border border-line bg-black/30 px-3 py-2"
+                    >
+                      <span className="font-mono text-[10px] text-white/40">
+                        {index + 1}
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-xs">
+                        {file.name}
+                      </span>
+                      <span className="shrink-0 text-[10px] text-white/40">
+                        {(file.size / (1024 * 1024)).toFixed(1)} MB
+                      </span>
+                      <button
+                        type="button"
+                        aria-label={`Remove ${file.name}`}
+                        disabled={busy}
+                        onClick={() =>
+                          setImageFiles((current) =>
+                            current.filter((_, position) => position !== index),
+                          )
+                        }
+                        className="shrink-0 text-white/40 transition hover:text-red-300 disabled:opacity-40"
+                      >
+                        <XIcon className="h-3.5 w-3.5" />
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              )}
+
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  className="input min-w-0 flex-1"
+                  placeholder="Title (optional)"
+                  maxLength={300}
+                  value={title}
+                  disabled={busy}
+                  onChange={(event) => setTitle(event.target.value)}
+                />
+                <label className="flex min-h-11 items-center gap-2 rounded-xl border border-line bg-black/40 px-3">
+                  <span className="font-mono text-[10px] uppercase tracking-[0.14em] text-white/40">
+                    Language
+                  </span>
+                  <select
+                    value={ocrLanguage}
+                    disabled={busy}
+                    aria-label="OCR language"
+                    onChange={(event) => setOcrLanguage(event.target.value)}
+                    className="bg-transparent py-2 text-xs text-white focus:outline-none disabled:opacity-50"
+                  >
+                    {OCR_LANGUAGES.map((lang) => (
+                      <option key={lang.code} value={lang.code} className="bg-neutral-900">
+                        {lang.label}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              </div>
+              <p className="text-[10px] leading-snug text-white/40">
+                {OCR_LANGUAGE_DOWNLOAD_NOTE}
+              </p>
+
+              {busy ? (
+                <div className="space-y-2" data-ocr-upload-progress="true">
+                  <div className="flex items-center justify-between text-xs text-white/70">
+                    <span className="font-mono tabular-nums">
+                      Page {imageProgress?.current ?? 1} /{" "}
+                      {imageProgress?.total ?? imageFiles.length}
+                    </span>
+                    <span className="text-white/45">
+                      {imageProgress?.label ?? "Working…"}
+                    </span>
+                  </div>
+                  <div
+                    className="h-1.5 overflow-hidden rounded-full bg-white/10"
+                    role="progressbar"
+                    aria-valuemin={0}
+                    aria-valuemax={100}
+                    aria-valuenow={Math.round(
+                      ((imageProgress?.current ?? 1) /
+                        Math.max(imageProgress?.total ?? 1, 1)) *
+                        100,
+                    )}
+                  >
+                    <div
+                      className="h-full rounded-full bg-accent transition-[width] duration-200 motion-reduce:transition-none"
+                      style={{
+                        width: `${
+                          ((imageProgress?.current ?? 1) /
+                            Math.max(imageProgress?.total ?? 1, 1)) *
+                          100
+                        }%`,
+                      }}
+                    />
+                  </div>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  disabled={imageFiles.length === 0}
+                  onClick={submitImages}
+                  className="btn-primary w-full disabled:cursor-not-allowed disabled:opacity-40"
+                >
+                  <ScanTextIcon className="h-4 w-4" />
+                  Add & OCR on this device
+                </button>
+              )}
+            </div>
           )}
         </div>
 

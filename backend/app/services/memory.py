@@ -31,6 +31,7 @@ from app.services.highlights import (
     resolve_highlight_state,
 )
 from app.services.identity import Identity
+from app.services.parser import Page as ParsedPage
 from app.services.parser import ParsedDocument, render_pdf_cover
 
 logger = logging.getLogger(__name__)
@@ -52,7 +53,7 @@ PAGE_INSERT_BATCH_SIZE = 50
 # temporary client-side handle into a permanently broken document.
 NON_PERSISTABLE_URL_PREFIXES = ("blob:", "data:", "javascript:")
 
-DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url", "docx"}
+DOCUMENT_SOURCE_TYPES = {"pdf", "txt", "url", "docx", "image"}
 CHAT_ROLES = {"system", "user", "assistant"}
 HIGHLIGHT_COLORS = {"yellow", "blue", "green", "pink", "purple"}
 
@@ -81,7 +82,18 @@ OPTIONAL_DOCUMENT_COLUMNS = (
 )
 # Structured extraction columns on ``document_pages``. Missing columns are
 # stripped on retry so older projects keep storing plain page content.
-OPTIONAL_PAGE_COLUMNS = ("blocks", "clean_html", "markdown")
+# The ``ocr_*`` columns arrive with migration 014; on projects that have not
+# applied it yet, page rows degrade to text-only (the client keeps the boxes
+# in IndexedDB and warns instead of failing silently).
+OPTIONAL_PAGE_COLUMNS = (
+    "blocks",
+    "clean_html",
+    "markdown",
+    "ocr_source",
+    "ocr_language",
+    "ocr_confidence",
+    "ocr_boxes",
+)
 
 # Storage bucket holding the original PDF bytes. Migration 013 makes it a
 # private bucket; the service hands the reader short-lived signed URLs (or
@@ -93,6 +105,17 @@ COVER_CONTENT_TYPE = "image/webp"
 COVER_SIGNED_URL_TTL = 3600
 # Supabase Free-tier hard ceiling for a single Storage object.
 MAX_PDF_UPLOAD_BYTES = 50 * 1024 * 1024
+# Batch 18: original photo pages for ``image`` documents live under
+# ``{owner}/{document_id}/page-{n}.jpg`` in the same private bucket. The
+# extension is a fixed label — the ORIGINAL bytes are stored untouched and
+# the content type is sniffed from magic numbers when serving.
+IMAGE_PAGE_STORAGE_EXTENSION = ".jpg"
+# Supabase Storage Free-tier single-file cap; the frontend validates the same
+# limit before upload so an OCR'd photo can never 503 after the fact.
+MAX_IMAGE_PAGE_BYTES = 25 * 1024 * 1024
+# Hard caps so one request can never exhaust the service's memory budget.
+MAX_IMAGE_PAGES = 60
+MAX_OCR_PAGE_TEXT_CHARS = 200_000
 
 _COLUMN_ERROR_PATTERNS = (
     re.compile(
@@ -410,6 +433,10 @@ class MemoryService:
         self._local_pdfs: dict[str, bytes] = {}
         # WebP first-page covers mirrored from Storage for the same reason.
         self._local_covers: dict[str, bytes] = {}
+        # Batch 18: original photo pages for ``image`` documents, keyed by
+        # document id then 1-based page number (hot cache + memory-store
+        # fallback; permanent storage is Supabase Storage).
+        self._local_images: dict[str, dict[int, bytes]] = {}
 
     def _use_memory_store(self) -> bool:
         """True when no Supabase client is configured or injected.
@@ -616,6 +643,7 @@ class MemoryService:
         # The mirrored row is the last thing that remembers the storage object.
         self._remove_pdf_paths(row)
         self._remove_cover(row.get("cover_path"))
+        self._remove_page_images(row, identity)
         self._local_documents.pop(document_id, None)
         self._local_pages.pop(document_id, None)
         self._local_progress.pop(document_id, None)
@@ -624,6 +652,7 @@ class MemoryService:
         self._local_bookmarks.pop(document_id, None)
         self._local_pdfs.pop(document_id, None)
         self._local_covers.pop(document_id, None)
+        self._local_images.pop(document_id, None)
         for usage_row in self._local_usage:
             if usage_row.get("document_id") == document_id:
                 # Mirror ``on delete set null`` so lifetime totals survive but
@@ -1418,6 +1447,572 @@ class MemoryService:
         if isinstance(data, (bytes, bytearray)):
             return bytes(data)
         return None
+
+    # -- Batch 18: image documents + on-device OCR commits -------------------
+    @classmethod
+    def page_image_storage_path(
+        cls,
+        document_id: str,
+        page_number: int,
+        identity: Identity | None = None,
+        row: dict[str, Any] | None = None,
+    ) -> str:
+        """Object key for one photo page: ``{owner}/{id}/page-{n}.jpg``.
+
+        The extension is a fixed label — the ORIGINAL bytes are stored
+        untouched (no re-encoding), and the serving endpoint sniffs the real
+        image format from magic numbers.
+        """
+        number = max(int(page_number or 1), 1)
+        owner = cls._owner_segment(identity, row)
+        return f"{owner}/{document_id}/page-{number}{IMAGE_PAGE_STORAGE_EXTENSION}"
+
+    def _upload_page_image(
+        self,
+        document_id: str,
+        page_number: int,
+        data: bytes,
+        *,
+        content_type: str | None = None,
+        identity: Identity | None = None,
+        row: dict[str, Any] | None = None,
+    ) -> str:
+        """Upload one original photo page to permanent Supabase Storage.
+
+        Raises :class:`StorageUnavailableError` when Supabase Storage is not
+        configured or the upload fails — never silently falls back to process
+        memory (same contract as the original PDF upload).
+        """
+        if self._use_memory_store():
+            raise StorageUnavailableError(
+                "Supabase Storage is not configured: set SUPABASE_URL and "
+                "SUPABASE_SERVICE_ROLE_KEY to store photo pages permanently."
+            )
+        path = self.page_image_storage_path(document_id, page_number, identity, row)
+        try:
+            self._storage_bucket().upload(
+                path,
+                data,
+                {"content-type": content_type or "image/jpeg", "upsert": "true"},
+            )
+        except Exception as exc:
+            logger.warning(
+                "Could not upload the page image for %s (page %d): %s",
+                document_id,
+                page_number,
+                exc,
+            )
+            raise StorageUnavailableError(
+                "Could not upload the photo page to Supabase Storage. "
+                f"Please try again. ({exc})"
+            ) from exc
+        return path
+
+    def _remove_page_images(
+        self,
+        row: dict[str, Any] | None,
+        identity: Identity | None = None,
+    ) -> None:
+        """Best-effort delete of the stored photo pages of an image document.
+
+        Paths are deterministic (``{owner}/{id}/page-{n}.jpg``), so deletion
+        only needs the page count — taken from the documents row, with the
+        local mirror as a fallback.
+        """
+        if not isinstance(row, dict):
+            return
+        if str(row.get("source_type") or "") != "image":
+            return
+        document_id = str(row.get("id") or "")
+        if not document_id or self._use_memory_store():
+            return
+        try:
+            count = int(row.get("total_pages") or 0)
+        except (TypeError, ValueError):
+            count = 0
+        if count <= 0:
+            count = len(self._local_pages.get(document_id, []))
+        for number in range(1, max(count, 0) + 1):
+            self._remove_pdf(
+                self.page_image_storage_path(document_id, number, identity, row)
+            )
+
+    @staticmethod
+    def _ocr_page_row(document_id: str, page: dict[str, Any]) -> dict[str, Any]:
+        """Build a ``document_pages`` row carrying OCR text + metadata.
+
+        The ``ocr_*`` columns arrive with migration 014; ``_insert_page_rows``
+        strips whichever of them an older project lacks (text-only retry).
+        """
+        row: dict[str, Any] = {
+            "document_id": document_id,
+            "page_number": page["page_number"],
+            "content": page["text"],
+        }
+        has_ocr = (
+            page.get("ocr_language")
+            or page.get("ocr_confidence") is not None
+            or page.get("ocr_boxes")
+        )
+        if has_ocr:
+            row["ocr_source"] = "tesseract"
+            if page.get("ocr_language"):
+                row["ocr_language"] = page["ocr_language"]
+            if page.get("ocr_confidence") is not None:
+                row["ocr_confidence"] = page["ocr_confidence"]
+            if page.get("ocr_boxes"):
+                row["ocr_boxes"] = page["ocr_boxes"]
+        return row
+
+    def create_image_document(
+        self,
+        *,
+        title: str,
+        pages: Sequence[dict[str, Any]],
+        images: Sequence[bytes | None],
+        content_types: Sequence[str | None] = (),
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """Persist a multi-page image document created by client-side OCR.
+
+        ``pages`` carries one dict per photo (``page_number``, ``text`` — the
+        cleaned OCR text, optional ``ocr_boxes``/``ocr_confidence``/
+        ``ocr_language``); ``images`` holds the ORIGINAL photo bytes in the
+        same order. The bytes go to permanent Supabase Storage (Batch 12
+        pattern) and the OCR text/boxes to ``document_pages``.
+
+        Returns ``{"document_id", "page_count", "persisted"}``.
+        """
+        if not pages:
+            raise MemoryError("An image document needs at least one page.")
+        if len(pages) > MAX_IMAGE_PAGES:
+            raise MemoryError(f"An image document is limited to {MAX_IMAGE_PAGES} pages.")
+        if len(images) != len(pages):
+            raise MemoryError("Every page needs its original image bytes.")
+
+        normalized: list[dict[str, Any]] = []
+        for index, item in enumerate(pages, start=1):
+            if not isinstance(item, dict):
+                raise MemoryError("Each OCR page must be an object.")
+            raw_number = item.get("page_number")
+            try:
+                number = int(raw_number) if raw_number not in (None, "") else index
+            except (TypeError, ValueError):
+                number = index
+            text = str(item.get("text") or "")
+            if len(text) > MAX_OCR_PAGE_TEXT_CHARS:
+                text = text[:MAX_OCR_PAGE_TEXT_CHARS]
+            boxes = item.get("ocr_boxes")
+            if boxes is not None and not isinstance(boxes, (dict, list)):
+                boxes = None
+            confidence = item.get("ocr_confidence")
+            try:
+                confidence_value = float(confidence) if confidence is not None else None
+            except (TypeError, ValueError):
+                confidence_value = None
+            language = str(item.get("ocr_language") or "").strip()[:16] or None
+            normalized.append(
+                {
+                    "page_number": max(number, 1),
+                    "text": text,
+                    "ocr_boxes": boxes,
+                    "ocr_confidence": confidence_value,
+                    "ocr_language": language,
+                }
+            )
+
+        document_id = str(uuid.uuid4())
+        now = _now_iso()
+        word_count = sum(len(page["text"].split()) for page in normalized)
+
+        # Original bytes: permanent Supabase Storage when configured, the
+        # in-memory store otherwise. A storage failure raises
+        # StorageUnavailableError (HTTP 503) — the same contract as the
+        # original PDF upload, so a 201 can never strand a photo-less row.
+        limit_mb = MAX_IMAGE_PAGE_BYTES // (1024 * 1024)
+        for index, (page, data) in enumerate(
+            zip(normalized, images, strict=True), start=1
+        ):
+            raw = bytes(data) if data else b""
+            if not raw:
+                continue
+            if len(raw) > MAX_IMAGE_PAGE_BYTES:
+                raise MemoryError(
+                    f"Page {index} exceeds the {limit_mb} MB image limit."
+                )
+            if not self._use_memory_store():
+                content_type = None
+                if index - 1 < len(content_types) and content_types[index - 1]:
+                    content_type = str(content_types[index - 1])
+                self._upload_page_image(
+                    document_id,
+                    page["page_number"],
+                    raw,
+                    content_type=content_type,
+                    identity=identity,
+                )
+            else:
+                self._local_images.setdefault(document_id, {})[
+                    page["page_number"]
+                ] = raw
+
+        title_text = (title or "").strip() or "Untitled image document"
+        document_row = {
+            "id": document_id,
+            "title": title_text,
+            "source_type": "image",
+            "source_url": None,
+            "total_pages": len(normalized),
+            "word_count": word_count,
+            "created_at": now,
+            "updated_at": now,
+            "toc": [],
+            "pdf_path": None,
+            "storage_path": None,
+            "file_available": False,
+            "cover_path": None,
+            **self._owner_columns(identity),
+        }
+        self._local_documents[document_id] = dict(document_row)
+        self._local_pages[document_id] = [
+            self._ocr_page_row(document_id, page) for page in normalized
+        ]
+        if self._use_memory_store():
+            return {
+                "document_id": document_id,
+                "page_count": len(normalized),
+                "persisted": False,
+            }
+
+        try:
+            self._insert_document_row(dict(document_row))
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase image-document insert failed for %s: %s",
+                document_id,
+                exc,
+            )
+            # Roll the uploads back so no orphaned photo objects are stranded.
+            for page in normalized:
+                self._remove_pdf(
+                    self.page_image_storage_path(
+                        document_id, page["page_number"], identity
+                    )
+                )
+            self._local_images.pop(document_id, None)
+            self._local_documents.pop(document_id, None)
+            self._local_pages.pop(document_id, None)
+            raise StorageUnavailableError(
+                "The image document could not be recorded in Supabase; nothing "
+                "was saved. Apply the latest migrations (014) and try again."
+            ) from exc
+
+        try:
+            self._insert_page_rows(
+                [self._ocr_page_row(document_id, page) for page in normalized]
+            )
+        except MemoryError as exc:
+            logger.warning(
+                "Supabase image page insert failed; document %s is still "
+                "available from the in-memory store: %s",
+                document_id,
+                exc,
+            )
+
+        return {
+            "document_id": document_id,
+            "page_count": len(normalized),
+            "persisted": True,
+        }
+
+    def get_page_image(
+        self,
+        document_id: str,
+        page_number: int,
+        identity: Identity | None = None,
+    ) -> bytes | None:
+        """Return one photo page's original bytes for an ``image`` document."""
+        local_row = self._local_documents.get(document_id)
+        if local_row is not None and not self._owns(local_row, identity):
+            return None
+        number = max(int(page_number or 1), 1)
+        cached = self._local_images.get(document_id, {}).get(number)
+        if cached:
+            return cached
+        if self._use_memory_store():
+            return None
+
+        try:
+            document = self._fetch_document(document_id, identity)
+        except MemoryError as exc:
+            logger.warning(
+                "Could not look up the page image for %s: %s", document_id, exc
+            )
+            return None
+        if document is None:
+            return None
+
+        path = self.page_image_storage_path(document_id, number, None, document)
+        try:
+            data = self._storage_bucket().download(path)
+        except Exception as exc:  # noqa: BLE001 - storage SDK raises many types
+            logger.warning(
+                "Could not download the page image for %s (page %d) from "
+                "storage: %s",
+                document_id,
+                number,
+                exc,
+            )
+            return None
+        if isinstance(data, (bytes, bytearray)):
+            payload = bytes(data)
+            # Hot cache: later pages of the same document skip the download.
+            self._local_images.setdefault(document_id, {})[number] = payload
+            return payload
+        return None
+
+    def _update_page_row(
+        self,
+        document_id: str,
+        page_number: int,
+        fields: dict[str, Any],
+    ) -> list[str]:
+        """Update one ``document_pages`` row, dropping columns 014 lacks.
+
+        Returns the list of stripped columns (empty on a clean update). The
+        base ``content`` column is never stripped — a text-only save always
+        succeeds so OCR results are never lost silently.
+        """
+        candidate = dict(fields)
+        stripped: list[str] = []
+        while True:
+            try:
+                self._run(
+                    self.client.table("document_pages")
+                    .update(candidate)
+                    .eq("document_id", document_id)
+                    .eq("page_number", page_number),
+                    "update page OCR",
+                )
+                return stripped
+            except MemoryError as exc:
+                missing = _missing_column_name(exc)
+                if missing and missing in candidate and missing != "content":
+                    candidate.pop(missing, None)
+                    stripped.append(missing)
+                    logger.warning(
+                        "Supabase document_pages has no %r column; saving the "
+                        "OCR text without it",
+                        missing,
+                    )
+                    continue
+                raise
+
+    def _reembed_pages(
+        self,
+        document_id: str,
+        normalized: Sequence[dict[str, Any]],
+    ) -> None:
+        """Rebuild retrieval chunks for pages whose OCR text just changed.
+
+        Scanned pages carry no text at ingest time, so their OCR commit is
+        the first moment they become searchable (Search, Recap and the AI
+        Companion all retrieve through ``document_chunks``). Existing chunks
+        for the affected pages are deleted first so a forced re-scan never
+        duplicates retrieval rows. Never raises: an embedding failure leaves
+        the committed text fully readable.
+        """
+        if self._use_memory_store():
+            return
+        with_text = [
+            page for page in normalized if str(page.get("text") or "").strip()
+        ]
+        if not with_text:
+            return
+        numbers = [int(page["page_number"]) for page in with_text]
+        try:
+            self._run(
+                self.client.table("document_chunks")
+                .delete()
+                .eq("document_id", document_id)
+                .in_("page_number", numbers),
+                "delete stale OCR chunks",
+            )
+        except MemoryError as exc:
+            logger.warning(
+                "Could not delete stale chunks for %s: %s", document_id, exc
+            )
+        try:
+            document = ParsedDocument(
+                kind="image",
+                pages=tuple(
+                    ParsedPage(number=page["page_number"], text=page["text"])
+                    for page in with_text
+                ),
+            )
+            self._embed_and_insert_chunks(document_id, document)
+        except MemoryError as exc:
+            logger.warning(
+                "Could not re-embed OCR pages for %s: %s", document_id, exc
+            )
+
+    def _refresh_document_word_count(self, document_id: str) -> None:
+        """Recompute ``word_count`` from the stored page texts (best effort)."""
+        local_pages = self._local_pages.get(document_id)
+        if local_pages is not None:
+            total = sum(
+                len(str(row.get("content") or "").split()) for row in local_pages
+            )
+            local_row = self._local_documents.get(document_id)
+            if local_row is not None:
+                local_row["word_count"] = total
+                local_row["updated_at"] = _now_iso()
+        if self._use_memory_store():
+            return
+        try:
+            response = self._run(
+                self.client.table("document_pages")
+                .select("content")
+                .eq("document_id", document_id),
+                "fetch page texts for word count",
+            )
+            rows = [row for row in (response.data or []) if isinstance(row, dict)]
+            total = sum(len(str(row.get("content") or "").split()) for row in rows)
+            self._update_document_fields(
+                document_id, {"word_count": total, "updated_at": _now_iso()}
+            )
+        except MemoryError as exc:
+            logger.warning(
+                "Could not refresh the word count for %s: %s", document_id, exc
+            )
+
+    def update_page_ocr(
+        self,
+        document_id: str,
+        pages: Sequence[dict[str, Any]],
+        *,
+        identity: Identity | None = None,
+    ) -> dict[str, Any]:
+        """Commit client-side OCR results for a batch of pages.
+
+        Each page's ``content`` becomes the cleaned OCR text and the 014 OCR
+        columns record the engine/language/confidence/boxes. When the 014
+        migration has not been applied yet, the text still saves (boxes
+        dropped) and the result carries ``columns_missing`` so the client can
+        keep the boxes in IndexedDB and warn instead of failing silently.
+
+        Returns ``{"updated": int, "columns_missing": bool, "warning": str}``.
+        """
+        if not pages:
+            raise MemoryError("No OCR pages to save.")
+        if len(pages) > MAX_IMAGE_PAGES:
+            raise MemoryError(
+                f"At most {MAX_IMAGE_PAGES} pages can be committed at once."
+            )
+
+        document = self._fetch_document(document_id, identity)
+        if document is None:
+            raise DocumentNotFoundError(f"Document {document_id} was not found.")
+
+        normalized: list[dict[str, Any]] = []
+        for item in pages:
+            if not isinstance(item, dict):
+                raise MemoryError("Each OCR page must be an object.")
+            raw_number = item.get("page_number")
+            try:
+                number = int(raw_number)
+            except (TypeError, ValueError):
+                raise MemoryError(
+                    "Every OCR page needs a valid page_number."
+                ) from None
+            if number < 1:
+                raise MemoryError("page_number must be 1 or greater.")
+            text = str(item.get("text") or "")
+            if len(text) > MAX_OCR_PAGE_TEXT_CHARS:
+                text = text[:MAX_OCR_PAGE_TEXT_CHARS]
+            boxes = item.get("ocr_boxes")
+            if boxes is not None and not isinstance(boxes, (dict, list)):
+                boxes = None
+            confidence = item.get("ocr_confidence")
+            try:
+                confidence_value = float(confidence) if confidence is not None else None
+            except (TypeError, ValueError):
+                confidence_value = None
+            language = str(item.get("ocr_language") or "").strip()[:16] or None
+            normalized.append(
+                {
+                    "page_number": number,
+                    "text": text,
+                    "ocr_boxes": boxes,
+                    "ocr_confidence": confidence_value,
+                    "ocr_language": language,
+                }
+            )
+
+        # Local mirror first: it is the source of truth when Supabase is not
+        # configured, and a hot cache of the row otherwise.
+        local_pages = self._local_pages.get(document_id)
+        if local_pages is not None:
+            by_number = {
+                int(row.get("page_number") or 0): row
+                for row in local_pages
+                if isinstance(row, dict)
+            }
+            for page in normalized:
+                row = by_number.get(page["page_number"])
+                if row is None:
+                    continue
+                row["content"] = page["text"]
+                row["ocr_source"] = "tesseract"
+                if page["ocr_language"]:
+                    row["ocr_language"] = page["ocr_language"]
+                if page["ocr_confidence"] is not None:
+                    row["ocr_confidence"] = page["ocr_confidence"]
+                if page["ocr_boxes"]:
+                    row["ocr_boxes"] = page["ocr_boxes"]
+
+        if self._use_memory_store():
+            self._refresh_document_word_count(document_id)
+            return {
+                "updated": len(normalized),
+                "columns_missing": False,
+                "warning": None,
+            }
+
+        columns_missing = False
+        updated = 0
+        for page in normalized:
+            fields: dict[str, Any] = {
+                "content": page["text"],
+                "ocr_source": "tesseract",
+            }
+            if page["ocr_language"]:
+                fields["ocr_language"] = page["ocr_language"]
+            if page["ocr_confidence"] is not None:
+                fields["ocr_confidence"] = page["ocr_confidence"]
+            if page["ocr_boxes"]:
+                fields["ocr_boxes"] = page["ocr_boxes"]
+            stripped = self._update_page_row(
+                document_id, page["page_number"], fields
+            )
+            if stripped:
+                columns_missing = True
+            updated += 1
+
+        self._refresh_document_word_count(document_id)
+        self._reembed_pages(document_id, normalized)
+        warning = (
+            "Migration 014 is not applied on this Supabase project yet: the "
+            "OCR text was saved, but highlight boxes are kept on this device "
+            "only until the migration runs."
+            if columns_missing
+            else None
+        )
+        return {
+            "updated": updated,
+            "columns_missing": columns_missing,
+            "warning": warning,
+        }
 
     def _update_document_fields(
         self, document_id: str, updates: dict[str, Any]
@@ -2620,6 +3215,7 @@ class MemoryService:
             # The row is gone for good, so the stored bytes should go too.
             self._remove_pdf_paths(document)
             self._remove_cover(document.get("cover_path"))
+            self._remove_page_images(document, identity)
             self._delete_local(document_id, identity)
         except MemoryError as exc:
             logger.warning(

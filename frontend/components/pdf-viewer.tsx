@@ -57,6 +57,12 @@ import {
   subscribeActiveWord,
   type ActiveWordPosition,
 } from "@/lib/word-highlight";
+import {
+  denormalizeBox,
+  ocrWordBoxAt,
+  type OcrPageBoxes,
+} from "@/lib/ocr-engine";
+import { OcrSentenceTint } from "@/components/ocr-overlay";
 import type { Highlight, RestorePdfResponse } from "@/lib/types";
 
 // The worker is bundled by Next so the reader renders real PDF pages without a
@@ -445,6 +451,11 @@ interface PdfPageSurfaceProps {
     rect: DOMRect,
     offsets?: Record<string, unknown>,
   ) => void;
+  /**
+   * Batch 18: decoded normalized OCR boxes for a page (scanned pages have no
+   * PDF text layer, so the active-reading cursor is driven by these instead).
+   */
+  ocrBoxesFor?: (pageNumber: number) => OcrPageBoxes | null;
 }
 
 const PdfPageSurface = memo(function PdfPageSurface({
@@ -460,6 +471,7 @@ const PdfPageSurface = memo(function PdfPageSurface({
   activeSentence,
   previewUrl,
   onTextSelect,
+  ocrBoxesFor,
 }: PdfPageSurfaceProps) {
   const frameRef = useRef<HTMLDivElement | null>(null);
   const [textItems, setTextItems] = useState<PdfTextItem[]>([]);
@@ -546,6 +558,9 @@ const PdfPageSurface = memo(function PdfPageSurface({
     [layout, searchTerm],
   );
 
+  // Batch 18: normalized OCR boxes for this page (null for native-text pages).
+  const ocrBoxes = ocrBoxesFor ? ocrBoxesFor(pageNumber) : null;
+
   // Map the active sentence onto this page's layout so the word pill can be
   // positioned by direct DOM writes (zero React re-renders per word).
   useEffect(() => {
@@ -575,6 +590,26 @@ const PdfPageSurface = memo(function PdfPageSurface({
       let box: HighlightRect | null = null;
       if (
         position &&
+        ocrBoxes &&
+        position.page === pageNumber &&
+        position.wordIndex >= 0
+      ) {
+        // Scanned pages have no PDF text layer: position the spoken-word pill
+        // from the page's normalized OCR boxes (0..1 → percentages).
+        const ocrBox = ocrWordBoxAt(ocrBoxes, activeSentence, position.wordIndex);
+        if (ocrBox) {
+          const rect = denormalizeBox(ocrBox, 100, 100);
+          box = {
+            left: rect.left,
+            top: rect.top,
+            width: rect.width,
+            height: rect.height,
+          };
+        }
+      }
+      if (
+        !box &&
+        position &&
         map &&
         layout &&
         position.page === pageNumber &&
@@ -601,7 +636,7 @@ const PdfPageSurface = memo(function PdfPageSurface({
     };
     apply(getActiveWord());
     return subscribeActiveWord(apply);
-  }, [layout, pageNumber, activeSentence]);
+  }, [layout, ocrBoxes, pageNumber, activeSentence]);
 
   const handleMouseUp = useCallback(() => {
     if (!onTextSelect) return;
@@ -761,8 +796,12 @@ const PdfPageSurface = memo(function PdfPageSurface({
         {/* Active sentence: a filled translucent tint in the user's cursor
             color (the Clean-Text-view visual language), with overlapping line
             boxes clamped so adjacent lines never create double seams. No
-            hollow wireframe borders. */}
-        {activeSentence &&
+            hollow wireframe borders. OCR'd pages (no text layer) are tinted
+            from their normalized OCR line boxes instead. */}
+        {activeSentence && ocrBoxes ? (
+          <OcrSentenceTint boxes={ocrBoxes} sentence={activeSentence} />
+        ) : (
+          activeSentence &&
           sentenceRects.map((rect, index) => (
             <span
               key={`sentence-${index}`}
@@ -778,7 +817,8 @@ const PdfPageSurface = memo(function PdfPageSurface({
                 minHeight: "0.6%",
               }}
             />
-          ))}
+          ))
+        )}
         {/* Active spoken word: a brighter filled pill positioned by direct
             DOM writes from the word-highlight subscription. */}
         {activeSentence && (
@@ -849,6 +889,11 @@ export interface PdfViewerProps {
   fileAvailable?: boolean;
   /** Called after a missing PDF was re-uploaded onto the existing document id. */
   onRestored?: (result: RestorePdfResponse) => void;
+  /**
+   * Batch 18: decoded normalized OCR boxes per page, for the Document View
+   * highlight overlay on scanned/image-only pages.
+   */
+  ocrBoxesFor?: (pageNumber: number) => OcrPageBoxes | null;
 }
 
 export function PdfViewer({
@@ -870,6 +915,7 @@ export function PdfViewer({
   onSuspensionChange,
   fileAvailable = true,
   onRestored,
+  ocrBoxesFor,
 }: PdfViewerProps) {
   const { settings: appearance } = useAppearance();
   const pdfThemeClass = resolvePdfThemeClass(
@@ -2075,6 +2121,7 @@ export function PdfViewer({
             activeSentence={activeSentence}
             previewUrl={fullResUrls[singlePage] ?? previewUrls[singlePage] ?? null}
             onTextSelect={onTextSelect}
+            ocrBoxesFor={ocrBoxesFor}
           />
         </div>
       ) : (
@@ -2135,6 +2182,7 @@ export function PdfViewer({
                 }
                 previewUrl={cached}
                 onTextSelect={onTextSelect}
+                ocrBoxesFor={ocrBoxesFor}
               />
             ) : cached ? (
               // Lightweight preview bitmap: real page content during fast
@@ -2202,6 +2250,7 @@ export function PdfViewer({
                 // there before the CSS snap settles — zero grey spinners.
                 previewUrl={cached}
                 onTextSelect={onTextSelect}
+                ocrBoxesFor={ocrBoxesFor}
               />
             ) : cached ? (
               // eslint-disable-next-line @next/next/no-img-element

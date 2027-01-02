@@ -250,6 +250,56 @@ for (const name of uccharanPacks) {
   copyFileSync(source, path.join(uccharanDataTargetDir, `${name}.ucd`));
 }
 
+// --- Tesseract.js v7 OCR runtime (Batch 18) --------------------------------
+/**
+ * Self-host the OCR worker script + WASM cores so Next.js/Vercel builds never
+ * depend on a dynamic CDN import:
+ *
+ * - `public/tesseract/worker.min.js` — the inner Tesseract worker spawned by
+ *   `tesseract.js` (passed explicitly as `workerPath`).
+ * - `public/tesseract/tesseract-core-*.wasm.js` — the Emscripten glue with the
+ *   WASM core INLINED (v7 `tesseract.js-core` ships no external `.wasm`
+ *   references). Only the LSTM variants are needed for the default
+ *   `OEM.LSTM_ONLY` engine; `getCore` picks relaxedsimd → simd → plain.
+ *
+ * Language traineddata stays on-demand: v7's default `langPath` is exactly
+ * `https://cdn.jsdelivr.net/npm/@tesseract.js-data/<lang>/4.0.0_best_int`,
+ * persistently cached in IndexedDB (idb-keyval) by tesseract.js itself —
+ * compatible with `COEP: credentialless` (jsdelivr sends `ACAO: *` and the
+ * fetch is credential-less).
+ */
+{
+  const tesseractDir = resolvePackageDir("tesseract.js");
+  const tesseractPackage = readJson(
+    path.join(tesseractDir, "package.json"),
+  );
+  const coreDir = resolvePackageDir("tesseract.js-core");
+  const corePackage = readJson(path.join(coreDir, "package.json"));
+
+  const targetDir = path.join(publicDir, "tesseract");
+  recreateDir(targetDir);
+
+  const workerSource = path.join(tesseractDir, "dist", "worker.min.js");
+  assertFile(workerSource, "tesseract.js worker script");
+  copyFileSync(workerSource, path.join(targetDir, "worker.min.js"));
+
+  const coreNames = [
+    "tesseract-core-relaxedsimd-lstm.wasm.js",
+    "tesseract-core-simd-lstm.wasm.js",
+    "tesseract-core-lstm.wasm.js",
+  ];
+  let coreBytes = 0;
+  for (const name of coreNames) {
+    const source = path.join(coreDir, name);
+    coreBytes += assertFile(source, `tesseract.js core ${name}`);
+    copyFileSync(source, path.join(targetDir, name));
+  }
+
+  console.log(
+    `[shaberu] OCR assets ready: tesseract.js ${tesseractPackage.version} + core ${corePackage.version} -> public/tesseract (worker + ${coreNames.length} cores, ${(coreBytes / 1024 / 1024).toFixed(1)} MB).`,
+  );
+}
+
 console.log(
   `[shaberu] TTS assets ready: uccharan ${uccharanPackage.version} -> public/uccharan (${uccharanPacks.length} packs).`,
 );

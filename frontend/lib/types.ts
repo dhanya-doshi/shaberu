@@ -1,4 +1,4 @@
-export type SourceType = "pdf" | "txt" | "url" | "docx";
+export type SourceType = "pdf" | "txt" | "url" | "docx" | "image";
 
 export type SemanticBlockType =
   | "heading"
@@ -28,6 +28,20 @@ export interface PageText {
   text: string;
   /** Legacy/alternate API field normalised into ``text`` on read. */
   content?: string | null;
+  /** Batch 18: which engine produced this page's text (null = native). */
+  ocr_source?: "none" | "tesseract" | string | null;
+  /** Batch 18: traineddata language code for the OCR text. */
+  ocr_language?: string | null;
+  /** Batch 18: average OCR confidence, 0..1. */
+  ocr_confidence?: number | null;
+  /**
+   * Batch 18: compact normalized OCR boxes `{ l: [[text,x,y,w,h]], w: [...] }`
+   * (0..1 ratios) used by the Document View highlight overlay.
+   */
+  ocr_boxes?: {
+    l?: Array<[string, number, number, number, number]>;
+    w?: Array<[string, number, number, number, number]>;
+  } | null;
   /** Structured semantic blocks with block_type tags. */
   blocks?: SemanticBlock[];
   /** Clean formatted HTML built from the semantic blocks. */

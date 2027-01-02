@@ -41,3 +41,4 @@ desktop.ini
 .idea/
 .vscode/
 *.swp
+frontend/public/tesseract/

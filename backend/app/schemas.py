@@ -30,6 +30,12 @@ class Page(BaseModel):
     blocks: list[SemanticBlockOut] | None = None
     clean_html: str | None = None
     markdown: str | None = None
+    # Batch 18: on-device OCR metadata (migration 014). ``ocr_boxes`` uses the
+    # compact normalized format ``{l: [[text,x,y,w,h]], w: [...]}`` (0..1).
+    ocr_source: str | None = None
+    ocr_language: str | None = None
+    ocr_confidence: float | None = None
+    ocr_boxes: dict[str, Any] | None = None
 
 
 class DocumentUploadResponse(BaseModel):
@@ -133,6 +139,50 @@ class DocumentFileRestoreResponse(BaseModel):
     storage_path: str | None = None
     file_available: bool = True
     pdf_url: str | None = None
+
+
+class PageOcrItem(BaseModel):
+    """One page's client-side OCR result (batch commit)."""
+
+    page_number: int = Field(..., ge=1)
+    text: str = Field(..., max_length=200_000)
+    boxes: dict[str, Any] | None = Field(
+        default=None,
+        description=(
+            "Compact normalized boxes: {l: [[text,x,y,w,h]], w: [...]} with "
+            "0..1 ratios"
+        ),
+    )
+    confidence: float | None = Field(default=None, ge=0, le=1)
+    language: str | None = Field(default=None, max_length=16)
+
+
+class PageOcrRequest(BaseModel):
+    """Batch of OCR page commits for one document."""
+
+    pages: list[PageOcrItem] = Field(..., min_length=1, max_length=60)
+
+
+class PageOcrResponse(BaseModel):
+    """Result of an OCR page commit batch."""
+
+    updated: int
+    columns_missing: bool = Field(
+        default=False,
+        description=(
+            "True when migration 014 has not been applied: text saved, boxes "
+            "dropped (the client keeps them in IndexedDB)"
+        ),
+    )
+    warning: str | None = None
+
+
+class ImageDocumentCreateResponse(BaseModel):
+    """Result of creating a multi-page image (photo) document."""
+
+    document_id: str | None = None
+    page_count: int
+    persisted: bool = False
 
 
 class RenameRequest(BaseModel):
